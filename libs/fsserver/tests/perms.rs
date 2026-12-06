@@ -451,6 +451,28 @@ fn symlinks_cannot_be_used_to_reach_private_files() {
 }
 
 #[test]
+fn a_file_used_as_a_directory_is_enotdir_for_everyone() {
+    let mut t = T::new();
+    for mode in [0o644, 0o755] {
+        t.s.vfs_mut().chmod("/", "/etc/passwd", mode).unwrap();
+        for who in [ROOT, ALICE, EVE] {
+            assert_eq!(
+                t.st(
+                    who,
+                    Request::Stat {
+                        path: "/etc/passwd/x"
+                    }
+                ),
+                ENOTDIR,
+                "mode {mode:o}"
+            );
+            assert_eq!(t.open(who, "/etc/passwd/x", O_READ), ENOTDIR);
+            assert_eq!(t.open(who, "/etc/passwd/x", O_WRITE | O_CREATE), ENOTDIR);
+        }
+    }
+}
+
+#[test]
 fn dotdot_cannot_be_used_to_escape_a_search_check() {
     let mut t = T::new();
     assert_eq!(

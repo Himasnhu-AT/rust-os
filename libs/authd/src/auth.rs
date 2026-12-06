@@ -20,6 +20,8 @@ pub enum AuthError {
     Locked { retry_after_ms: u64 },
     /// the lockout table is full of locked names: no new name can be tracked until a lock expires
     Busy,
+    /// a password of 4 GiB or more (cannot match any stored hash; not counted as a failed login)
+    PasswordTooLong,
     /// scratch memory smaller than the hash parameters need: a service configuration bug
     ScratchTooSmall,
     /// correct password but the account's groups do not fit a credential
@@ -108,8 +110,9 @@ impl Authenticator {
         }
         .map_err(|e| match e {
             argon2::Error::ScratchTooSmall => AuthError::ScratchTooSmall,
-            // parameters were validated at parse/construction, so nothing else can fail
-            other => unreachable!("argon2 failed on validated input: {other:?}"),
+            argon2::Error::InputTooLong => AuthError::PasswordTooLong,
+            // parameters, salt and output length were validated at parse/construction
+            other => unreachable!("argon2 failed on validated parameters: {other:?}"),
         })?;
         if !ok {
             if trackable

@@ -50,6 +50,25 @@ fn search_permission_needed_on_every_directory_on_the_way() {
 }
 
 #[test]
+fn a_file_in_the_middle_of_a_path_is_notdir_whatever_the_mode_or_user() {
+    let mut v = tree();
+    for mode in [0o644, 0o755, 0o000] {
+        v.chmod("/", "/pub/f", mode).unwrap();
+        for c in [Cred::ROOT, user(2000, 2000), user(1000, 1000)] {
+            assert_eq!(
+                v.resolve_as(&c, "/", "/pub/f/x", true),
+                Err(Errno::NotDir),
+                "mode {mode:o}"
+            );
+            assert_eq!(
+                v.resolve_as(&c, "/", "/pub/f/x/y", false),
+                Err(Errno::NotDir)
+            );
+        }
+    }
+}
+
+#[test]
 fn dot_and_dotdot_need_search_too() {
     let v = tree();
     let eve = user(2000, 2000);

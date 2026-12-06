@@ -257,8 +257,11 @@ impl Vfs {
                 && !c.is_empty()
             {
                 // looking up "." or ".." or a name inside the current directory needs search on it
+                // a non-directory is left for the lookup below to report as NotDir (not Access)
                 let cur = *stack.last().ok_or(Errno::Inval)?;
-                self.check_access(cred, cur, Access::X)?;
+                if matches!(self.node(cur)?.kind, Kind::Dir { .. }) {
+                    self.check_access(cred, cur, Access::X)?;
+                }
             }
             match c.as_str() {
                 "" | "." => continue,
