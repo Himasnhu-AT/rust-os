@@ -14,6 +14,7 @@ pub mod checksum;
 pub mod dhcp;
 pub mod dns;
 pub mod eth;
+pub mod http;
 pub mod icmp;
 pub mod ipv4;
 pub mod rng;

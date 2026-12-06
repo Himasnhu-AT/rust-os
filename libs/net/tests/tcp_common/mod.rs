@@ -38,6 +38,14 @@ pub fn seed(b: u8) -> [u8; 32] {
     s
 }
 
+pub fn storage(rx: usize, tx: usize) -> Storage {
+    Storage {
+        rx: std::array::from_fn(|_| leak(rx)),
+        tx: std::array::from_fn(|_| leak(tx)),
+        lo: leak(net::tcp::LO_STORAGE),
+    }
+}
+
 pub fn new_tcp(cfg: Config, rx: usize, tx: usize, sd: u8) -> Tcp {
     let st = Storage {
         rx: std::array::from_fn(|_| leak(rx)),
@@ -77,6 +85,8 @@ pub struct Pipe {
     pub sent: usize,
     pub dropped: usize,
     pub trace: Vec<Seen>,
+    /// Every segment pushed, as bytes (for the fuzz tests).
+    pub raw: Vec<(Ipv4, Ipv4, Vec<u8>)>,
     /// Hold back every segment (a cut cable) while true.
     pub cut: bool,
 }
@@ -95,6 +105,7 @@ impl Pipe {
             sent: 0,
             dropped: 0,
             trace: Vec::new(),
+            raw: Vec::new(),
             cut: false,
         }
     }
@@ -112,6 +123,9 @@ impl Pipe {
             drop |= f(&seen);
         }
         self.trace.push(seen);
+        if self.raw.len() < 4000 {
+            self.raw.push((src, dst, seg.to_vec()));
+        }
         if drop {
             self.dropped += 1;
             return;

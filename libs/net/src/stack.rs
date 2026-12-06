@@ -10,6 +10,9 @@
 //! - before a lease is bound only DHCP replies (UDP 67 -> 68) are accepted;
 //! - after that IP packets must be for our address, the limited broadcast or the subnet broadcast;
 //!   echo requests are answered only when sent to our own unicast address;
+//! - TCP is accepted only after [`Stack::enable_tcp`], to our own unicast address and from a source
+//!   that is neither ours, loopback nor the subnet broadcast; segments between local addresses
+//!   (127/8 and our own) never leave the engine;
 //! - UDP is accepted only for DHCP (port 68 from 67) and for the DNS query in flight (its random
 //!   source port, from the configured server); everything else is counted and dropped, no ICMP
 //!   error is generated;
@@ -19,6 +22,7 @@ use crate::arp::{self, Cache, Due, Lookup};
 use crate::dhcp::{self, Client, Dest, Lease};
 use crate::dns::{self, Answer, Resolver};
 use crate::eth::{self, MAX_FRAME};
+use crate::tcp::{self, Tcp};
 use crate::{Error, IP_ANY, IP_BROADCAST, Ipv4, MAC_BROADCAST, Mac, icmp, ipv4, udp};
 
 const ETH_IP: usize = eth::HEADER_LEN;
@@ -78,6 +82,7 @@ pub struct Stack {
     resolver: Resolver,
     ping: Option<Ping>,
     ping_seq: u16,
+    tcp: Option<Tcp>,
     ip_id: u16,
     buf: [u8; MAX_FRAME],
     events: [Option<Event>; EVENT_QUEUE],
@@ -102,6 +107,7 @@ impl Stack {
             resolver: Resolver::new(seed ^ 0x85eb_ca6b),
             ping: None,
             ping_seq: 0,
+            tcp: None,
             ip_id: seed as u16,
             buf: [0; MAX_FRAME],
             events: [None; EVENT_QUEUE],
@@ -177,6 +183,7 @@ impl Stack {
             self.dhcp.next_deadline(),
             self.resolver.deadline(),
             self.ping.as_ref().map(|p| p.deadline),
+            self.tcp.as_ref().and_then(Tcp::next_deadline),
         ]
         .into_iter()
         .flatten()
@@ -363,8 +370,59 @@ impl Stack {
         match ih.proto {
             ipv4::PROTO_ICMP => self.rx_icmp(now, &ih, body, tx),
             ipv4::PROTO_UDP => self.rx_udp(now, &ih, body),
+            ipv4::PROTO_TCP => self.rx_tcp(now, &ih, body, tx),
             _ => Err(Error::Unsupported),
         }
+    }
+
+    /// TCP from the wire: only to our own unicast address, never from an address that is ours or
+    /// belongs to the loopback network or this subnet's broadcast (spoofed or martian sources).
+    fn rx_tcp(
+        &mut self,
+        now: u64,
+        ih: &ipv4::Header,
+        body: &[u8],
+        tx: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), Error> {
+        if self.tcp.is_none() {
+            return Err(Error::Unsupported);
+        }
+        if ih.dst != self.ip {
+            return Err(Error::NotForUs); // TCP is never broadcast
+        }
+        if ih.src == self.ip || ih.src[0] == 127 || ih.src == self.subnet_broadcast() {
+            return Err(Error::BadAddress);
+        }
+        let mut tcp = self.tcp.take();
+        let r = match tcp.as_mut() {
+            Some(t) => t.rx_segment(now, ih.src, ih.dst, body, &mut |s, d, seg| {
+                self.tcp_egress(now, s, d, seg, tx)
+            }),
+            None => Ok(()),
+        };
+        self.tcp = tcp;
+        r
+    }
+
+    /// Sends a TCP segment produced by the engine: next hop through the ARP cache (an unresolved
+    /// hop is reported so the engine retries), IP and Ethernet headers around it.
+    fn tcp_egress(
+        &mut self,
+        now: u64,
+        src: Ipv4,
+        dst: Ipv4,
+        seg: &[u8],
+        tx: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), Error> {
+        let mac = self.route(now, dst)?;
+        let dst_buf = self
+            .buf
+            .get_mut(IP_UDP..IP_UDP + seg.len())
+            .ok_or(Error::NoSpace)?;
+        dst_buf.copy_from_slice(seg);
+        let n = self.finish_ip(src, dst, mac, ipv4::PROTO_TCP, seg.len())?;
+        self.transmit(n, tx);
+        Ok(())
     }
 
     fn rx_icmp(
@@ -433,6 +491,9 @@ impl Stack {
                     self.mask = l.mask;
                     self.gateway = l.router;
                     self.dns = l.dns;
+                    if let Some(t) = self.tcp.as_mut() {
+                        t.set_local_ip(l.ip);
+                    }
                     self.dhcp_failed_reported = false;
                     self.push_event(Event::Lease(l));
                 }
@@ -462,6 +523,9 @@ impl Stack {
         self.mask = IP_ANY;
         self.gateway = None;
         self.dns = None;
+        if let Some(t) = self.tcp.as_mut() {
+            t.set_local_ip(IP_ANY);
+        }
         self.arp.clear();
     }
 
@@ -512,6 +576,7 @@ impl Stack {
         self.poll_dhcp(now, tx);
         self.poll_ping(now, tx);
         self.poll_dns(now, tx);
+        self.poll_tcp(now, tx);
         while let Some(d) = self.arp.poll(now) {
             if let Due::Request(ip) = d {
                 let req = arp::Packet {
@@ -525,6 +590,71 @@ impl Stack {
             }
             // GaveUp: the entry is now Failed; the ping or query that needed it sees ArpFailed
         }
+    }
+
+    fn poll_tcp(&mut self, now: u64, tx: &mut dyn FnMut(&[u8])) {
+        let mut tcp = self.tcp.take();
+        if let Some(t) = tcp.as_mut() {
+            t.poll(now, &mut |s, d, seg| self.tcp_egress(now, s, d, seg, tx));
+        }
+        self.tcp = tcp;
+    }
+
+    // ---- TCP sockets ----
+
+    /// Turns TCP on. `seed` must come from a real entropy source (see [`Tcp::new`]); without this
+    /// call every TCP segment is refused and every socket call fails with `NoEntropy`.
+    pub fn enable_tcp(
+        &mut self,
+        cfg: tcp::Config,
+        storage: tcp::Storage,
+        seed: [u8; 32],
+    ) -> Result<(), Error> {
+        let mut t = Tcp::new(cfg, storage, seed)?;
+        t.set_local_ip(self.ip);
+        self.tcp = Some(t);
+        Ok(())
+    }
+
+    /// The TCP engine, or `NoEntropy` while TCP is not enabled.
+    pub fn tcp(&mut self) -> Result<&mut Tcp, Error> {
+        self.tcp.as_mut().ok_or(Error::NoEntropy)
+    }
+
+    pub fn tcp_enabled(&self) -> bool {
+        self.tcp.is_some()
+    }
+
+    /// Starts a connection to `remote`. Local destinations (127/8, our own address) work without a
+    /// lease; anything else needs one and a route. The next hop's hardware address is looked up
+    /// right away so the SYN is not delayed by a retransmission timer.
+    pub fn tcp_connect(
+        &mut self,
+        id: tcp::SockId,
+        now: u64,
+        remote: (Ipv4, u16),
+    ) -> Result<(), Error> {
+        if self.tcp.is_none() {
+            return Err(Error::NoEntropy);
+        }
+        let loopback = remote.0[0] == 127;
+        let local = if loopback {
+            [127, 0, 0, 1]
+        } else if !self.configured() {
+            return Err(Error::NotConfigured);
+        } else if remote.0 == self.ip {
+            self.ip
+        } else {
+            if !self.on_link(remote.0) && self.gateway.is_none() {
+                return Err(Error::NoRoute);
+            }
+            match self.route(now, remote.0) {
+                Ok(_) | Err(Error::NeedArp) => {}
+                Err(e) => return Err(e),
+            }
+            self.ip
+        };
+        self.tcp()?.connect(id, now, local, remote)
     }
 
     fn poll_dhcp(&mut self, now: u64, tx: &mut dyn FnMut(&[u8])) {
