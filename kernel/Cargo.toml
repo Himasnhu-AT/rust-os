@@ -25,6 +25,7 @@ fsh = { path = "../libs/fsh", version = "0.1.0" }
 fdt = { path = "../libs/fdt", version = "0.1.0" }
 blkdev = { path = "../libs/blkdev", version = "0.1.0" }
 elf = { path = "../libs/elf", version = "0.1.0" }
+kvm = { path = "../libs/kvm", version = "0.1.0" }
 
 [lints]
 workspace = true

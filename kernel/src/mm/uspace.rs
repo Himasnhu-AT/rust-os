@@ -1,9 +1,9 @@
-//! Per-process address spaces: a private level-1 table that shares the kernel mappings (EL1-only)
-//! and adds user pages (EL0 accessible) in the window starting at USER_BASE.
-use super::{PAGE, frame, mmu};
+//! Per-process address spaces: a private level-1 table (TTBR0) holding only user pages (EL0
+//! accessible) in the window starting at USER_BASE. The kernel is in TTBR1 and shared by all.
+use super::{PAGE, frame, mmu, phys_to_virt};
 use alloc::{sync::Arc, vec::Vec};
 
-/// First user virtual address (L1 index 4 = 4 GiB). Everything below is kernel-only.
+/// First user virtual address (L1 index 4 = 4 GiB). Everything else in the low half is unmapped.
 pub const USER_BASE: usize = 0x1_0000_0000;
 /// One past the last user address (one 1 GiB L1 slot).
 pub const USER_END: usize = USER_BASE + (1 << 30);
@@ -79,18 +79,16 @@ pub struct AddrSpace {
 
 fn zero_frame() -> Option<usize> {
     let f = frame::alloc()?;
-    // SAFETY: f is a freshly allocated frame inside identity-mapped RAM.
-    unsafe { core::ptr::write_bytes(f as *mut u8, 0, PAGE) };
+    // SAFETY: f is a freshly allocated frame inside RAM, mapped RW in the kernel's linear map.
+    unsafe { core::ptr::write_bytes(phys_to_virt(f) as *mut u8, 0, PAGE) };
     Some(f)
 }
 
 impl AddrSpace {
     pub fn new() -> Option<AddrSpace> {
+        // The kernel lives in TTBR1, so a user root starts empty: nothing of the kernel is reachable
+        // through TTBR0.
         let l1 = zero_frame()?;
-        for i in 0..2 {
-            // SAFETY: l1 is a private zeroed frame; entries 0/1 are the shared kernel mappings.
-            unsafe { (l1 as *mut u64).add(i).write(mmu::kernel_l1_entry(i)) };
-        }
         Some(AddrSpace {
             l1,
             pins: Vec::new(),
@@ -98,13 +96,20 @@ impl AddrSpace {
         })
     }
 
+    /// Level-1 entry i of this space's root (for the boot self-test).
+    pub fn l1_entry(&self, i: usize) -> u64 {
+        assert!(i < 512, "level-1 index {i} out of range");
+        // SAFETY: l1 is a table frame owned by this space, mapped RW in the linear map; i < 512.
+        unsafe { (phys_to_virt(self.l1) as *const u64).add(i).read() }
+    }
+
     pub fn root(&self) -> usize {
         self.l1
     }
 
     fn next_table(&mut self, table: usize, idx: usize, create: bool) -> Option<usize> {
-        let slot = (table as *mut u64).wrapping_add(idx);
-        // SAFETY: table is a page-table frame we own (or the shared kernel one, read only here).
+        let slot = (phys_to_virt(table) as *mut u64).wrapping_add(idx);
+        // SAFETY: table is a page-table frame we own, mapped RW in the linear map.
         let e = unsafe { slot.read() };
         if e & 1 != 0 {
             return Some((e & 0x0000_ffff_ffff_f000) as usize);
@@ -131,7 +136,7 @@ impl AddrSpace {
         let l3 = self
             .next_table(l2, (va >> 21) & 0x1ff, true)
             .ok_or(MapError::OutOfMemory)?;
-        let slot = (l3 as *mut u64).wrapping_add((va >> 12) & 0x1ff);
+        let slot = (phys_to_virt(l3) as *mut u64).wrapping_add((va >> 12) & 0x1ff);
         // SAFETY: slot is inside a table frame we own.
         if unsafe { slot.read() } & 1 != 0 {
             return Err(MapError::Overlap);
@@ -162,7 +167,13 @@ impl AddrSpace {
             if lo < data.len() {
                 let n = (data.len() - lo).min(PAGE);
                 // SAFETY: f is a private frame and n <= PAGE.
-                unsafe { core::ptr::copy_nonoverlapping(data.as_ptr().add(lo), f as *mut u8, n) };
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        data.as_ptr().add(lo),
+                        phys_to_virt(f) as *mut u8,
+                        n,
+                    )
+                };
             }
             self.map_page(va + lo, f, perm)?;
         }
@@ -202,7 +213,7 @@ impl AddrSpace {
         for (shift, last) in [(30, false), (21, false), (12, true)] {
             let idx = (va >> shift) & 0x1ff;
             // SAFETY: t is a table frame owned by this space.
-            let e = unsafe { (t as *const u64).add(idx).read() };
+            let e = unsafe { (phys_to_virt(t) as *const u64).add(idx).read() };
             if e & 1 == 0 {
                 return None;
             }
@@ -229,8 +240,10 @@ impl AddrSpace {
         while cur < end {
             let (pa, _) = self.translate(cur)?;
             let n = (PAGE - (cur & (PAGE - 1))).min(end - cur);
-            // SAFETY: pa..pa+n is inside a mapped user frame (identity-mapped for the kernel).
-            out.extend_from_slice(unsafe { core::slice::from_raw_parts(pa as *const u8, n) });
+            // SAFETY: pa..pa+n is inside a mapped user frame (RAM, linear-mapped for the kernel).
+            out.extend_from_slice(unsafe {
+                core::slice::from_raw_parts(phys_to_virt(pa) as *const u8, n)
+            });
             cur += n;
         }
         Some(out)
@@ -249,7 +262,13 @@ impl AddrSpace {
             }
             let n = (PAGE - (cur & (PAGE - 1))).min(data.len() - off);
             // SAFETY: pa..pa+n is inside a writable user frame.
-            unsafe { core::ptr::copy_nonoverlapping(data.as_ptr().add(off), pa as *mut u8, n) };
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    data.as_ptr().add(off),
+                    phys_to_virt(pa) as *mut u8,
+                    n,
+                )
+            };
             cur += n;
             off += n;
         }

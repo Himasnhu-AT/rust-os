@@ -15,6 +15,8 @@ enum Backend {
 pub struct Display {
     backend: Backend,
     fb: *mut u32,
+    /// Physical address of the framebuffer (what the devices scan out from).
+    fb_pa: usize,
     pub w: u32, // physical size
     pub h: u32,
     pub scale: u32,
@@ -29,7 +31,7 @@ impl Display {
     pub fn init() -> Option<Display> {
         let frames = (MAX_W as usize * MAX_H as usize * 4).div_ceil(4096);
         let backing = frame::alloc_contig(frames)?;
-        let fb = backing as *mut u32;
+        let fb = crate::mm::phys_to_virt(backing) as *mut u32;
         if let Some(mut g) = Gpu::init() {
             let (w, h) = g.display_size().unwrap_or_else(|| {
                 // the host has no enabled scanout yet (e.g. window not shown); we pick the mode ourselves
@@ -48,17 +50,19 @@ impl Display {
                 return Some(Display {
                     backend: Backend::Gpu(g),
                     fb,
+                    fb_pa: backing,
                     w,
                     h,
                     scale,
                 });
             }
         }
-        if fwcfg::ramfb_init(fb, 1280, 800) {
+        if fwcfg::ramfb_init(backing as u64, 1280, 800) {
             crate::println!("display: ramfb 1280x800 (fixed size)");
             return Some(Display {
                 backend: Backend::Ramfb,
                 fb,
+                fb_pa: backing,
                 w: 1280,
                 h: 800,
                 scale: 1,
@@ -86,7 +90,7 @@ impl Display {
         if (w, h) == (self.w, self.h) {
             return None;
         }
-        if !g.set_mode(w, h, self.fb as usize) {
+        if !g.set_mode(w, h, self.fb_pa) {
             return None;
         }
         crate::println!("display: resized to {w}x{h} (ui scale {scale}x)");

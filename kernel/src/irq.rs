@@ -2,8 +2,8 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-const GICD: usize = 0x0800_0000;
-const GICR: usize = 0x080A_0000; // redistributor 0 (RD frame); SGI/PPI frame is +0x10000
+const GICD: usize = crate::mm::mmio(0x0800_0000);
+const GICR: usize = crate::mm::mmio(0x080A_0000); // redistributor 0 (RD frame); SGI/PPI frame is +0x10000
 const SGI: usize = GICR + 0x1_0000;
 const TIMER_PPI: u32 = 30; // EL1 physical timer, non-secure
 pub const HZ: u64 = 100;
@@ -17,12 +17,12 @@ pub fn ticks() -> u64 {
 }
 
 fn w32(addr: usize, v: u32) {
-    // SAFETY: addr is a GICv3 MMIO register inside the identity-mapped device region.
+    // SAFETY: addr is a GICv3 MMIO register inside the kernel's mapped device region.
     unsafe { core::ptr::write_volatile(addr as *mut u32, v) }
 }
 
 fn r32(addr: usize) -> u32 {
-    // SAFETY: addr is a GICv3 MMIO register inside the identity-mapped device region.
+    // SAFETY: addr is a GICv3 MMIO register inside the kernel's mapped device region.
     unsafe { core::ptr::read_volatile(addr as *const u32) }
 }
 

@@ -69,9 +69,14 @@ dependencies = [
  "fdt",
  "fsh",
  "gfx",
+ "kvm",
  "linked_list_allocator",
  "spin",
 ]
+
+[[package]]
+name = "kvm"
+version = "0.1.0"
 
 [[package]]
 name = "linked_list_allocator"

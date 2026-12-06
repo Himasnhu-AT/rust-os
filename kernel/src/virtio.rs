@@ -2,12 +2,12 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
 
-pub const MMIO_BASE: usize = 0x0a00_0000;
+pub const MMIO_BASE: usize = crate::mm::mmio(0x0a00_0000);
 pub const SLOTS: usize = 32;
 pub const STRIDE: usize = 0x200;
 
 pub fn rd(base: usize, off: usize) -> u32 {
-    // SAFETY: virtio-mmio register inside the device-mapped window (0x0a00_0000..0x0a00_4000).
+    // SAFETY: virtio-mmio register inside the device-mapped window (physical 0x0a00_0000..0x0a00_4000).
     unsafe { ((base + off) as *const u32).read_volatile() }
 }
 pub fn wr(base: usize, off: usize, v: u32) {
@@ -66,6 +66,7 @@ impl Transport {
     }
 
     /// Queue memory layout: descriptors at ring, avail ring right after, used ring at ring + 4096.
+    /// `ring` is the queue memory's physical (device-visible) address.
     pub fn setup_queue(&self, idx: u32, n: usize, ring: usize) -> bool {
         let b = self.base;
         wr(b, 0x30, idx);

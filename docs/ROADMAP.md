@@ -45,7 +45,12 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 | Guard page under the boot stack | T (stack-overflow-test-boot) |
 | Thread stack slots exhaust cleanly (spawn fails) and are recycled on reap | T (kstack::selftest) |
 | A single stack frame larger than a page can jump over the guard page (no stack probes) | P (known limitation, see mm/kstack.rs) |
-| Higher-half kernel mapping (#3) | P |
+| Higher-half kernel (#3): image linked at `0xffffff8040080000` (KBASE + physical), all RAM and devices at KBASE + PA through TTBR1; the identity map exists only for the few instructions between enabling the MMU and the jump, then TTBR0 is the empty root and kernel threads have no low-half mapping | T (`boot_map`/boot.rs; ktest: `selftest: higher-half map OK` audits every live page, `TTBR0 = empty root`, identity aliases of text/RAM/UART probed unmapped with AT) |
+| Higher-half map is W^X and exact: text RX, rodata RO, everything else RW+NX, devices nGnRE+NX, nothing EL0-reachable, every leaf at KBASE + PA, nothing past RAM, guard pages unmapped | T (`libs/kvm` host tests build the tables and audit them, and mutate one entry at a time to prove each violation is detected; the same audit runs over the live tables at boot) |
+| Address conversion is checked: a physical address outside the 39-bit space, or a non-kernel virtual address passed to `virt_to_phys`, is an error (a panic in the kernel), never silently accepted | T (`libs/kvm` host tests) |
+| User root tables share nothing with the kernel (a fresh root is all zero); EL0 reading kernel text at its higher-half address gets a permission fault; the old physical addresses (`0x4000_0000`, UART) are unmapped for EL0 and EL1 | T (ktest: `mm::mmu::selftest`, segv/badread/ptrcheck, ESR DFSC check in ktest.sh) |
+| Kernel image larger than the 8 MiB 4 KiB-page window fails at link time | T (linker `ASSERT`; `libs/kvm` layout validation tests for the same bound) |
+| Not done for #3: KASLR, PAN/PXN-user hardening beyond EL0-inaccessible kernel pages, RAM size from the device tree (still the built-in 512 MiB, checked against the DTB), a separate read-only mapping granularity for the linear map beyond the image | P |
 | TLB: every address-space switch currently runs `tlbi vmalle1`; ASIDs would avoid the flush (ch. 19) | P |
 
 ### M3 Traps & time (done) — OSTEP ch. 6 (limited direct execution), ch. 36
@@ -59,7 +64,7 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 ### M4 Processes & scheduling (done) — OSTEP ch. 4-9, 26, 28
 | Edge case | Status |
 |---|---|
-| User code reading or writing kernel memory is killed, not the kernel | T (badread, badwrite) |
+| User code reading or writing kernel memory is killed, not the kernel | T (badread and segv read the kernel's higher-half text, badwrite writes a read-only user page; ptrcheck passes kernel-half and old identity addresses to write()) |
 | Hostile syscall pointers (kernel addresses, wrapping lengths, unmapped, read-only target) are rejected | T (ptrcheck) |
 | ELF with overlapping segments, W+X segments, entry outside code, segment outside the user window is rejected | T (elf crate host tests) |
 | A process's frames and page tables are returned when it exits or faults | T (free-frame count compared before/after) |
@@ -180,5 +185,5 @@ See DEPENDENCIES.md. Pure-Rust, `no_std`, minimal. No `-sys` crates, no libc, no
 
 ## Status notes
 
-Completed tasks (closed via PR): #6 frame allocator, #9 exception vectors + fault reporting, #10 GICv3 + timer tick, #19 virtio-input, #20 virtio-gpu.
-Partly done (kept open): #3 (identity map with W^X; higher-half still to do), #4 (heap and guard pages done), #14/#18 (shell and utils run in-kernel as the `fsh` crate; userspace port comes with M4/M5), #21 (done: canvas + font are the host-tested `gfx` crate).
+Completed tasks (closed via PR): #3 higher-half kernel with W^X (see the M2 table for what is still P), #6 frame allocator, #9 exception vectors + fault reporting, #10 GICv3 + timer tick, #19 virtio-input, #20 virtio-gpu.
+Partly done (kept open): #4 (heap and guard pages done), #14/#18 (shell and utils run in-kernel as the `fsh` crate; userspace port comes with M4/M5), #21 (done: canvas + font are the host-tested `gfx` crate).

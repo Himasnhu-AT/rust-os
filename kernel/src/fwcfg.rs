@@ -1,5 +1,5 @@
 //! QEMU fw_cfg (MMIO) access and the ramfb framebuffer device.
-const BASE: usize = 0x0902_0000;
+const BASE: usize = crate::mm::mmio(0x0902_0000);
 
 fn select(sel: u16) {
     // SAFETY: fixed MMIO register of the QEMU virt machine (device memory mapping).
@@ -47,11 +47,11 @@ fn dma_write(sel: u16, data: &[u8]) {
     let d = Dma {
         control: (((sel as u32) << 16) | 0x8 | 0x10).to_be(),
         length: (data.len() as u32).to_be(),
-        address: (data.as_ptr() as u64).to_be(),
+        address: (crate::mm::virt_to_phys(data.as_ptr() as usize) as u64).to_be(),
     };
     let mut d = core::hint::black_box(d);
     core::hint::black_box(data);
-    let p = &raw mut d as u64;
+    let p = crate::mm::virt_to_phys(&raw mut d as usize) as u64; // the device DMAs to a physical address
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     // SAFETY: MMIO DMA registers; d lives on the stack until the device clears control.
     unsafe {
@@ -63,13 +63,14 @@ fn dma_write(sel: u16, data: &[u8]) {
     }
 }
 
-/// Configures ramfb to scan out xrgb8888 from fb. Returns false when the device is absent.
-pub fn ramfb_init(fb: *const u32, w: u32, h: u32) -> bool {
+/// Configures ramfb to scan out xrgb8888 from the framebuffer at physical address fb_pa. Returns
+/// false when the device is absent.
+pub fn ramfb_init(fb_pa: u64, w: u32, h: u32) -> bool {
     let Some(sel) = find_file("etc/ramfb") else {
         return false;
     };
     let mut cfg = [0u8; 28];
-    cfg[0..8].copy_from_slice(&(fb as u64).to_be_bytes());
+    cfg[0..8].copy_from_slice(&fb_pa.to_be_bytes());
     cfg[8..12].copy_from_slice(&0x3432_5258u32.to_be_bytes()); // 'XR24'
     cfg[12..16].copy_from_slice(&0u32.to_be_bytes());
     cfg[16..20].copy_from_slice(&w.to_be_bytes());

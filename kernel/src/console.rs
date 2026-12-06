@@ -1,7 +1,7 @@
 //! PL011 UART console (QEMU virt: 0x0900_0000). Single-core for now, so no lock.
 use core::fmt::{self, Write};
 
-const UART0: *mut u32 = 0x0900_0000 as *mut u32;
+const UART0: *mut u32 = crate::mm::mmio(0x0900_0000) as *mut u32;
 
 pub struct Uart;
 
@@ -18,7 +18,7 @@ impl Write for Uart {
 }
 
 fn put(b: u8) {
-    // SAFETY: UART0 is a fixed device MMIO address on the QEMU virt machine.
+    // SAFETY: UART0 is a fixed device MMIO address on the QEMU virt machine, mapped in the device gigabyte.
     unsafe { UART0.write_volatile(b as u32) };
 }
 

@@ -4,7 +4,7 @@ use alloc::{string::String, vec::Vec};
 use fsh::{Host, MemInfo, Proc};
 
 /// PL031 real-time clock on the QEMU virt machine (seconds since the Unix epoch).
-const RTC: usize = 0x0901_0000;
+const RTC: usize = mm::mmio(0x0901_0000);
 
 static KLOG: spin::Mutex<Vec<String>> = spin::Mutex::new(Vec::new());
 
@@ -23,7 +23,7 @@ fn klog_locked(msg: &str) {
 }
 
 pub fn unix_time() -> u64 {
-    // SAFETY: the RTC data register is a device MMIO word inside the identity-mapped device region.
+    // SAFETY: the RTC data register is a device MMIO word inside the kernel's mapped device region.
     let v = unsafe { core::ptr::read_volatile(RTC as *const u32) };
     v as u64
 }
@@ -94,8 +94,10 @@ pub fn probe_dtb(x0: usize) {
         x0.is_multiple_of(8) && (ram_lo..ram_hi - 8).contains(&x0),
         "device tree pointer {x0:#x} is outside RAM"
     );
+    // x0 is a physical address; the blob is read through the linear map.
+    let blob_va = mm::phys_to_virt(x0);
     // SAFETY: x0 lies inside RAM that is mapped read/write; only the 8-byte header is read here.
-    let head = unsafe { core::slice::from_raw_parts(x0 as *const u8, 8) };
+    let head = unsafe { core::slice::from_raw_parts(blob_va as *const u8, 8) };
     assert!(
         head[..4] == [0xd0, 0x0d, 0xfe, 0xed],
         "device tree magic missing at {x0:#x}"
@@ -106,7 +108,7 @@ pub fn probe_dtb(x0: usize) {
         "device tree size {total} is implausible"
     );
     // SAFETY: range checked above to be inside mapped RAM.
-    let blob = unsafe { core::slice::from_raw_parts(x0 as *const u8, total) };
+    let blob = unsafe { core::slice::from_raw_parts(blob_va as *const u8, total) };
     let f = fdt::Fdt::parse(blob).expect("device tree is malformed");
     let (base, size) = f.memory().expect("device tree has no memory node");
     crate::println!(
