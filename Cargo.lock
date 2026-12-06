@@ -81,6 +81,7 @@ dependencies = [
  "gfx",
  "kvm",
  "linked_list_allocator",
+ "net",
  "psinfo",
  "spawnargs",
  "spin",
@@ -111,6 +112,10 @@ checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
 dependencies = [
  "scopeguard",
 ]
+
+[[package]]
+name = "net"
+version = "0.1.0"
 
 [[package]]
 name = "perm"

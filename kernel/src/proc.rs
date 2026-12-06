@@ -324,6 +324,10 @@ pub static PROGRAMS: &[(&str, &[u8])] = &[
         include_bytes!(concat!(env!("OUT_DIR"), "/capfill.elf")),
     ),
     (
+        "ping",
+        include_bytes!(concat!(env!("OUT_DIR"), "/ping.elf")),
+    ),
+    (
         "contest",
         include_bytes!(concat!(env!("OUT_DIR"), "/contest.elf")),
     ),

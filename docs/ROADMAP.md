@@ -18,7 +18,7 @@ Each milestone is a GitHub milestone; each task is an issue with acceptance crit
 | M9 | Graphics & input | virtio-gpu, virtio-input, gfx crate, font rendering |
 | M10 | GUI / window manager | compositor, window protocol, widgets, graphical login |
 | M11 | System apps | terminal, files, editor, settings, system monitor, calculator |
-| M12 | Networking | virtio-net, smoltcp, DHCP/DNS, sockets, ping/curl-like tool |
+| M12 | Networking | virtio-net, own `no_std` stack (no smoltcp), DHCP/DNS, ping tool (sockets, TCP and curl-like tool: not done, see M12 table) |
 | M13 | Hardening & release | ASLR, PAC/BTI, fuzzing, Miri, SMP, v0.1 image |
 
 Stretch: x86_64 port, USB, audio, package manager, WASM app sandbox, Raspberry Pi boot.
@@ -174,11 +174,29 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 | Compositor renders correctly on the target, headless | T (boot test: EL0 program `userland/wmdemo` builds the `wm::scene` demo scene with the real compositor, renders it through `gfx` into a heap framebuffer on aarch64 and checks the FNV-1a pixel checksum against the host-pinned constant; `scripts/ktest.sh` asserts the line) |
 | Compositor server wired into the kernel display path (framebuffer capability, input events, shared-memory surfaces, IPC loop) | not done P: `wmdemo` renders to memory only and nothing is presented; the kernel does not hand the framebuffer or input to user programs, and there is no IPC server around `wm::Compositor` |
 
-### M12 Networking
+### M12 Networking (partly done: #26 virtio-net + stack, #27 ping tool; no TCP, no sockets) — OSTEP ch. 48 intro, RFC 791/792/768/826/1071/2131/1035
+Design: the virtio-net driver (`kernel/src/virtio_net.rs`, polled, one RX and one TX queue, no offloads) is **in the kernel**, like virtio-blk/gpu/input. This deviates from the "drivers are unprivileged servers" intro: EL0 has no call to map device registers or to get DMA-able memory, and with no IOMMU a process that programs a DMA engine can read all of RAM anyway, so a user-space driver would add IPC without adding isolation. All parsing and protocol logic is in the `forbid(unsafe_code)` host-tested crate `libs/net`; the kernel only moves buffers (`kernel/src/netdev.rs` owns the NIC and the `Stack`, thread `netd` pumps it). A user-space network server is P. The ping tool is an EL0 program (`userland/src/bin/ping.rs`) over two syscalls (`SYS_NET_INFO`, `SYS_NET_PING`); `run` passes no arguments, so it pings the default gateway from the lease.
+
 | Edge case | Status |
 |---|---|
-| Malformed, truncated and oversized packets are dropped without panic (fuzzed) | P |
-| Socket buffers bounded; a flooding peer cannot exhaust kernel memory | P |
+| Malformed, truncated and oversized packets are dropped without panic (fuzzed) | T: `libs/net/tests/fuzz.rs` mutates valid Ethernet/ARP/IPv4/ICMP/UDP/DHCP/DNS frames (bit flips, byte stores, truncation, extension, splicing, with and without re-sealed checksums so inner parsers are reached; 24 000 frames into a live stack in four states, 20 000 random buffers into every parser, 40 000 mutated DHCP/DNS messages, a hostile DHCP server) and checks every frame the stack sends back is well-formed; cargo-fuzz targets `net_frame`, `net_dhcp`, `net_dns` in CI (P until they have run on a real CI) |
+| Strict parsing: every check has its own error and its own test (checksums, lengths, version, IHL, options, reserved bits, TTL 0, bad source addresses, 802.3/VLAN frames, ARP field values, ICMP code, UDP length/port, DHCP cookie/END/option lengths/duplicates/overload, DNS flags/question/counts/pointers/name limits) | T (`libs/net/tests/proto.rs`, `dhcp.rs`, `dns.rs`; removing the fragment check makes 3 tests fail) |
+| IPv4 fragments are rejected explicitly (`Error::Fragmented`), never delivered as if whole; IPv4 options rejected (`Error::Options`); no reassembly | T; reassembly P (not planned: DF is set on everything we send) |
+| Real-peer interop: frames captured from QEMU slirp (DHCP OFFER/ACK, ARP replies, echo reply, DNS response) parse strictly and drive the stack to a lease and a ping | T (`libs/net/tests/slirp.rs`, fixtures in `tests/common/slirp.rs`) |
+| ARP cache bounded: 8 entries, 60 s lifetime, 3 requests 500 ms apart then a 5 s "failed" memory, eviction only of resolved entries, entries created only for addresses we asked about or that asked about us, forged-request flood cannot displace a pending gateway lookup, sender MAC must equal the Ethernet source | T (`libs/net/tests/arp_cache.rs`, `stack.rs`) |
+| ICMP echo: we answer echo requests sent to our unicast address only (never broadcast/subnet-broadcast, no smurf), match replies on id, sequence, source and destination, one outstanding ping with timeout | T (`libs/net/tests/stack.rs`) |
+| UDP checksum verified (0 = none accepted for IPv4), never sends checksum 0; only DHCP and the DNS query in flight may receive UDP, everything else is counted and dropped (no ICMP port-unreachable) | T |
+| DHCP client state machine: Init, Selecting, Requesting, Bound, Renewing (T1, unicast), Rebinding (T2, broadcast), lease expiry, NAK restart, retransmit with doubling timeout, explicit `Failed` after 5 sends, transaction id and chaddr matched, offered/leased values validated (address, contiguous mask, lease length, T1 < T2 < lease, usable router/DNS) | T (`libs/net/tests/dhcp.rs`, `stack.rs`) |
+| DNS stub resolver: A records over UDP, name validation, compression pointers must point backwards, CNAME chain limit, answer count limit, RCODE mapping (NXDOMAIN, SERVFAIL, TC), id/port/source-address match, 3 sends with doubling timeout | T on the host; boot: the kernel resolves example.com through slirp and prints the outcome, but ktest does not assert it (depends on the host's resolver) so the boot row is P |
+| virtio-net: device-reported used length and descriptor id are untrusted (bad id or length marks the device broken / drops the frame), header length depends on VERSION_1, no MAC feature means init fails, missing device is an explicit `SKIPPED` | T for the framing rules (`libs/net/tests/proto.rs`); boot: scripts/ktest.sh (also `KTEST_NO_NET=1` for the explicit skip, which CI runs); a misbehaving device cannot be injected, so the broken-device paths are P |
+| Boot test against QEMU user networking: DHCP lease 10.0.2.15/24, gateway 10.0.2.2, DNS 10.0.2.3, MAC 52:54:00:12:34:56, kernel ICMP echo to the gateway, EL0 `ping` 3/3 replies | T (scripts/ktest.sh) |
+| Sockets / syscall API for user programs beyond `ping` | P (not done) |
+| TCP | P (not done: no retransmission, congestion control or connection state machine exists) |
+| IPv6, ICMP errors generated (unreachable, time exceeded), multicast/IGMP | P (not done) |
+| Socket buffers bounded; a flooding peer cannot exhaust kernel memory | partial: the stack allocates nothing per packet and its queues are fixed-size (event queue 8, ARP 8, RX ring 16 buffers); there are no sockets yet, so the socket-buffer part is P |
+| Transaction ids and DNS ports come from a xorshift generator seeded with the clock and MAC: not unpredictable, so an on-path or lucky off-path attacker can spoof DHCP/DNS answers | P (needs an entropy source) |
+| DHCP/ARP traffic is not authenticated; a rogue DHCP server on the link wins | n/a (inherent to DHCP) |
+| NIC is polled (10 ms `netd` tick, ping spins with `yield_now`): EL0 ping round trips show tick granularity (about 12 ms) while the kernel's own ping shows 0 ms; no interrupt-driven RX, no TX queueing (each send waits for the device) | P |
 
 ### M13 Hardening & release — OSTEP ch. 26-32 on SMP
 | Edge case | Status |
@@ -199,5 +217,6 @@ See DEPENDENCIES.md. Pure-Rust, `no_std`, minimal. No `-sys` crates, no libc, no
 
 Completed tasks (closed via PR): #6 frame allocator, #9 exception vectors + fault reporting, #10 GICv3 + timer tick, #19 virtio-input, #20 virtio-gpu.
 Partly done (kept open): #3 (identity map with W^X; higher-half still to do), #4 (heap and guard pages done), #14/#18 (an EL0 shell with built-in utilities over the file service now exists and is boot-tested; it has no interactive input, no concurrent pipes and no wildcards, and the Terminal still uses the in-kernel `fsh`), #21 (done: canvas + font are the host-tested `gfx` crate).
+Partly done (kept open): #26/#27 (virtio-net driver, host-tested network stack with ARP/IPv4/ICMP/UDP/DHCP/DNS and an EL0 ping tool, boot-tested against QEMU slirp; no TCP, no sockets, see the M12 table).
 Completed tasks (closed via PR): #3 higher-half kernel with W^X (see the M2 table for what is still P), #6 frame allocator, #9 exception vectors + fault reporting, #10 GICv3 + timer tick, #19 virtio-input, #20 virtio-gpu.
 Partly done (kept open): #4 (heap and guard pages done), #14/#18 (shell and utils run in-kernel as the `fsh` crate; userspace port comes with M4/M5), #21 (done: canvas + font are the host-tested `gfx` crate).

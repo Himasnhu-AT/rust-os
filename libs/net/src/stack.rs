@@ -1,0 +1,668 @@
+//! The interface: glues the parsers, the ARP cache, the DHCP client and the DNS resolver together.
+//!
+//! The caller owns the device and the clock. It passes each received frame to [`Stack::rx`] and
+//! calls [`Stack::poll`] regularly (at least whenever [`Stack::next_deadline`] passes); both hand
+//! frames to transmit to a callback. Results (lease, ping outcome, DNS answer) come back as
+//! [`Event`]s from a bounded queue.
+//!
+//! Policy, in one place:
+//! - frames not addressed to our MAC or to broadcast are dropped; VLAN, IPv6 and 802.3 frames too;
+//! - before a lease is bound only DHCP replies (UDP 67 -> 68) are accepted;
+//! - after that IP packets must be for our address, the limited broadcast or the subnet broadcast;
+//!   echo requests are answered only when sent to our own unicast address;
+//! - UDP is accepted only for DHCP (port 68 from 67) and for the DNS query in flight (its random
+//!   source port, from the configured server); everything else is counted and dropped, no ICMP
+//!   error is generated;
+//! - a packet that cannot be sent because the next hop is not resolved is not queued: the ARP
+//!   request goes out and the owner of the packet (ping, DNS, DHCP) sends again on its own timer.
+use crate::arp::{self, Cache, Due, Lookup};
+use crate::dhcp::{self, Client, Dest, Lease};
+use crate::dns::{self, Answer, Resolver};
+use crate::eth::{self, MAX_FRAME};
+use crate::{Error, IP_ANY, IP_BROADCAST, Ipv4, MAC_BROADCAST, Mac, icmp, ipv4, udp};
+
+const ETH_IP: usize = eth::HEADER_LEN;
+const IP_UDP: usize = ETH_IP + ipv4::HEADER_LEN;
+const UDP_DATA: usize = IP_UDP + udp::HEADER_LEN;
+pub const EVENT_QUEUE: usize = 8;
+const PING_ID: u16 = 0x4645;
+const PING_DATA: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PingOk {
+    pub from: Ipv4,
+    pub rtt_ms: u64,
+    pub ttl: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    /// A lease was acquired or renewed and the interface is configured.
+    Lease(Lease),
+    /// The lease was refused (NAK) or ran out; the interface is unconfigured again.
+    LeaseLost,
+    /// DHCP gave up after its retries.
+    DhcpFailed,
+    /// Outcome of the echo request with this sequence number.
+    Ping {
+        seq: u16,
+        result: Result<PingOk, Error>,
+    },
+    /// Outcome of the DNS query.
+    Dns(Result<Answer, Error>),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub rx_frames: u32,
+    pub rx_dropped: u32,
+    pub tx_frames: u32,
+    pub events_dropped: u32,
+}
+
+struct Ping {
+    dst: Ipv4,
+    seq: u16,
+    sent_at: Option<u64>,
+    deadline: u64,
+}
+
+pub struct Stack {
+    mac: Mac,
+    ip: Ipv4,
+    mask: Ipv4,
+    gateway: Option<Ipv4>,
+    dns: Option<Ipv4>,
+    arp: Cache,
+    dhcp: Client,
+    resolver: Resolver,
+    ping: Option<Ping>,
+    ping_seq: u16,
+    ip_id: u16,
+    buf: [u8; MAX_FRAME],
+    events: [Option<Event>; EVENT_QUEUE],
+    ev_head: usize,
+    ev_len: usize,
+    stats: Stats,
+    last_drop: Option<Error>,
+    dhcp_failed_reported: bool,
+}
+
+impl Stack {
+    /// `seed` feeds transaction ids and ports (not a secret).
+    pub fn new(mac: Mac, seed: u32) -> Self {
+        Stack {
+            mac,
+            ip: IP_ANY,
+            mask: IP_ANY,
+            gateway: None,
+            dns: None,
+            arp: Cache::new(),
+            dhcp: Client::new(mac, seed ^ 0x9e37_79b9),
+            resolver: Resolver::new(seed ^ 0x85eb_ca6b),
+            ping: None,
+            ping_seq: 0,
+            ip_id: seed as u16,
+            buf: [0; MAX_FRAME],
+            events: [None; EVENT_QUEUE],
+            ev_head: 0,
+            ev_len: 0,
+            stats: Stats::default(),
+            last_drop: None,
+            dhcp_failed_reported: false,
+        }
+    }
+
+    pub fn mac(&self) -> Mac {
+        self.mac
+    }
+    /// Our address, or 0.0.0.0 while unconfigured.
+    pub fn ip(&self) -> Ipv4 {
+        self.ip
+    }
+    pub fn mask(&self) -> Ipv4 {
+        self.mask
+    }
+    pub fn gateway(&self) -> Option<Ipv4> {
+        self.gateway
+    }
+    pub fn dns_server(&self) -> Option<Ipv4> {
+        self.dns
+    }
+    pub fn configured(&self) -> bool {
+        self.ip != IP_ANY
+    }
+    pub fn dhcp_state(&self) -> dhcp::State {
+        self.dhcp.state()
+    }
+    pub fn dhcp_lease(&self) -> Option<&Lease> {
+        self.dhcp.lease()
+    }
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+    /// Reason the most recent dropped frame was dropped.
+    pub fn last_drop(&self) -> Option<Error> {
+        self.last_drop
+    }
+    pub fn arp_entries(&self) -> usize {
+        self.arp.len()
+    }
+
+    /// Oldest unread event.
+    pub fn take_event(&mut self) -> Option<Event> {
+        if self.ev_len == 0 {
+            return None;
+        }
+        let e = self.events[self.ev_head].take();
+        self.ev_head = (self.ev_head + 1) % EVENT_QUEUE;
+        self.ev_len -= 1;
+        e
+    }
+
+    fn push_event(&mut self, e: Event) {
+        if self.ev_len == EVENT_QUEUE {
+            // the consumer is not reading: keep the newest, count the loss
+            self.ev_head = (self.ev_head + 1) % EVENT_QUEUE;
+            self.ev_len -= 1;
+            self.stats.events_dropped += 1;
+        }
+        self.events[(self.ev_head + self.ev_len) % EVENT_QUEUE] = Some(e);
+        self.ev_len += 1;
+    }
+
+    /// Earliest time at which [`Stack::poll`] has work, for sleeping.
+    pub fn next_deadline(&self) -> Option<u64> {
+        [
+            self.dhcp.next_deadline(),
+            self.resolver.deadline(),
+            self.ping.as_ref().map(|p| p.deadline),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    fn on_link(&self, a: Ipv4) -> bool {
+        (0..4).all(|i| a[i] & self.mask[i] == self.ip[i] & self.mask[i])
+    }
+
+    fn subnet_broadcast(&self) -> Ipv4 {
+        let mut b = [0; 4];
+        for (i, v) in b.iter_mut().enumerate() {
+            *v = self.ip[i] | !self.mask[i];
+        }
+        b
+    }
+
+    /// Hardware address for a packet to `dst`: broadcast, or the next hop through the ARP cache.
+    fn route(&mut self, now: u64, dst: Ipv4) -> Result<Mac, Error> {
+        if dst == IP_BROADCAST {
+            return Ok(MAC_BROADCAST);
+        }
+        if !self.configured() {
+            return Err(Error::NotConfigured);
+        }
+        let hop = if self.on_link(dst) {
+            dst
+        } else {
+            self.gateway.ok_or(Error::NoRoute)?
+        };
+        match self.arp.lookup(hop, now)? {
+            Lookup::Hit(m) => Ok(m),
+            Lookup::Pending => Err(Error::NeedArp),
+            Lookup::Failed => Err(Error::ArpFailed),
+        }
+    }
+
+    /// Writes the IPv4 and Ethernet headers around a payload already placed at `IP_UDP..`.
+    fn finish_ip(
+        &mut self,
+        src: Ipv4,
+        dst: Ipv4,
+        dst_mac: Mac,
+        proto: u8,
+        payload_len: usize,
+    ) -> Result<usize, Error> {
+        self.ip_id = self.ip_id.wrapping_add(1);
+        let h = ipv4::Header {
+            src,
+            dst,
+            proto,
+            ttl: ipv4::DEFAULT_TTL,
+            id: self.ip_id,
+        };
+        ipv4::emit(&mut self.buf[ETH_IP..], &h, payload_len)?;
+        eth::emit(
+            &mut self.buf,
+            &eth::Header {
+                dst: dst_mac,
+                src: self.mac,
+                ethertype: eth::ETHERTYPE_IPV4,
+            },
+        )?;
+        Ok(ETH_IP + ipv4::HEADER_LEN + payload_len)
+    }
+
+    fn transmit(&mut self, n: usize, tx: &mut dyn FnMut(&[u8])) {
+        tx(&self.buf[..n]);
+        self.stats.tx_frames += 1;
+    }
+
+    fn send_arp(&mut self, p: &arp::Packet, dst_mac: Mac, tx: &mut dyn FnMut(&[u8])) {
+        let hdr = eth::Header {
+            dst: dst_mac,
+            src: self.mac,
+            ethertype: eth::ETHERTYPE_ARP,
+        };
+        // both writes fit: the buffer is a full frame
+        if eth::emit(&mut self.buf, &hdr).is_ok()
+            && let Ok(n) = arp::emit(&mut self.buf[ETH_IP..], p)
+        {
+            self.transmit(ETH_IP + n, tx);
+        }
+    }
+
+    /// Sends a UDP datagram whose payload is already at `UDP_DATA..UDP_DATA + len`.
+    fn send_udp_in_place(
+        &mut self,
+        src: Ipv4,
+        dst: Ipv4,
+        dst_mac: Mac,
+        ports: (u16, u16),
+        len: usize,
+        tx: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), Error> {
+        let seg_len = udp::HEADER_LEN + len;
+        udp::finish(
+            &mut self.buf[IP_UDP..IP_UDP + seg_len],
+            src,
+            dst,
+            &udp::Header {
+                src_port: ports.0,
+                dst_port: ports.1,
+            },
+        )?;
+        let n = self.finish_ip(src, dst, dst_mac, ipv4::PROTO_UDP, seg_len)?;
+        self.transmit(n, tx);
+        Ok(())
+    }
+
+    // ---- receive ----
+
+    /// Processes one received Ethernet frame. Dropped frames are counted and the reason kept in
+    /// [`Stack::last_drop`]; nothing a peer sends can make this panic or allocate.
+    pub fn rx(&mut self, now: u64, frame: &[u8], tx: &mut dyn FnMut(&[u8])) {
+        self.stats.rx_frames += 1;
+        if let Err(e) = self.rx_inner(now, frame, tx) {
+            self.stats.rx_dropped += 1;
+            self.last_drop = Some(e);
+        }
+    }
+
+    fn rx_inner(&mut self, now: u64, frame: &[u8], tx: &mut dyn FnMut(&[u8])) -> Result<(), Error> {
+        let (h, payload) = eth::parse(frame)?;
+        if h.dst != self.mac && h.dst != MAC_BROADCAST {
+            return Err(Error::NotForUs);
+        }
+        match h.ethertype {
+            eth::ETHERTYPE_ARP => self.rx_arp(now, &h, payload, tx),
+            eth::ETHERTYPE_IPV4 => self.rx_ip(now, payload, tx),
+            _ => Err(Error::Unsupported),
+        }
+    }
+
+    fn rx_arp(
+        &mut self,
+        now: u64,
+        h: &eth::Header,
+        payload: &[u8],
+        tx: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), Error> {
+        let p = arp::parse(payload)?;
+        if p.sha != h.src {
+            return Err(Error::BadAddress); // ARP sender differs from the Ethernet source
+        }
+        let to_us = self.configured() && p.tpa == self.ip;
+        let known_sender = p.spa != IP_ANY;
+        match p.op {
+            arp::OP_REQUEST => {
+                if known_sender {
+                    self.arp.learn(p.spa, p.sha, now, to_us);
+                }
+                if to_us {
+                    let reply = arp::Packet {
+                        op: arp::OP_REPLY,
+                        sha: self.mac,
+                        spa: self.ip,
+                        tha: p.sha,
+                        tpa: p.spa,
+                    };
+                    self.send_arp(&reply, p.sha, tx);
+                }
+            }
+            _ => {
+                // a reply is only believed when it is addressed to us and we are, or were, asking
+                if known_sender && to_us && p.tha == self.mac {
+                    self.arp.learn(p.spa, p.sha, now, false);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn rx_ip(&mut self, now: u64, payload: &[u8], tx: &mut dyn FnMut(&[u8])) -> Result<(), Error> {
+        let (ih, body) = ipv4::parse(payload)?;
+        if self.configured() {
+            if ih.dst != self.ip && ih.dst != IP_BROADCAST && ih.dst != self.subnet_broadcast() {
+                return Err(Error::NotForUs);
+            }
+        } else if ih.proto != ipv4::PROTO_UDP {
+            return Err(Error::NotForUs); // unconfigured: DHCP replies only
+        }
+        match ih.proto {
+            ipv4::PROTO_ICMP => self.rx_icmp(now, &ih, body, tx),
+            ipv4::PROTO_UDP => self.rx_udp(now, &ih, body),
+            _ => Err(Error::Unsupported),
+        }
+    }
+
+    fn rx_icmp(
+        &mut self,
+        now: u64,
+        ih: &ipv4::Header,
+        body: &[u8],
+        tx: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), Error> {
+        let echo = icmp::parse(body)?;
+        if !echo.reply {
+            if ih.dst != self.ip {
+                return Err(Error::NotForUs); // never answer broadcast pings
+            }
+            // answer along the path the request came (the sender must be resolvable)
+            let mac = self.route(now, ih.src)?;
+            let n = icmp::emit(
+                &mut self.buf[IP_UDP..],
+                &icmp::Echo {
+                    reply: true,
+                    ..echo
+                },
+            )?;
+            let total = self.finish_ip(self.ip, ih.src, mac, ipv4::PROTO_ICMP, n)?;
+            self.transmit(total, tx);
+            return Ok(());
+        }
+        let done = match &self.ping {
+            Some(p)
+                if echo.id == PING_ID
+                    && echo.seq == p.seq
+                    && ih.src == p.dst
+                    && ih.dst == self.ip
+                    && p.sent_at.is_some() =>
+            {
+                Some((p.seq, p.sent_at.unwrap_or(now)))
+            }
+            _ => None,
+        };
+        let Some((seq, sent)) = done else {
+            return Err(Error::Unsupported); // an echo reply nobody asked for
+        };
+        self.ping = None;
+        self.push_event(Event::Ping {
+            seq,
+            result: Ok(PingOk {
+                from: ih.src,
+                rtt_ms: now.saturating_sub(sent),
+                ttl: ih.ttl,
+            }),
+        });
+        Ok(())
+    }
+
+    fn rx_udp(&mut self, now: u64, ih: &ipv4::Header, body: &[u8]) -> Result<(), Error> {
+        let (uh, data) = udp::parse(body, ih.src, ih.dst)?;
+        if uh.dst_port == dhcp::CLIENT_PORT && uh.src_port == dhcp::SERVER_PORT {
+            let before = self.dhcp.state();
+            let ev = self.dhcp.handle(now, data)?;
+            match ev {
+                dhcp::Event::Bound(l) => {
+                    if self.ip != l.ip {
+                        self.arp.clear();
+                    }
+                    self.ip = l.ip;
+                    self.mask = l.mask;
+                    self.gateway = l.router;
+                    self.dns = l.dns;
+                    self.dhcp_failed_reported = false;
+                    self.push_event(Event::Lease(l));
+                }
+                dhcp::Event::Nak => self.unconfigure(before),
+                dhcp::Event::Offered | dhcp::Event::Ignored => {}
+            }
+            return Ok(());
+        }
+        if self.resolver.is_active()
+            && uh.dst_port == self.resolver.src_port()
+            && uh.src_port == dns::PORT
+            && Some(ih.src) == self.dns
+        {
+            if let Some(r) = self.resolver.handle(data) {
+                self.push_event(Event::Dns(r));
+            }
+            return Ok(());
+        }
+        Err(Error::Unsupported)
+    }
+
+    fn unconfigure(&mut self, _was: dhcp::State) {
+        if self.configured() {
+            self.push_event(Event::LeaseLost);
+        }
+        self.ip = IP_ANY;
+        self.mask = IP_ANY;
+        self.gateway = None;
+        self.dns = None;
+        self.arp.clear();
+    }
+
+    // ---- requests ----
+
+    /// Starts one echo request to `dst`; returns its sequence number. The outcome arrives as
+    /// [`Event::Ping`] (reply, `Timeout`, or `ArpFailed`). One request at a time.
+    pub fn ping(&mut self, now: u64, dst: Ipv4, timeout_ms: u64) -> Result<u16, Error> {
+        if self.ping.is_some() {
+            return Err(Error::Busy);
+        }
+        if !self.configured() {
+            return Err(Error::NotConfigured);
+        }
+        if dst == IP_ANY || dst == IP_BROADCAST || ipv4::is_multicast(dst) {
+            return Err(Error::BadAddress);
+        }
+        if !self.on_link(dst) && self.gateway.is_none() {
+            return Err(Error::NoRoute);
+        }
+        self.ping_seq = self.ping_seq.wrapping_add(1);
+        self.ping = Some(Ping {
+            dst,
+            seq: self.ping_seq,
+            sent_at: None,
+            deadline: now.saturating_add(timeout_ms),
+        });
+        Ok(self.ping_seq)
+    }
+
+    /// Starts a DNS A query for `name` against the server the lease named.
+    pub fn resolve(&mut self, now: u64, name: &str) -> Result<(), Error> {
+        if !self.configured() || self.dns.is_none() {
+            return Err(Error::NotConfigured);
+        }
+        self.resolver.start(name.as_bytes(), now)
+    }
+
+    /// Abandons the outstanding DNS query, if any.
+    pub fn cancel_resolve(&mut self) {
+        self.resolver.cancel();
+    }
+
+    // ---- timers ----
+
+    /// Runs everything that is due: DHCP messages, ARP requests, the ping and the DNS query.
+    pub fn poll(&mut self, now: u64, tx: &mut dyn FnMut(&[u8])) {
+        self.poll_dhcp(now, tx);
+        self.poll_ping(now, tx);
+        self.poll_dns(now, tx);
+        while let Some(d) = self.arp.poll(now) {
+            if let Due::Request(ip) = d {
+                let req = arp::Packet {
+                    op: arp::OP_REQUEST,
+                    sha: self.mac,
+                    spa: self.ip,
+                    tha: [0; 6],
+                    tpa: ip,
+                };
+                self.send_arp(&req, MAC_BROADCAST, tx);
+            }
+            // GaveUp: the entry is now Failed; the ping or query that needed it sees ArpFailed
+        }
+    }
+
+    fn poll_dhcp(&mut self, now: u64, tx: &mut dyn FnMut(&[u8])) {
+        let before = self.dhcp.state();
+        self.dhcp.tick(now);
+        // the lease ran out in this tick (the client is back in Init)
+        if matches!(
+            before,
+            dhcp::State::Bound | dhcp::State::Renewing | dhcp::State::Rebinding
+        ) && self.dhcp.lease().is_none()
+        {
+            self.unconfigure(before);
+        }
+        // a unicast renewal needs the server's hardware address first: ask, and hold the message
+        // back (without using up one of its retries) until it is known
+        let mut server_mac = None;
+        if self.dhcp.state() == dhcp::State::Renewing
+            && let Some(l) = self.dhcp.lease().copied()
+        {
+            match self.route(now, l.server) {
+                Ok(m) => server_mac = Some(m),
+                Err(_) => return,
+            }
+        }
+        let out = match self.dhcp.poll(now, &mut self.buf[UDP_DATA..]) {
+            Ok(o) => o,
+            Err(_) => return, // only NoSpace/BadLease from an impossible state; nothing to send
+        };
+        let after = self.dhcp.state();
+        if after == dhcp::State::Failed && !self.dhcp_failed_reported {
+            self.dhcp_failed_reported = true;
+            self.push_event(Event::DhcpFailed);
+        }
+        let Some((n, dest)) = out else { return };
+        let (dst, mac) = match dest {
+            Dest::Broadcast => (IP_BROADCAST, MAC_BROADCAST),
+            Dest::Server(s) => match server_mac {
+                Some(m) => (s, m),
+                None => return, // ARP request goes out; the client retransmits
+            },
+        };
+        let _ = self.send_udp_in_place(
+            self.ip,
+            dst,
+            mac,
+            (dhcp::CLIENT_PORT, dhcp::SERVER_PORT),
+            n,
+            tx,
+        );
+    }
+
+    fn poll_ping(&mut self, now: u64, tx: &mut dyn FnMut(&[u8])) {
+        let Some(p) = &self.ping else { return };
+        let (dst, seq, sent, deadline) = (p.dst, p.seq, p.sent_at, p.deadline);
+        if now >= deadline {
+            self.ping = None;
+            self.push_event(Event::Ping {
+                seq,
+                result: Err(Error::Timeout),
+            });
+            return;
+        }
+        if sent.is_some() {
+            return;
+        }
+        match self.route(now, dst) {
+            Ok(mac) => {
+                let mut data = [0u8; PING_DATA];
+                for (i, b) in data.iter_mut().enumerate() {
+                    *b = 0x61 + (i % 26) as u8;
+                }
+                let sent_ok = icmp::emit(
+                    &mut self.buf[IP_UDP..],
+                    &icmp::Echo {
+                        reply: false,
+                        id: PING_ID,
+                        seq,
+                        data: &data,
+                    },
+                )
+                .and_then(|n| self.finish_ip(self.ip, dst, mac, ipv4::PROTO_ICMP, n));
+                match sent_ok {
+                    Ok(total) => {
+                        self.transmit(total, tx);
+                        if let Some(p) = &mut self.ping {
+                            p.sent_at = Some(now);
+                        }
+                    }
+                    Err(e) => {
+                        self.ping = None;
+                        self.push_event(Event::Ping {
+                            seq,
+                            result: Err(e),
+                        });
+                    }
+                }
+            }
+            Err(Error::NeedArp) => {}
+            Err(e) => {
+                self.ping = None;
+                self.push_event(Event::Ping {
+                    seq,
+                    result: Err(e),
+                });
+            }
+        }
+    }
+
+    fn poll_dns(&mut self, now: u64, tx: &mut dyn FnMut(&[u8])) {
+        if !self.resolver.is_active() {
+            return;
+        }
+        let Some(server) = self.dns else {
+            self.resolver.cancel();
+            self.push_event(Event::Dns(Err(Error::NotConfigured)));
+            return;
+        };
+        // resolve the next hop first so that a send is never wasted on an unresolved server
+        let mac = match self.route(now, server) {
+            Ok(m) => m,
+            Err(Error::NeedArp) => return,
+            Err(e) => {
+                self.resolver.cancel();
+                self.push_event(Event::Dns(Err(e)));
+                return;
+            }
+        };
+        match self.resolver.poll(now, &mut self.buf[UDP_DATA..]) {
+            Ok(Some(n)) => {
+                let sp = self.resolver.src_port();
+                if let Err(e) = self.send_udp_in_place(self.ip, server, mac, (sp, dns::PORT), n, tx)
+                {
+                    self.resolver.cancel();
+                    self.push_event(Event::Dns(Err(e)));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => self.push_event(Event::Dns(Err(e))),
+        }
+    }
+}

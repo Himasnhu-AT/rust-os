@@ -13,6 +13,10 @@ trap 'rm -rf "$dir"' EXIT
 dd if=/dev/zero of="$disk" bs=1048576 count=8 2>/dev/null
 disk_args="-drive if=none,id=d0,file=$disk,format=raw -device virtio-blk-device,drive=d0"
 if [ "${KTEST_NO_DISK:-0}" = 1 ]; then disk_args=""; fi
+# A virtio-net NIC on QEMU user networking (slirp: gateway 10.0.2.2, DNS 10.0.2.3, DHCP lease 10.0.2.15).
+# KTEST_NO_NET=1 boots without it and then requires the kernel's explicit "virtio-net SKIPPED" line.
+net_args="-netdev user,id=n0 -device virtio-net-device,netdev=n0"
+if [ "${KTEST_NO_NET:-0}" = 1 ]; then net_args=""; fi
 status=0
 # The login scenario reads the console: ferrite.login-test=1 enables it, and the serial input is a fifo
 # that a feeder fills, step by step, after it has seen each prompt in the log. Nothing is timed by
@@ -22,7 +26,7 @@ fifo=$dir/in
 mkfifo "$fifo"
 exec 3<>"$fifo" # keeps the write end open for the whole run, so QEMU never sees end of input
 # shellcheck disable=SC2086
-timeout 240 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -nographic -semihosting $disk_args \
+timeout 240 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -nographic -semihosting $disk_args $net_args \
   -append "ferrite.login-test=1" -kernel target/aarch64-unknown-none-softfloat/debug/kernel <"$fifo" >"$log" 2>&1 &
 qpid=$!
 
@@ -208,6 +212,23 @@ else
   echo "$out" | grep -q "selftest: virtio-blk OK (.* sectors, first/last/middle patterned and restored"
   # the self-test is non-destructive: the host image must be all zeros again
   [ "$(cksum <"$disk")" = "$(head -c 8388608 /dev/zero | cksum)" ]
+fi
+if [ "${KTEST_NO_NET:-0}" = 1 ]; then
+  echo "$out" | grep -q "selftest: virtio-net SKIPPED: no virtio-net device attached"
+  ! echo "$out" | grep -q "selftest: net DHCP OK"
+else
+  # QEMU user networking is deterministic: fixed lease, gateway, DNS server and MAC
+  echo "$out" | grep -q "^net: virtio-net up, mac 52:54:00:12:34:56"
+  echo "$out" | grep -q "^net: DHCP lease 10.0.2.15 mask 255.255.255.0 gateway 10.0.2.2 dns 10.0.2.3 server 10.0.2.2 "
+  echo "$out" | grep -q "selftest: net DHCP OK (ip 10.0.2.15 mask 255.255.255.0 gateway 10.0.2.2 dns 10.0.2.3 mac 52:54:00:12:34:56)"
+  echo "$out" | grep -q "selftest: net ICMP OK (kernel ping 10.0.2.2 replied in [0-9]* ms)"
+  # the EL0 ping tool: three replies out of three, then a success exit
+  echo "$out" | grep -q "ping: PING 10.0.2.2 (default gateway)"
+  echo "$out" | grep -q "ping: reply from 10.0.2.2: seq=1 time=[0-9]* ms"
+  echo "$out" | grep -q "ping: 3/3 replies from 10.0.2.2"
+  echo "$out" | grep -q "selftest: virtio-net OK (DHCP, ARP, ICMP echo from kernel and EL0)"
+  # DNS depends on the host's resolver: the line must exist (answer or explicit error), its content is not asserted
+  echo "$out" | grep -q "selftest: net DNS "
 fi
 echo "$out" | grep -q "selftest: user mode OK"
 echo "$out" | grep -q "dtb: .*memory (1073741824, 536870912)"

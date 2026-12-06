@@ -80,6 +80,7 @@ fn main() {
         "blocker-recv",
         "blocker-send",
         "capfill",
+        "ping",
         "contest",
         "blocker-console",
         "argcheck",

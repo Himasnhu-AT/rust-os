@@ -19,6 +19,7 @@ libfuzzer-sys = "0.4"
 elf = { path = "../libs/elf" }
 fdt = { path = "../libs/fdt" }
 fsh = { path = "../libs/fsh" }
+net = { path = "../libs/net" }
 
 [[bin]]
 name = "elf"
@@ -37,6 +38,27 @@ bench = false
 [[bin]]
 name = "fsh"
 path = "fuzz_targets/fsh.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_frame"
+path = "fuzz_targets/net_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_dhcp"
+path = "fuzz_targets/net_dhcp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_dns"
+path = "fuzz_targets/net_dns.rs"
 test = false
 doc = false
 bench = false
