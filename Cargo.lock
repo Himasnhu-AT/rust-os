@@ -102,11 +102,13 @@ dependencies = [
  "linked_list_allocator",
  "net",
  "perm",
+ "pipe",
  "psinfo",
  "sandbox",
  "session",
  "spawnargs",
  "spin",
+ "utilspec",
 ]
 
 [[package]]
@@ -145,6 +147,10 @@ version = "0.1.0"
 
 [[package]]
 name = "perm"
+version = "0.1.0"
+
+[[package]]
+name = "pipe"
 version = "0.1.0"
 
 [[package]]
@@ -205,8 +211,13 @@ dependencies = [
  "perm",
  "psinfo",
  "spawnargs",
+ "utilspec",
  "vfs",
 ]
+
+[[package]]
+name = "utilspec"
+version = "0.1.0"
 
 [[package]]
 name = "vfs"
