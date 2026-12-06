@@ -123,6 +123,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "manifest"
+version = "0.1.0"
+
+[[package]]
 name = "net"
 version = "0.1.0"
 
@@ -169,6 +173,7 @@ dependencies = [
  "perm",
  "psinfo",
  "spawnargs",
+ "vfs",
 ]
 
 [[package]]

@@ -469,7 +469,7 @@ fn mv_edge_cases() {
     assert!(t.sys.stat("/e/dd").is_ok());
     t.fails("mv /e/renamed /e/renamed", 1, "same file");
     t.fails("mv /nope /x", 1, "no such file");
-    t.fails("mv / /x", 1, "root");
+    t.fails("mv / /x", 1, "refusing to move protected system path '/'");
     t.fails("mv /e /e/dd/inside", 1, ""); // into its own subtree: the server refuses
     assert!(t.sys.stat("/e/dd").is_ok());
     t.out("echo a > /a; echo b > /b; mkdir /dst");
@@ -492,8 +492,12 @@ fn rm_edge_cases() {
     t.out("rm /top");
     assert!(t.sys.stat("/top").is_err());
     t.fails("rmdir /d", 1, "directory not empty");
-    t.fails("rm -r /", 1, "refusing to remove '/'");
-    t.fails("rm -r /d/..", 1, "refusing to remove '/'");
+    t.fails("rm -r /", 1, "refusing to remove protected system path '/'");
+    t.fails(
+        "rm -r /d/..",
+        1,
+        "refusing to remove protected system path '/'",
+    );
     t.out("cd /d/x");
     t.fails("rm -r /d", 1, "refusing to remove the current directory");
     t.fails("rm -r .", 1, "refusing");
@@ -757,4 +761,47 @@ fn write_errors_are_reported() {
     t.out("echo x > /f");
     t.sys.fail_write_after = Some(0);
     t.fails("echo hi > /f", 1, "write error: no space");
+}
+
+#[test]
+fn system_paths_cannot_be_removed_or_moved() {
+    let mut t = T::new();
+    t.out("mkdir /etc /tmp /home /home/root /home/alice /scratch");
+    t.out("echo root:x:0:0 > /etc/passwd; echo keep > /home/root/note; echo a > /home/alice/f");
+    // the whole operand is refused, with its name, and nothing below it is touched
+    for p in [
+        "/etc",
+        "/etc/",
+        "/home/root",
+        "/home",
+        "/tmp",
+        "/etc/passwd",
+        "/etc/../etc",
+        "/./home//root",
+    ] {
+        t.fails(&format!("rm -rf {p}"), 1, "protected system path");
+        t.fails(&format!("rm {p}"), 1, "protected system path");
+        t.fails(&format!("rmdir {p}"), 1, "protected system path");
+        t.fails(&format!("mv {p} /scratch/x"), 1, "protected system path");
+    }
+    assert_eq!(t.file("/etc/passwd"), b"root:x:0:0\n");
+    assert_eq!(t.file("/home/root/note"), b"keep\n");
+    assert_eq!(t.file("/home/alice/f"), b"a\n");
+    // from a protected directory, relative and parent forms are refused too
+    t.out("cd /etc");
+    t.fails("rm -rf ../etc", 1, "protected system path");
+    t.fails("rm -f passwd", 1, "protected system path");
+    t.fails("mv passwd /scratch/p", 1, "protected system path");
+    t.out("cd /");
+    // renaming onto an existing protected name is refused by the file service itself
+    t.out("echo evil > /scratch/passwd");
+    t.fails("mv /scratch/passwd /etc/passwd", 1, "protected system path");
+    assert_eq!(t.file("/etc/passwd"), b"root:x:0:0\n");
+    // a directory moved *into* a protected one is an ordinary move
+    t.out("mkdir /scratch/in; mv /scratch/in /home/root");
+    t.out("rmdir /home/root/in");
+    // unprotected neighbours and children can still be removed
+    t.out("rm -rf /home/alice /scratch");
+    assert!(t.sys.stat("/home/alice").is_err());
+    t.out("echo x > /tmp/t; rm /tmp/t");
 }

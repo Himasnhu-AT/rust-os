@@ -100,6 +100,39 @@ pub struct Vfs {
     used: usize,
     /// Open-handle counts: a pinned node survives losing its last name (POSIX unlink-while-open).
     pins: BTreeMap<Ino, u32>,
+    /// Extra protected paths added with [Vfs::protect] (normalized, absolute), beside [SYSTEM_PATHS].
+    extra_protected: Vec<String>,
+}
+
+/// Paths that can never be removed or moved (nor replaced by a rename or link), whoever asks and
+/// however the path is spelled. The check is made by directory entry and by directory identity,
+/// not by string, so relative paths, "..", trailing slashes and symlinks to these paths are all
+/// covered. The contents of a protected directory are not protected (except the protected files
+/// and directories below it): children may be removed and created as usual.
+pub const SYSTEM_PATHS: [&str; 15] = [
+    "/",
+    "/bin",
+    "/etc",
+    "/dev",
+    "/home",
+    "/mnt",
+    "/opt",
+    "/root",
+    "/tmp",
+    "/usr",
+    "/var",
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/shadow",
+    "/home/root",
+];
+
+/// Whether an absolute path is, lexically, one of [SYSTEM_PATHS]. Clients that cannot ask a
+/// [Vfs] (they only reach it over IPC) use this to refuse early with a clear message; the Vfs
+/// itself decides by directory entry and stays authoritative.
+pub fn is_system_path(abs: &str) -> bool {
+    let n = normalize(abs);
+    SYSTEM_PATHS.contains(&n.as_str())
 }
 
 impl Default for Vfs {
@@ -161,6 +194,89 @@ impl Vfs {
             capacity: DEFAULT_CAPACITY,
             used: 0,
             pins: BTreeMap::new(),
+            extra_protected: Vec::new(),
+        }
+    }
+
+    /// Protects one more path (and every directory above it, so it cannot be moved away inside
+    /// its parent). Returns Inval for a relative path. Idempotent.
+    pub fn protect(&mut self, path: &str) -> Res<()> {
+        if !path.starts_with('/') {
+            return Err(Errno::Inval);
+        }
+        let mut cur = String::new();
+        for comp in normalize(path).split('/').filter(|c| !c.is_empty()) {
+            cur.push('/');
+            cur.push_str(comp);
+            if !SYSTEM_PATHS.contains(&cur.as_str()) && !self.extra_protected.contains(&cur) {
+                self.extra_protected.push(cur.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn protected_list(&self) -> impl Iterator<Item = &str> {
+        SYSTEM_PATHS
+            .iter()
+            .copied()
+            .chain(self.extra_protected.iter().map(String::as_str))
+    }
+
+    /// True when the directory entry (parent, name) is where a protected path lives.
+    fn slot_protected(&self, parent: Ino, name: &str) -> bool {
+        self.protected_list().any(|q| {
+            q != "/" && matches!(self.split_parent("/", q), Ok((p, n)) if p == parent && n == name)
+        })
+    }
+
+    /// True when the inode is a directory that a protected path names (the root included).
+    fn dir_protected(&self, ino: Ino) -> bool {
+        if ino == 0 {
+            return true;
+        }
+        matches!(
+            self.node(ino),
+            Ok(Node {
+                kind: Kind::Dir { .. },
+                ..
+            })
+        ) && self
+            .protected_list()
+            .any(|q| matches!(self.resolve("/", q, true), Ok(i) if i == ino))
+    }
+
+    /// Whether path names a protected entry itself (last symlink not followed): by its directory
+    /// entry (so a symlink in the middle of the path or a hard link to the name changes nothing)
+    /// or, for directories, by identity ("/", ".", "..", "dir/..", "link/" to a protected dir).
+    pub fn is_protected(&self, cwd: &str, path: &str) -> bool {
+        if path.is_empty() {
+            return false;
+        }
+        if let Ok((p, name)) = self.split_parent(cwd, path)
+            && self.slot_protected(p, &name)
+        {
+            return true;
+        }
+        matches!(self.resolve(cwd, path, false), Ok(i) if self.dir_protected(i))
+    }
+
+    /// Refuses (Perm) removing or moving a protected entry. unlink, rmdir and rename call this
+    /// themselves; services that run their own checks first call it so a refusal is Perm, not
+    /// whatever an earlier check says about a path such as "/".
+    pub fn check_removable(&self, cwd: &str, path: &str) -> Res<()> {
+        if self.is_protected(cwd, path) {
+            Err(Errno::Perm)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Refuses (Perm) replacing an existing protected entry (rename target, link name).
+    pub fn check_replaceable(&self, cwd: &str, path: &str) -> Res<()> {
+        if self.is_protected(cwd, path) && self.resolve(cwd, path, false).is_ok() {
+            Err(Errno::Perm)
+        } else {
+            Ok(())
         }
     }
 
@@ -548,6 +664,7 @@ impl Vfs {
 
     /// Hard link (files only).
     pub fn link(&mut self, cwd: &str, existing: &str, newpath: &str) -> Res<()> {
+        self.check_replaceable(cwd, newpath)?;
         let src = self.resolve(cwd, existing, false)?;
         if matches!(self.node(src)?.kind, Kind::Dir { .. }) {
             return Err(Errno::Perm);
@@ -673,6 +790,7 @@ impl Vfs {
     }
 
     pub fn unlink(&mut self, cwd: &str, path: &str) -> Res<()> {
+        self.check_removable(cwd, path)?;
         let (p, name) = self.split_parent(cwd, path)?;
         let ino = *self.entries(p)?.get(&name).ok_or(Errno::NoEnt)?;
         if matches!(self.node(ino)?.kind, Kind::Dir { .. }) {
@@ -686,6 +804,7 @@ impl Vfs {
     }
 
     pub fn rmdir(&mut self, cwd: &str, path: &str) -> Res<()> {
+        self.check_removable(cwd, path)?;
         let (p, name) = self.split_parent(cwd, path)?;
         let ino = *self.entries(p)?.get(&name).ok_or(Errno::NoEnt)?;
         if !self.entries(ino)?.is_empty() {
@@ -701,6 +820,8 @@ impl Vfs {
     }
 
     pub fn rename(&mut self, cwd: &str, from: &str, to: &str) -> Res<()> {
+        self.check_removable(cwd, from)?;
+        self.check_replaceable(cwd, to)?;
         let (fp, fname) = self.split_parent(cwd, from)?;
         let ino = *self.entries(fp)?.get(&fname).ok_or(Errno::NoEnt)?;
         let (tp, tname) = self.split_parent(cwd, to)?;

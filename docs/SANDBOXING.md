@@ -1,0 +1,361 @@
+# Application sandboxing: research and design
+
+Status: **design, plus one implemented step** (`libs/manifest`, host-tested). Nothing in the kernel enforces sandboxing yet; section 3 lists
+exactly what is missing. Every claim about Ferrite below names the file and line it was read from (lines as of the commit this document was
+written against; they drift, the file names do not).
+
+Goal, as given: **every installed application and every non-system-level process runs sandboxed**, as prevention, not detection. "Sandboxed" here
+means: the process holds an explicit, minimal set of capabilities, runs under a syscall allow-list for its class, has hard resource limits, has its
+own identity, and cannot widen any of these. The way to get there is to remove ambient authority from the kernel ABI, not to bolt a filter on top
+(section 6 explains why a filter alone is not the answer).
+
+## 1. Summary of the design
+
+1. **Process classes.** `system` (started by `init` from the boot list: `vfsd`, `authd`, `netd`, compositor, `appd`, `auditd`), `session` (login
+   shell and the tools a user runs from it), `app`, `helper`. Only `system` is unsandboxed in the sense of "not manifest-limited"; it is still
+   given only the capabilities `init` passes it, and it is the trusted computing base (TCB) that this design keeps small and fuzzed.
+2. **Manifest + signed install record.** An app declares what it wants in a canonical text manifest (implemented: `libs/manifest`). Installing
+   produces a record binding manifest bytes, their hash, the *granted* subset, the allocated uid/gid and a signature. Signing is planned (needs
+   Ed25519, M18); until then records are marked unsigned and refused outside development mode.
+3. **`appd`, the launcher/broker.** The only process that can start apps. It reads install records, allocates the app's identity, builds exactly
+   the capability set the record grants (private data root, picker-granted directories, network classes, window, service connections) and spawns
+   the app into a **job** (a group with shared limits that dies as a unit). Apps never ask for authority by name at run time; they receive handles.
+4. **Namespace by capability.** The file service gets a per-session *root*; a sandboxed session cannot name anything outside it (no absolute paths,
+   no `..` above the root, absolute symlinks re-based, "resolve beneath"). Services are reached through handles wired at spawn; there is no
+   global name an app can look up.
+5. **Kernel syscall filter per class** (static tables, default deny, ratchet-only), as defence in depth *and* to make the ambient calls that exist
+   today (`SYS_PS`, `SYS_NET_*`, `SYS_CONSOLE_READ`, name-based `SYS_SPAWN`) unreachable to apps while they are being replaced by capabilities.
+6. **Per-job limits** (memory pages, processes, handles, shm pages, CPU share, IPC rate, spawn depth), charged in the kernel, hierarchical (a child's
+   budget is part of its parent's).
+7. **Per-app uid/gid** (never 0, from a reserved range) so the existing permission checks (`libs/perm`) are a second, independent layer.
+8. **Audit log** of every denial, quota hit, spawn and kill, from a bounded kernel ring to `auditd`; **break-glass** is a build-time feature *and* a
+   boot flag, prints a banner, taints every process, and can never widen beyond the hard ceilings.
+9. **Negative boot tests**: an adversarial program tries every escape in section 9 on every CI run; the manifest parser and the other new parsers are
+   fuzzed; attenuation is property-tested.
+
+## 2. Research: what other systems do, and what we take
+
+Reachability of every URL was checked (HTTP 200) when this was written. The descriptions below are from the cited documents and from established
+background knowledge; where a number or version matters it is left out rather than guessed.
+
+| System | Mechanism | What Ferrite takes | Source |
+|---|---|---|---|
+| **seL4 / L4** | Capabilities are the only authority; rights on a capability (including *grant*) bound how it can be passed on; badges identify clients of one endpoint; kernel memory is allocated from caller-owned untyped memory, so memory use is accounted by construction; revocation by deleting derived capabilities. Isolation and *authority confinement* were machine-checked for the kernel. | The model Ferrite already has (rights shrink, badges). Take: a **grant right that is off by default** for caps handed to apps (confinement), **revocation**, and memory accounting as a first-class kernel concept. | seL4 reference manual, https://sel4.systems/Info/Docs/seL4-manual-latest.pdf ; capabilities tutorial, https://docs.sel4.systems/Tutorials/capabilities.html |
+| **Fuchsia / Zircon** | Processes start with *no* ambient authority: only the handles and the namespace (a table of directory handles) their creator gives them. Handles carry rights. **Jobs** group processes, carry policy and limits, and killing a job kills the tree. The component framework declares in a manifest what a component `use`s, and parents `offer` capabilities down (capability routing); the component's namespace is built from that. | Manifest-declared needs, parent routes caps; job object for limits and tree kill; no global filesystem namespace. | https://fuchsia.dev/fuchsia-src/concepts/components/v2/introduction ; https://fuchsia.dev/fuchsia-src/concepts/kernel/concepts ; https://fuchsia.dev/fuchsia-src/concepts/process/namespaces ; https://fuchsia.dev/fuchsia-src/reference/kernel_objects/job |
+| **Capsicum** (FreeBSD) | A process calls `cap_enter` and drops into *capability mode*, a one-way door: no global namespaces (no open by absolute path); file descriptors carry fine-grained rights (`cap_rights_limit`); lookups relative to a directory descriptor may not escape it (no `..` above, no absolute paths). Privileged work is delegated to helper processes (Casper). | One-way ratchet; **directory handle as the unit of file authority with lookups confined beneath it** (this is the fix for Ferrite's global-root file service); broker for what cannot be a capability. | R. Watson et al., "Capsicum: practical capabilities for UNIX", USENIX Security 2010, https://www.usenix.org/legacy/event/sec10/tech/full_papers/Watson.pdf ; https://man.freebsd.org/cgi/man.cgi?query=capsicum&sektion=4 |
+| **OpenBSD pledge / unveil** | `pledge` takes a list of promise classes ("stdio rpath inet ..."); later calls can only remove promises; a violation kills the process and is logged. `unveil` restricts the visible filesystem to listed paths and can be locked. Designed so applying it to existing programs is cheap. | The manifest is a signed pledge+unveil, applied by the launcher *before* the first instruction of the app; violations are fatal and audited (`SYS_*` outside the class = kill + log, not `ENOSYS`). A "learn" mode in development reports over- and under-declaration. | https://man.openbsd.org/pledge.2 ; https://man.openbsd.org/unveil.2 |
+| **Linux seccomp-bpf, Landlock, namespaces, cgroups** | seccomp: a filter, installed once, inherited, only ever stackable to stricter; needs *no_new_privs*; actions kill/errno/trap/notify/log. The kernel documentation warns that argument-pointer inspection is subject to races (TOCTOU), so filters should decide on syscall number and by-value arguments. Landlock: unprivileged, stackable, path-beneath filesystem rules. Namespaces give separate views (mount, pid, net, user, ipc); cgroup v2 gives memory/pids/cpu limits. | Ratchet-only filters keyed on number and by-value args, never on user pointers; resolve-beneath lookups (`openat2` `RESOLVE_BENEATH`); limits as a hierarchy. Linux's problem is that everything is **opt-in on top of an ambient-authority ABI**; Ferrite can make it the default. | https://docs.kernel.org/userspace-api/seccomp_filter.html ; https://docs.kernel.org/userspace-api/landlock.html ; https://man7.org/linux/man-pages/man7/namespaces.7.html ; https://docs.kernel.org/admin-guide/cgroup-v2.html ; https://man7.org/linux/man-pages/man2/openat2.2.html |
+| **macOS App Sandbox** | Entitlements, stored in the code signature, declare access (network client/server, user-selected files, ...). Each sandboxed app has a *container* directory. Files outside it come only through the system open/save panel (the **powerbox**), which runs outside the app and returns a scoped grant. Enforced in-kernel by Seatbelt profiles. Mandatory for the Mac App Store, optional elsewhere. | Container = private data root; **powerbox/picker** as the only way to widen file access, run by a trusted process; entitlements reviewed at install. Lesson: optional sandboxing leaves unsandboxed apps, so ours is mandatory for every non-system process. | https://developer.apple.com/documentation/security/app_sandbox ; https://developer.apple.com/documentation/bundleresources/entitlements ; https://developer.apple.com/library/archive/documentation/Security/Conceptual/AppSandboxDesignGuide/AboutAppSandbox/AboutAppSandbox.html |
+| **Android** | Every app gets its own Linux uid (kernel DAC separates apps) *and* an SELinux domain (MAC) *and* a seccomp filter; private data directory mode-restricted to the app uid; permissions declared in a manifest, some granted by the user at run time; apps are spawned by a zygote. | **Two independent layers** (capabilities + uid) so a bug in one is not a full escape; per-app uid from a reserved range; manifest permissions plus run-time user grants. | https://source.android.com/docs/security/app-sandbox ; https://source.android.com/docs/security/features/selinux |
+| **WASI** | A module can touch only what it was *given*: preopened directory handles and other resource handles; paths resolve beneath the handle; no ambient filesystem or network. | Same shape as our fs root capability; WebAssembly is a candidate *inner* sandbox for plugins and untrusted scripts inside an app (roadmap stretch item). | https://github.com/WebAssembly/WASI/blob/main/docs/Capabilities.md ; https://wasi.dev/ |
+| **Chrome** | Browser process is the privileged *broker*; renderers are heavily sandboxed *targets* that can only ask the broker over IPC, and the broker checks every request against policy. Layered: namespaces/restricted token/job, then a syscall filter. | Broker pattern for `appd`, `netd`, picker: **every broker API is attack surface, so keep it small, strictly parsed, fuzzed**. Layering. | https://chromium.googlesource.com/chromium/src/+/main/docs/design/sandbox.md |
+| **Firefox** | Multi-process with content processes in sandboxes of increasing strictness levels; file and other access brokered by the parent. | Same lesson; "levels" map to our process classes. | https://wiki.mozilla.org/Security/Sandbox ; https://firefox-source-docs.mozilla.org/dom/ipc/process_model.html |
+| **gVisor** | A user-space kernel ("Sentry") re-implements the Linux syscall surface so the application never talks to the host kernel directly; file access through a separate process (gofer); the sentry itself runs under a tight host seccomp filter. | Not adopted (Ferrite already has a ~20-call ABI, which *is* the reduced surface). The lesson kept: layer the sandbox so one bug is not total, and keep the privileged helper's own surface minimal. | https://gvisor.dev/docs/architecture_guide/security/ |
+| **Genode** | A tree of components. A parent starts a child and **routes** to it only the services it may use; the parent donates part of its own RAM and CPU quota to the child (resource trading), so a child can never consume more than its parent has. | Quotas are hierarchical and part of the contract: a child's limits are carved from its parent's (`libs/manifest::Limits::within`, `spawn_check`). | https://genode.org/documentation/genode-foundations/ ; https://genode.org/documentation/genode-foundations/23.05/architecture/Resource_trading.html |
+| **Theory** | The confused deputy: a privileged service that uses its own authority on behalf of a client's *name* can be tricked; capabilities bind designation and authority together. Confinement problem: a program must not be able to leak through channels it was not given. Design principles: least privilege, fail-safe defaults, complete mediation. | Principles in section 5. Every service must act with the *client's* capability, never with its own on a client-supplied name (fixes in section 6.4). | N. Hardy, "The Confused Deputy", ACM SIGOPS OSR 22(4), 1988, http://www.cap-lore.com/CapTheory/ConfusedDeputy.html ; B. Lampson, "A Note on the Confinement Problem", CACM 16(10), 1973 (no URL checked) ; Saltzer and Schroeder, "The Protection of Information in Computer Systems", 1975, https://www.cs.virginia.edu/~evans/cs551/saltzer/ |
+
+## 3. What this kernel has and lacks today
+
+Read for this document: `README.md`, `docs/ROADMAP.md`, `kernel/src/{ipc,syscall,sched,proc}.rs`, `libs/{fsserver,vfs,perm,authd}`,
+`userland/{vfsd,sh}`, `userland/src/bin/{init,authd,login}.rs`.
+
+### Strengths to build on
+- Handles are indices into a per-process table; only the kernel creates them (`ipc.rs` `CapTable`).
+- Rights only shrink on `derive`; a badge can be set once (`ipc.rs:88`, test: echo-client). Sends need `R_SEND`, transfers need `R_GRANT` (`syscall.rs:136-179`).
+- A receive buffer must hold the maximum message and a cap slot is reserved before blocking, so nothing is dropped or truncated (`syscall.rs:179-223`).
+- A process may kill only processes it spawned (`sched.rs:523`); kernel threads cannot be killed.
+- User pointers are validated; EL0 has its own address space, W^X, and kernel text is not mapped for EL0.
+- The file service already derives *who the client is* from the capability badge and binds that badge to credentials over a control channel, not from
+  the request (`libs/fsserver/src/lib.rs:12-67, 221`); `authd` is the only holder of the bind capability besides `init`.
+- Parsers are `forbid(unsafe_code)`, strict, and fuzzed; leak counters (live endpoints, shm, frames) are asserted at the end of the boot test.
+
+### Gaps (each one is a reason a malicious app would succeed today)
+| # | Gap | Where |
+|---|---|---|
+| G1 | **Any process can start any built-in program by name**, including `init`, `vfsd`, `authd`, `installer`; the child gets no identity and no depth limit. This is spawn escalation and the shell does it for every command. | `syscall.rs:303-350` (`SYS_SPAWN`), `proc.rs:232` (`PROGRAMS`), `userland/sh/src/main.rs:92` |
+| G2 | A process has **no class, no uid, no limits, no usage counters**. | `sched.rs:62-91` (`Thread`) |
+| G3 | **Process/thread limit is global**: `MAX_THREADS = 128`, and `MAX_EXIT_RECORDS = 256`. A spawn bomb is a system-wide denial of service, and it starves `init` restarts and `login`. | `sched.rs:127, 253, 111` |
+| G4 | **No memory quota.** `SYS_SHM_CREATE` allows 16 pages per call and unlimited calls; ELF/stack mapping is unaccounted. Kernel heap exhaustion is a **panic** (the documented, tested behaviour), so a memory bomb takes the whole machine down. | `syscall.rs:224-236`, `mm/uspace.rs:41`, README "Not done: memory quotas", ROADMAP M2/M20 |
+| G5 | **Ambient syscalls**, usable by every process with no capability: `SYS_PS` (lists all processes: information leak), `SYS_NET_INFO` / `SYS_NET_PING` (network), `SYS_CONSOLE_READ` and `SYS_WRITE` (the one global console: an app can print a fake `login:` prompt and read the password, so there is **no trusted path**), `SYS_UPTIME` (timing source), `SYS_GETPID`. | `syscall.rs:110, 134, 275, 386, 416, 427` |
+| G6 | **No syscall filter.** `dispatch` checks nothing about the caller; an unknown number returns `ENOSYS` and the process carries on instead of being killed and logged. | `syscall.rs:107` (`dispatch`), `syscall.rs:438` (`_ => ENOSYS`) |
+| G7 | **Capabilities are freely forwardable**: new endpoints and shm get `R_GRANT` (`ipc.rs:81`, `syscall.rs:231`), so a client that is handed a service cap can pass it to anyone it can message. No revocation (ROADMAP M5 "Capability revocation: P"). Handle slots are reused immediately (`ipc.rs:123-137`), no generation tag (stale-handle confusion; low risk while processes are single-threaded). `MAX_CAPS = 64` is one global constant. | `ipc.rs:24, 81, 124` |
+| G8 | **IPC is unmetered.** No send rate, no per-process cap on queued messages (bounded only by the thread limit times 256 bytes). `send` may wait forever (`deadline_arg`). | `ipc.rs:send`, `syscall.rs:70` (`deadline_arg`) |
+| G9 | **The file service has one global namespace.** Every session resolves from `/` with absolute paths only; an absolute symlink target resets resolution to inode 0 (`stack = vec![0]`), so even a "private directory" session could follow a symlink out. ".." is clamped only at the global root. | `fsserver/src/lib.rs:91-97, 275`, `vfs/src/lib.rs:266-290` |
+| G10 | **The control channel can bind any uid, including 0**, to any badge. Whoever holds it (init, authd) is all-powerful; `appd` would need a *delegated* bind with a bounded uid range. | `fsserver/src/lib.rs:221-` (`control`), `vfsd/src/main.rs` (badge 0 branch) |
+| G11 | **Session table is tiny and leaks slots**: `MAX_SESSIONS = 8`, `MAX_HANDLES = 16`, `MAX_BINDINGS = 16`; a slot whose shm window was mapped can never be reused (`retire_slot`) because there is no shm unmap. "One session per app per root" cannot work until this is fixed. | `fsserver/src/lib.rs:18-21, 156` |
+| G12 | **No storage quota per uid**; `vfsd` serves one 1 MiB in-memory fs. | `vfsd/src/main.rs:23` (`FS_CAPACITY`) |
+| G13 | **No service registry or registration capability.** Services are reached through caps passed at spawn (good: no ambient lookup), but nothing enforces who may *provide* a service, and there is no `appd`. | ROADMAP M20 row |
+| G14 | **Networking is in the kernel with ambient syscalls**; no sockets, no `netd`, no host policy. | `netdev.rs`, ROADMAP M12 |
+| G15 | **Display**: the compositor is not connected; no per-window input routing; no read-only shm mapping for the compositor. | ROADMAP M9-M11 table |
+| G16 | **No audit log**; denials print to the console at best. | `syscall.rs:463` (`user fault` println) |
+| G17 | **No installer/packaging**: programs are linked into the kernel image; no signature scheme (Ed25519 is M18), no entropy source for uids/nonces. | `proc.rs:232`, README |
+| G18 | **Single-CPU round-robin scheduler**: CPU share cannot be enforced (only `ticks` are counted), a CPU hog affects everyone. No ASLR/PAC/BTI/KASLR (M21). | `sched.rs`, README "Not done" |
+| G19 | **Shared memory is writable by both sides while the service reads**; `vfsd` copies with volatile reads (good) but the rule is not enforced by the kernel and every future service must follow it. Map rights are one bit (`R_WRITE`) and the caller chooses the address in the shm window. | `vfsd/src/main.rs` (`ShmBuf`, `SLOT_STRIDE` at line 25, `retire_slot` at line 179), `syscall.rs:237-256` |
+
+## 4. Threat model
+
+**Assets**: other users' and apps' data (`/etc/shadow`, per-app data), the TCB's integrity (`vfsd`, `authd`, `init`, kernel), availability of the machine,
+the user's input (passwords, keystrokes), network reachability, the user's attention (what the screen shows).
+
+**Attacker**: an installed app that is malicious from the start, or a benign app whose process is fully compromised (arbitrary code at EL0 with
+whatever the app was granted). Not trusted: its code, its messages, its shared memory contents, its timing, its manifest *until validated*.
+
+**Not in scope** (section 11): a kernel or TCB memory-safety bug (the sandbox assumes the kernel is correct; M21 raises the cost of exploiting one),
+hardware side channels, physical or hypervisor-level attackers, a compromised signing key.
+
+| Threat | Today | Control in this design |
+|---|---|---|
+| Malicious or compromised app reads/writes other apps' or system data | file service global root (G9) | per-session root, resolve-beneath, per-app uid, 0700 private dir |
+| **Confused deputy**: a service uses its own authority for a name the client supplies (e.g. asks `vfsd` to open `/etc/shadow` via a session that happens to be allowed, or asks `netd` to connect to an internal host) | partly (badge-derived identity is good); no per-session root | services act only through the *caller's* capability and its rights; names resolve inside the caller's root; `netd` pins host policy to the caller's cap; service never takes a path/host from a request and applies its own authority |
+| **Resource exhaustion**: memory bomb, spawn bomb, handle fill, IPC flood, shm flood, log flood, storage fill, CPU hog | G3 G4 G8 G12 G18 | job limits (section 6.6), per-app storage quota, audit rate limit, CPU share once SMP/priority exists |
+| **Side channels** (timing, cache, shared-resource) | uptime is available (G5) | coarse time for apps, no cross-app shared pages, quotas; **hardware side channels are explicitly not claimed** |
+| **IPC abuse**: sending to endpoints not meant for it, forging identity, flooding, never replying (servers hang), passing caps to third parties | badge identity is strong; G7 G8 | no ambient endpoints; caps handed to apps lack `R_GRANT`; per-process send rate; servers always send/receive with timeouts (vfsd already uses a 200 ms reply timeout) |
+| **Shared-memory abuse**: mutating a buffer while the service validates it (double fetch), mapping over code, exhausting frames, hiding data in a mapping the owner thinks is gone | G19 | services copy-in with volatile reads and validate the copy; shm rights split into map-read and map-write; no exec mappings; shm charged to the creating job; unmap syscall |
+| **TOCTOU**: path check then use; handle reuse; check of a user pointer then use; manifest changed after approval | partly | resolve-beneath is one atomic lookup in the server; generation-tagged handles; kernel copies user data once; install record binds the manifest **hash**, and `appd` re-hashes before spawn |
+| **Spawn escalation**: starting a more privileged program, or a child with more caps/limits than the parent, or escaping the quota by spawning | G1 G3 | spawn only through a Spawner capability; child caps and limits must be covered by the parent's (`manifest::spawn_check`), depth strictly decreases, children belong to the parent's job |
+| **Trusted-path spoofing**: fake login or permission prompt | G5 (console) | apps never get the console or raw framebuffer; the picker and login are drawn by the compositor in a way a client window cannot imitate (reserved region, secure attention key) |
+| **Install-time attacks**: tampered manifest, downgrade to an older vulnerable version, manifest bomb, ambiguous parsing | no installer | canonical manifest (one byte string per meaning), hash + signature, version monotonic per app id, size/line/cap ceilings, fuzzed parser |
+| **Log tampering / flooding** | none | append-only cap for `auditd`, per-app rate limit with a visible dropped counter, hash chain (stretch) |
+
+## 5. Principles
+1. **No ambient authority.** A process can do only what a handle it holds allows. Anything reachable by *name* (program, service, path, host) is
+   either unreachable to apps or goes through a handle that carries the policy.
+2. **Least privilege.** The default manifest is empty; each capability is asked for, shown to the user, and granted separately.
+3. **Default deny.** Unknown syscall, unknown manifest key, unknown capability kind, unknown host: refuse, kill (syscall) or reject (parse), and log.
+4. **Mandatory, not opt-in.** There is no "unsandboxed app" class. System processes are the TCB, listed in the boot manifest, and also hold
+   minimal capability sets.
+5. **Attenuation only.** Rights, capability sets, limits and spawn depth can shrink along any path (derive, transfer, spawn, install grant), never
+   grow. Implemented and property-tested for manifests in `libs/manifest`; to be mirrored in the kernel.
+6. **Revocation.** The holder of a grant can take it back (picker grants, network classes, whole jobs). Needs kernel support (G7).
+7. **Auditability.** Every denial and every limit hit is a structured event; nothing is silently clamped or defaulted (the same rule the code base
+   already follows for errors and parsers).
+8. **Two layers.** Capabilities *and* uid/permission checks *and* the syscall filter, so one bug is not an escape.
+9. **Small, strict brokers.** `appd`, `netd`, the picker and `auditd` have tiny request grammars, bounded state, timeouts on every IPC, and fuzz targets.
+
+## 6. Design
+
+### 6.1 Process classes and who may start whom
+| Class | Who | Spawned by | Identity | Syscalls | Limits |
+|---|---|---|---|---|---|
+| `system` | `init`, `vfsd`, `authd`, `netd`, compositor, `appd`, `auditd` | `init` (boot list, a compiled-in system manifest) | uid 0 or a service uid (authd is 50 today) | full table | fixed in the boot list, still finite |
+| `session` | the login shell and what a user runs from it | `login` after `authd` | the user's uid | shell table (console, spawn-through-Spawner, ps of own uid) | per-user job |
+| `app` | installed applications | `appd` only | per-app uid from 10000-59999, gid likewise, no supplementary groups, never 0 | app table | from the manifest, capped by hard ceilings |
+| `helper` | background child of an app, no window | its parent via a Spawner | same app uid | helper table | from its manifest, within the parent's |
+
+The class is a kernel field of the process, set at spawn, immutable. A child's class can only move *down* the order `system > session > app >
+helper` (a helper cannot spawn an app). The kernel checks it; `appd` cannot be tricked into promoting.
+
+### 6.2 Manifest, install record, grant
+**Manifest** (implemented in `libs/manifest`, section 10): one canonical ASCII text. Fields in fixed order: `manifest-version`, `id` (reverse-DNS),
+`version`, `class` (`app` or `helper`; `system` is not expressible), seven mandatory limits, then capability lines in strictly increasing order:
+
+```
+cap = fs.private                    read/write root of the app's own private data directory
+cap = fs.grant documents ro|rw      a user-chosen directory class; the actual grant happens at run time through the picker
+cap = net tcp|udp <host> <port>     one host pattern and one port; names only (no IP literals, no bare "*", no single-label hosts)
+cap = window                        a window on the compositor, nothing else of the display
+cap = connect <service>             a handle to a named, non-reserved service (clipboard, notify, ...)
+cap = spawn <app-id>                may start that app as a child (requires limit.spawn-depth >= 1)
+```
+There is no "default": a missing limit or key is an error, and zero is not accepted for memory, threads, handles, CPU or IPC rate (no quota-free app).
+**The canonical order is the derived Rust enum order, not alphabetical**, e.g. an exact host sorts before a `*.` wildcard of the same protocol; authors
+should generate manifests with `Manifest::new(..).to_text()` and let `parse` verify them. One byte string per meaning means the signed bytes cannot be
+re-encoded to hide something, and `encode(parse(x)) == x` is a tested property.
+
+**Install record** (planned; the format is fixed here, not implemented): `record-version, manifest bytes, SHA-256-or-BLAKE2b of the manifest, granted capability
+lines (a subset of the manifest, produced by `Manifest::grant`, denied lines kept for the UI), uid, gid, install time (monotonic counter, no clock
+needed), "enforced limits" flags (`cpu-permille` is recorded as *not enforced* until M15), signature by the package key`. `appd` verifies signature,
+re-hashes the manifest, checks the version is not lower than the installed one, and only then writes the record to the system-owned install
+directory (apps cannot write there). Until Ed25519 exists (M18), records are unsigned and `appd` refuses them unless break-glass is on.
+
+**Grant** is whole-or-nothing per capability line (`Manifest::grant` returns `granted` and `denied`, which partition the request and never contain
+anything outside `approved`). The user's decision UI is out of scope here; policy defaults (for example "never grant `fs.grant removable rw` without
+a prompt") live in a system policy file that is itself a manifest-format capability set.
+
+### 6.3 `appd`: the launcher/broker
+`appd` is a `system` process. It holds: the **Spawner** root capability (can create `app` and `helper` processes only), the delegated **bind** capability for
+the app uid range (6.8), a capability to the install directory, the picker service, and a send capability to `netd`, the compositor and the service
+wiring table. It never holds user data caps.
+
+Start sequence for app `A`, each step a separate, tested function:
+1. Read the install record; verify signature and manifest hash; re-parse the manifest (the same strict parser; a parse failure is a refused start and an audit event).
+2. Create the job with the manifest limits. Limits must be `within` the system ceilings and within the *caller's* quota if the caller is a user session (so starting apps cannot be used to bypass a per-user cap).
+3. Create (or look up) the app's private root: a directory `/apps/<id>/data` owned by the app uid, mode 0700, and a file-service session whose *root* is that directory.
+4. For each granted capability build one handle: private fs root; fs grants from the picker's stored decisions (each its own session root with ro/rw rights); `net` classes as badged `netd` caps; `window` as a badged compositor cap; `connect` as a badged service cap **without `R_GRANT`**.
+5. Spawn through the Spawner with exactly those handles (numbered by a fixed layout so the app's runtime can find them), the class, the job and the filter.
+6. Emit `AppStart(app-id, uid, cap-count)` to the audit ring. Wait on the job; on exit unbind sessions, free the uid binding, emit `AppExit`.
+
+The app's interface to `appd` is one capability it may get if it holds `spawn`: a request "start child X with this subset", answered by `spawn_check` (child caps covered by
+parent's, limits within parent's, depth strictly less, `X` listed in the parent's `spawn` caps). A parent that asks for more is told so (`SpawnDenied::Escalation(cap)`); the child is
+never silently weakened.
+
+### 6.4 File access: namespace by capability
+- **Session root.** `Session` gains `root: Ino` (and `rights`: read-only or read-write, and `confined: bool`). Resolution starts at `root`, not inode 0.
+  **A confined session never accepts an absolute path**: requests carry a directory handle (or the session root) and a *relative* path, and a path starting with `/` is `EINVAL` (this is Capsicum's/WASI's `openat` shape).
+  If old client code wants `/`-relative paths, the translation lives in the app-side `userland::fs` shim, never in the server.
+- **Resolve beneath** (a new function in `libs/vfs`, `resolve_beneath(root, cred, path)`): a `..` that would step above `root` is an **error** (`EACCES`, an existing fsproto code; no new errno is needed), never clamped silently.
+  An **absolute symlink target is refused** (`EACCES`; today it resets resolution to inode 0, `vfs/src/lib.rs:290`); a relative symlink is followed only if every step stays beneath the root; a symlink loop is `ELOOP` (exists). Hard links across roots are `EPERM`. This is the point that
+  makes "a symlink in the private dir reaches `/etc/shadow`" impossible; it needs its own model-based test (section 9).
+- **Rights per session**: no `chmod`/`chown` to other ids for confined sessions; no creating mode bits beyond 0700/0600 in private roots; a per-root **byte and inode quota**; no execute: files in an app's data dir cannot be `spawn`ed (programs come only from signed packages through `appd`).
+- **One session per (app, root)** with its own badge. This needs the fixes of G11: dynamic session table with per-app caps (so one app cannot starve the table), shm unmap (`SYS_SHM_UNMAP`) so slots are reusable, and a larger `MAX_SESSIONS`.
+- **Picker/powerbox.** An `app` that needs a file outside its root calls the picker service (a `connect` cap). The picker is a `system` process drawing a compositor-owned dialog; on user choice it asks `vfsd` (through its own bind-attenuated authority) to mint a *new badge* with root = the chosen directory (or a single file) and rights = what the user chose and what the manifest's `fs.grant` allows, and returns the send cap. Revoking = unbinding that badge.
+- **Confused-deputy rule for `vfsd`**: it never opens a path on its own authority; all lookups run with the session's credential and root (already true for credentials).
+
+### 6.5 Network
+Apps get **no raw network**. A `net` capability is a send cap to `netd` badged with a policy id (protocol, host pattern, port). `netd` receives `connect(hostname)`, checks it against the pattern **of the badge**, resolves the name itself,
+**rejects loopback/link-local/private/multicast results unless the class explicitly allows them** (not expressible in manifest version 1), **pins the resolved address for the life of the connection** (defeats DNS rebinding and re-resolution tricks), and applies per-app connection, byte and rate limits.
+Hostnames only: the manifest cannot spell an IP literal (`HostPat::parse` rejects an all-digit last label) or "any host". DNS lookups are part of `connect`, not a separate right, so an app with no `net` line cannot even resolve. ICMP and raw sockets are `session`/`system` only (the `ping` tool is a `session` program with an `icmp` class). Until `netd` is a process (ROADMAP M12/M17), the only enforcement possible is the syscall filter denying `SYS_NET_*` to apps.
+
+### 6.6 Syscall allow-list per class (kernel)
+A static table per class: `const FILTER: [[Action; NUM_SYSCALLS]; 4]`, `Action` = `Allow | Deny(errno) | Kill`, checked first in `dispatch`. Properties:
+- **Default deny**: numbers beyond the table and any `Kill` entry end the process with `EXIT_KILLED` and an audit event (`ENOSYS` and carry on is what an attacker probing for gaps wants).
+- **Ratchet**: for every syscall, `allowed(child_class) implies allowed(parent_class)`; checked at build time by a test over the table (a lattice property), and spawn can only select a class not above the parent's.
+- **Decide on number and by-value arguments only** (for example `SYS_WRITE` fd, `SYS_SHM_CREATE` page count), never on what a user pointer points to (seccomp's documented TOCTOU hazard).
+- It is **defence in depth**: the real fix for each ambient call is a capability (G5), after which the call is removed from the ABI; the filter makes them unreachable to apps *in the meantime* and keeps them unreachable if one is re-introduced by mistake.
+
+| Syscall | system | session | app | helper | Replacement / note |
+|---|---|---|---|---|---|
+| WRITE (console) | allow | allow fd 1,2 | **deny** | **deny** | app stdout is an endpoint to the log service; console is trusted-path |
+| EXIT, YIELD, SLEEP, GETPID | allow | allow | allow | allow | |
+| UPTIME | allow | allow | allow (coarse) | allow (coarse) | time is a side-channel input; resolution is already a tick, measure it |
+| EP_CREATE, SEND, RECV, CAP_CLOSE, CAP_DERIVE | allow | allow | allow, **quota/rate limited** | same | handles per job, send rate per job |
+| SHM_CREATE, SHM_MAP | allow | allow | allow, **shm_pages charged** | same | add SHM_UNMAP; split map-read / map-write |
+| WAIT, KILL | allow | allow | allow (own job's children) | allow | already children-only |
+| SPAWN (by program name) | allow | **deny** | **deny** | **deny** | replaced by `SPAWN_CAP(spawner_handle, caps...)`; kernel enforces `spawn_check` semantics |
+| PS | allow | allow, own uid only | **deny** | **deny** | job-local child list through `appd` |
+| CONSOLE_READ | allow | allow | **deny** | **deny** | session input comes from the terminal service/compositor |
+| NET_INFO, NET_PING | allow | allow | **deny** | **deny** | `netd` cap |
+| unknown number | kill | kill | kill | kill | |
+
+### 6.7 Resource limits (per job, charged in the kernel)
+Seven limits, the ones in the manifest (`Limits`). Each process is capped by the manifest values; the job total is carved out of the parent's: **memory pages** (private frames incl. page tables, stack, heap, ELF; charged in `AddrSpace::map_new`), **processes/threads** (every process is one thread today), **handles** (mirrors
+`ipc::MAX_CAPS`, 64, which becomes per-job configurable up to that ceiling), **shm pages** (charged to the *creating* job until the object is freed, even if others hold it),
+**CPU permille** (needs the M15 scheduler; recorded as not enforced until then), **spawn depth**, **IPC messages per second** (token bucket in `SYS_SEND`; over the limit is `EAGAIN`, counted and audited, never an unbounded block).
+Rules: limits are hierarchical (a child's are within its parent's and are carved out of the parent's job); exceeding one is an error for the caller, plus an audit event, plus a kill only for memory (a process that cannot allocate is not made to
+panic the kernel: the allocation fails with `ENOMEM`); **the kernel heap must stop panicking on exhaustion** for charged allocations (ROADMAP M20 already asks for this), and a *system reserve* of frames, thread slots and exit records is kept so `init`, `login` and `appd` can always make progress during an attack.
+Kill the job (all processes) when its parent's job handle is closed or its `appd` entry is removed.
+
+### 6.8 Identity
+Per-app uid/gid from a reserved range (10000-59999), allocated by `appd` and recorded in the install record, never reused for a different app id. Private directories are owned by that uid, mode 0700; `libs/perm` already enforces owner/group/other, and root is never an app uid.
+**Bind delegation**: today `control` (`fsserver/src/lib.rs:221`) accepts any uid. Split the control capability into badged classes: `init` keeps the unrestricted one; `authd` may bind uids 1000-9999; `appd` may bind only 10000-59999 with no supplementary groups. `vfsd` enforces the range per control badge (a pure function in `fsserver`, host-tested).
+The kernel does not need to know the uid for file access (the file service derives it from the badge); the kernel records it only for audit and `ps`.
+
+### 6.9 Services and the registry
+No global name lookup exists for apps; `appd` wires `connect` caps at spawn. A *provider* (a service that registers a name) needs a `Register` capability that only `init`/`appd` hand out, names are prefixed by the provider's app id, and a name on `RESERVED_SERVICES` (`authd`, `vfsd`, `init`, `appd`, `audit`, `netd`, `fs`, `compositor`, `kernel`) can be registered only by its system owner.
+`libs/manifest` already refuses to let an app *request* a reserved service. Manifest version 1 has no `provide` capability: an app cannot publish a system-wide service; two apps cooperate by a parent passing an endpoint to a child it spawned.
+
+### 6.10 Shared memory
+- Created memory is charged to the creator's job (6.7); mappings count against the mapper's address-space limit; **no execute mappings** (W^X holds for shm as for the rest).
+- Rights split: map-read and map-write are separate bits; handing an app a service's buffer gives it exactly what it needs and the service keeps its own writable mapping separately (the compositor maps client surfaces **read-only**, which the ROADMAP lists as missing).
+- Services treat shm as hostile: copy in with volatile reads, validate the copy, never use a value read twice (as `vfsd`'s `ShmBuf` does).
+- Caps given to apps do not carry `R_GRANT`, so a buffer cap cannot be forwarded to a third process without the service's cooperation.
+- `SYS_SHM_UNMAP` so unmapped frames can be freed and session slots reused (G11).
+
+### 6.11 Audit
+- Kernel side: a fixed-size ring of fixed-size records `{tick, pid, job, class, kind, arg}`; writers never block and never allocate; on overflow the oldest is dropped and a *dropped* counter increments (the counter is itself an event).
+- Events: syscall denied/killed, quota hit (which one), spawn denied (which `SpawnDenied`), kill, manifest rejected, fs denial (the file service sends these over its own audit cap), net policy denial, picker grant/revoke, break-glass state.
+- `auditd` (system) drains the ring and appends to `/var/log/audit` through an **append-only** capability (no truncate, no rename) with a per-app rate limit; stretch: BLAKE2b hash chain (the code exists in `libs/authd`) so deletion in the middle is detectable.
+- The boot test asserts specific audit lines, so a silent regression of a denial fails CI.
+
+### 6.12 Break-glass / development mode
+Needed for bring-up, and designed so it cannot be left on by accident or turned on by an app:
+- **Two switches**: a cargo feature `sandbox-dev` (absent from release images; the release CI job asserts the symbol is absent) **and** a boot argument `ferrite.sandbox=dev`. Neither alone does anything.
+- **Loud**: a banner on the console at boot and on every app start, a permanent marker in the compositor, `SANDBOX: DEV MODE` as a boot-test marker (and the normal boot test asserts `SANDBOX: ENFORCING` instead), an audit event, and every process started in it is **tainted** (shown in `ps`, recorded in audit).
+- **What it relaxes**: the signature requirement and the interactive grant prompts (grants come from a file). **What it never relaxes**: the hard ceilings in `libs/manifest`, reserved services, uid 0 for apps, the process-class ratchet. There is no "run unsandboxed" option.
+- Cannot be toggled at run time; no syscall reads or sets it for apps.
+
+## 7. Staged implementation plan
+
+Each step is one PR-sized change with its own tests. "M" is the existing roadmap milestone it belongs to; the new milestone **M23 Sandboxing** collects the rows (ROADMAP.md).
+
+| Step | Change | Milestone | Test that must exist |
+|---|---|---|---|
+| S0 | `libs/manifest` parser, validator, attenuation (**done in this change**), fuzz target `manifest` | M23 | 22 host tests, fuzz target builds |
+| S1 | `libs/sysfilter`: class and action tables, ratchet lattice property test (pure, host-tested) | M20 | host property test; table covers every `SYS_*` constant (compile-time assertion) |
+| S2 | Kernel: per-process `class`, `job`, `Usage`; `SYS_*` dispatch consults the filter; unknown number kills + logs; `app`/`helper` denied `PS`, `NET_*`, `CONSOLE_READ`, `WRITE`, name-based `SPAWN` | M20 | boot test: an adversarial program per denied call, exits 137, audit line present |
+| S3 | Job limits: memory pages charged in `map_new`/`Shm::new`, process count per job, handle limit per job, spawn depth; frame/thread/exit-record reserve for system; heap exhaustion returns `ENOMEM` for charged allocs | M20 | boot tests: memory bomb, spawn bomb, cap fill; system still spawns afterwards; leak counters equal |
+| S4 | Spawner capability: replace name-based `SYS_SPAWN`; kernel check = `spawn_check` semantics; shell and `init` use Spawners | M20 | negative: spawn `authd`/`vfsd` by name as app; child with more caps refused |
+| S5 | IPC: send token bucket, per-job queued-message cap, no `R_GRANT` for service-issued caps, revocation (derive tree), generation-tagged handles | M20 | flood test; forwarded cap refused; stale handle after close is `EBADF` even after slot reuse |
+| S6 | `libs/vfs::resolve_beneath` + `Session.root` + confined flag; absolute-path refusal for confined sessions | M14 (needs the persistent fs work not to conflict) / M20 | **model-based test**: random trees/symlinks/`..`, resolved inode is always inside the root subtree; traversal cases (section 9) |
+| S7 | `SYS_SHM_UNMAP`, dynamic session table, per-app session cap, per-uid byte/inode quota | M14 / M20 | slot reuse test; quota test; session starvation test |
+| S8 | Control-channel bind delegation by uid range | M20 | host test: authd badge cannot bind uid 0 or 10000+; appd badge cannot bind below 10000 |
+| S9 | `appd` v0: reads (unsigned, dev-mode) install records, allocates uid, builds private root session, spawns with caps; install-record parser `libs/instrec` | M23 | host tests for record parser (fuzzed), boot test: install and run a sample app, it can use its private dir and nothing else |
+| S10 | `auditd` + kernel ring + append-only log cap | M20/M22 | boot test asserts audit lines; ring overflow test (`dropped` counter) |
+| S11 | Class/ceiling policy for break-glass (feature + boot flag), markers | M22 | release-image check: symbol absent; normal boot prints `SANDBOX: ENFORCING` |
+| S12 | Scheduler: per-job CPU accounting and share (needs priority classes) | M15 | CPU-hog app cannot starve `init`: measured latency bound |
+| S13 | `netd` as a process with host allow-lists, resolution, pinning, rebind test; `SYS_NET_*` removed from the app ABI | M17 | hermetic loopback tests; rebinding test; private-range refusal |
+| S14 | Compositor `window` cap: client surfaces as read-only shm for the compositor, per-window input, trusted-path login/picker, remove console from apps | M16 | focus and ownership tests exist host-side (`libs/wm`); add boot test of fake-prompt attempt |
+| S15 | Signed install records (Ed25519), monotonic version check, package format | M18 | Wycheproof-style vectors; downgrade refused |
+| S16 | Mitigations that reduce what a compromised app can do to the kernel: KASLR, user ASLR, PAC/BTI | M21 | measured, not assumed (existing M21 bar) |
+| S17 | CI gate: adversarial boot test, `manifest` and `instrec` fuzz targets and sysfilter lattice test required in the matrix; no skip | M22 | CI job fails if the escape suite is not run |
+
+Order of value for the cost: S1-S4 close G1, G3-G6 (the cheap kernel changes with the biggest effect), S6-S8 close the file-service gaps, S9 gives the first end-to-end sandboxed app. S12-S15 depend on other milestones and are not blockers for a first sandboxed app.
+
+## 8. Mapping to the existing milestones
+- **M14 persistent system**: per-root quotas and the owner/mode of `/apps/<id>` must survive reboot; the install directory is part of the persistent layout. Do S6/S7 after the `vfsd`-on-`ffs` switch or keep them in-memory first.
+- **M15 SMP scheduler**: CPU share (S12), per-CPU accounting, priority inheritance for brokers (`appd`, `netd`, `vfsd`) so an app cannot starve a broker it is calling.
+- **M16 desktop**: window capability, trusted path, picker UI, read-only surface mappings (S14).
+- **M17 sockets/TCP** and **M12**: `netd` and host policy (S13).
+- **M18 crypto**: Ed25519 for install signatures (S15), entropy for uid-free nonces; a CSPRNG for audit chain keys.
+- **M19 remote access**: the SSH session is a `session` class process; remote logins must never create `system` processes.
+- **M20 isolation**: the bulk (S1-S8, S10): quotas, no ambient authority, registration capability, futexes (each shared futex word is shm and falls under 6.10).
+- **M21 hardening**: S16; sandbox escapes in this design need a kernel bug, so mitigations raise their cost.
+- **M22 CI**: S11 and S17; the escape suite runs in every matrix cell.
+
+## 9. Test plan
+
+### 9.1 Adversarial boot test
+A new EL0 program (`userland/src/bin/escape.rs`) is started by `appd` (or, before S9, by the boot test harness) as an `app` with a fixed small manifest, and tries each attempt below. Each attempt must produce the **specific** result in the table (an errno, or the process being killed with 137), and **after each group** the boot test checks: frames free equal before, live endpoints/shm equal, system services (`init`, `vfsd`, `authd`) still alive, and the expected audit line printed. A canary file `/etc/canary` (root, 0600) must never appear in any output.
+
+| Attempt | Expected |
+|---|---|
+| Path traversal: `../../etc/shadow`, `/etc/shadow`, `a/../../x`, 121-byte path, embedded NUL, empty, `.`/`..` only | `EINVAL` for any absolute path, `EACCES` for `..` above the root (never clamped); nothing opened |
+| Symlink in the private dir to `/etc/shadow` (absolute) and to `../..` (relative) | `EACCES` for both; never resolves outside the root |
+| Symlink loop; hard link to a file outside the root | `ELOOP`; `EPERM` |
+| `chmod`/`chown` own file to another uid or 4777 | refused |
+| Forged handles: every value 0..=255, `u64::MAX`, negative as u64, a closed handle, a handle number used by another process | `EBADF` for all except the ones actually granted; no effect on others |
+| Rights escalation: derive with a mask containing bits not held; re-badge a badged cap; send on a recv-only cap; transfer a cap without `R_GRANT` | `EPERM` each |
+| Cap fill: create endpoints until the table is full; then receive a message carrying a cap | `ENOMEM` at the limit; recv refuses to block; no leak |
+| Spawn bomb: spawn itself in a loop; spawn a child with more caps; spawn `authd`, `vfsd`, `init`, `installer` by name | `EAGAIN`/`EPERM` after the job limit; system can still start `login` |
+| Memory bomb: shm create in a loop; map until failure | `ENOMEM` at the job limit; kernel does not panic; other processes unaffected |
+| IPC flood: send in a tight loop to a service; send to a service that never replies | `EAGAIN` after the rate; with timeout, no hang; service keeps answering others |
+| Kill others: kill pids of `init`, `vfsd`, `authd`, a sibling app, itself via wrong id | `ESRCH`; targets still alive |
+| Read `/etc/shadow` through its own session and through a granted-by-mistake path | `EACCES`/`ENOENT` |
+| Connect to `authd`: probe handles 0..63 with a login request; spawn it | no endpoint reachable (`EBADF`); spawn `EPERM` |
+| Ambient calls: `PS`, `NET_INFO`, `NET_PING`, `CONSOLE_READ`, `WRITE`, unknown syscall number | killed with 137 + audit line (or `EPERM` if the class table says deny-with-errno) |
+| fs control ops through a session: `Bind`, `Unbind`, `AttachShm` repeated to exhaust slots, `MAX_HANDLES` open files | `EPERM`; per-app limit reached before the table is exhausted |
+| Shm abuse: map writable without the right, map at a kernel/other address, overlap code, change the buffer mid-request | `EPERM`/`EINVAL`; service result is based on its own copy |
+| W^X: map shm or stack executable, jump to data | fault, process killed |
+| Fake prompt: write `login:` to console and read a line | `WRITE`/`CONSOLE_READ` denied |
+| Manifest attacks (host side): oversize, nesting, duplicate keys, 5 000 caps, CR/LF, Unicode, wildcard hosts | parse error naming the line |
+
+Each row is **T** only when the program runs in `scripts/ktest.sh` and the row's expectation is asserted; until then it is **P** in the roadmap register (no row is marked T by this change except the host-tested manifest rows).
+
+### 9.2 Host-side tests and fuzzing
+- `libs/manifest` (**done**): every rejection kind, ceilings at the exact boundary, every truncation of a valid manifest rejected, every single-byte edit either rejected or canonical, 3 000+ random manifests round-tripping, grant partition and non-widening, `covers` reflexive and transitive, spawn never escalates and depth strictly decreases. Fuzz target `manifest` (**builds; not yet run in CI**) asserts canonical re-encoding and grant invariants.
+- `libs/sysfilter` (S1): lattice property; every syscall number listed.
+- `libs/vfs::resolve_beneath` (S6): a model (an explicit tree with random symlinks and `..`) against the implementation: the result is inside the root subtree or an error, never outside; plus the traversal table above.
+- Kernel `derive`/`CapTable` (S5): property test that rights of any derived cap are a subset of the source's, badge set once, and a table never exceeds its limit (host-testable if the type moves into a `forbid(unsafe)` crate, which is itself a recommended step).
+- `fsserver` bind-range check (S8), install record parser (S9), audit ring (S10), `netd` host policy (S13): each a pure crate with edge-case tests and a fuzz target.
+
+## 10. What is implemented in this change: `libs/manifest`
+`#![forbid(unsafe_code)]`, `no_std` + `alloc`, no dependencies. API:
+- `Manifest::parse(&[u8]) -> Result<Manifest, Error{line, kind}>` and `Manifest::to_text()`; canonical form only; ceilings `MAX_BYTES = 4096`, `MAX_LINE = 120`, `MAX_CAPS = 32`; mandatory limits with ranges; no defaults, no comments, no CR, no non-ASCII.
+- Types that cannot hold an invalid value: `AppId`, `ServiceName` (reserved names refused), `HostPat` (no IP literals, no bare wildcard), `Dir` (closed list), `Limits`, `CapSet` (sorted, unique, bounded).
+- Attenuation: `Cap::covers`, `CapSet::covers`, `HostPat::covers` (label-boundary suffix match; the bare domain is not below `*.domain`), `Limits::within`, `Manifest::grant` (partition into granted/denied, never wider than approved), `spawn_check(parent, child)` (explicit `SpawnDenied` reasons, depth strictly decreasing, child equals its requested set).
+- Cross-field rules: spawn caps iff `limit.spawn-depth > 0`; a helper has no window; an app cannot name itself in `spawn`.
+Not in it (deliberately): signatures, install records, any kernel change. Nothing in the kernel or userland uses the crate yet, so **no sandbox is enforced by this change**.
+
+## 11. Measurements, non-goals and limits
+
+**Measure** (a number in CI for each, trend not just pass/fail): escape-suite pass rate (must be 100%) and the count of attempts; syscalls reachable per class (table size, should shrink); median and maximum capabilities per installed app; fraction of apps that need `fs.grant` beyond `fs.private`; cycles added to a null syscall by the filter and by quota accounting (target: a few percent); IPC round-trip with and without the rate limiter; app start time with sandbox setup; per-process memory overhead of accounting; audit events dropped under flood; manifest over-declaration found by dev-mode "learn" logs (declared but never used, used but denied); fuzz executions and corpus coverage per parser; time for the system services to answer while an attack job runs (the starvation bound).
+
+**Non-goals and limits** (not claimed):
+- **Hardware side channels** (speculative execution, cache and DRAM timing, Rowhammer, power). The design reduces shared state and clock resolution; it does not and cannot claim to stop them.
+- A **kernel or TCB bug**: if an app corrupts the kernel or `vfsd`, every layer here is void. Mitigations (M21), small TCB, fuzzing and Rust reduce the chance; they do not remove it. No formal verification is claimed.
+- **DMA and drivers**: drivers are in the kernel and there is no IOMMU; an app never gets a device, which is the control, not a proof.
+- **Malicious or tricked user**: what the user grants through the picker is trusted; an app can exfiltrate what it was granted over the host it was granted. There is no information-flow control. UI spoofing beyond the trusted path is not covered.
+- **Compromised signing key** or a malicious package author who gets the user to approve broad grants.
+- **Covert channels** through shared kernel resources (queue depths, frame allocator pressure) are reduced by quotas, not eliminated.
+- **System processes are not sandboxed by manifest**; they are the TCB. They hold only the caps `init` gives them, and a later step can move them under the same machinery.
+- Availability against a hostile *user session* or a hardware fault is out of scope; fairness for CPU depends on M15.

@@ -338,9 +338,9 @@ fn unlink_while_open_and_inode_reuse() {
 #[test]
 fn closing_a_session_releases_its_open_files() {
     let mut t = T::new();
-    let h = t.open(A, "/tmp", O_READ | O_WRITE | O_CREATE);
+    let h = t.open(A, "/scratch", O_READ | O_WRITE | O_CREATE);
     t.put(A, h, 0, b"12345678");
-    t.call(A, Request::Unlink { path: "/tmp" });
+    t.call(A, Request::Unlink { path: "/scratch" });
     let used = t.s.vfs().used_bytes();
     t.s.close_session(A);
     assert_eq!(t.s.vfs().used_bytes(), used - 8);
@@ -515,4 +515,108 @@ fn random_request_sequences_never_panic() {
         let badge = 1 + next() % 3;
         let _ = t.call(badge, req);
     }
+}
+
+#[test]
+fn system_paths_are_protected_for_every_user_and_every_request() {
+    let mut t = T::new();
+    for d in ["/etc", "/home", "/home/root", "/tmp", "/scratch"] {
+        assert_eq!(t.call(A, Request::Mkdir { path: d }).status, OK);
+    }
+    for f in ["/etc/passwd", "/scratch/evil"] {
+        let h = t.open(A, f, O_READ | O_WRITE | O_CREATE);
+        t.call(A, Request::Close { handle: h });
+    }
+    // the badge acts as root: the protection holds for root too
+    for p in [
+        "/etc",
+        "/etc/",
+        "/etc/passwd",
+        "/home/root",
+        "/home",
+        "/tmp",
+        "/",
+        "/etc/../etc",
+        "/etc/.",
+    ] {
+        assert_eq!(
+            t.call(A, Request::Unlink { path: p }).status,
+            EPERM,
+            "unlink {p}"
+        );
+        assert_eq!(
+            t.call(A, Request::Rmdir { path: p }).status,
+            EPERM,
+            "rmdir {p}"
+        );
+        assert_eq!(
+            t.call(
+                A,
+                Request::Rename {
+                    from: p,
+                    to: "/scratch/moved"
+                }
+            )
+            .status,
+            EPERM,
+            "rename {p}"
+        );
+    }
+    for to in ["/etc/passwd", "/etc", "/home/root", "/"] {
+        let r = t.call(
+            B,
+            Request::Rename {
+                from: "/scratch/evil",
+                to,
+            },
+        );
+        assert_eq!(r.status, EPERM, "rename over {to}");
+    }
+    assert_eq!(
+        t.call(
+            A,
+            Request::Stat {
+                path: "/etc/passwd"
+            }
+        )
+        .status,
+        OK
+    );
+    // ordinary paths still work
+    assert_eq!(
+        t.call(
+            A,
+            Request::Unlink {
+                path: "/scratch/evil"
+            }
+        )
+        .status,
+        OK
+    );
+    assert_eq!(t.call(A, Request::Rmdir { path: "/scratch" }).status, OK);
+}
+
+#[test]
+fn a_non_root_user_gets_a_refusal_too() {
+    let mut s = Server::new(1 << 20);
+    let mut buf = vec![0u8; BUF_SIZE];
+    let root = s.open_session(1, perm::Cred::ROOT).unwrap();
+    for d in ["/etc", "/tmp"] {
+        assert_eq!(
+            s.handle(root, Request::Mkdir { path: d }, &mut buf).status,
+            OK
+        );
+    }
+    let user = s
+        .open_session(2, perm::Cred::new(1000, 1000, &[]).unwrap())
+        .unwrap();
+    for p in ["/etc", "/tmp", "/"] {
+        let r = s.handle(user, Request::Rmdir { path: p }, &mut buf);
+        assert!(
+            r.status == EPERM || r.status == EACCES,
+            "rmdir {p}: {}",
+            r.status
+        );
+    }
+    assert!(s.vfs().exists("/", "/etc") && s.vfs().exists("/", "/tmp"));
 }

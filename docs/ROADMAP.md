@@ -36,6 +36,7 @@ Phase 1 produced verified building blocks; phase 2 connects them into a system a
 | M20 | Resource control and isolation | per-process memory quota and OOM policy; kernel heap exhaustion returns errors instead of aborting; **no ambient authority**: file access through directory capabilities, service names require a registration capability; futexes across processes | no quota-free processes, no ambient filesystem or service-name authority |
 | M21 | Hardening | KASLR, user ASLR, PAC/BTI, stack protector, Miri on host crates, cargo-fuzz targets run in CI for every parser, sanitiser builds | mitigations are measured, not assumed |
 | M22 | Release and CI | GitHub Actions matrix (HVF/TCG x debug/release x 1/4 CPUs x direct/UEFI), PASS-marker test protocol, **no silent test skips** (a missing host tool fails the job), reproducible image, signed release, docs for every service | every merge is gated by the full matrix |
+| M23 | Sandboxing | every installed app and non-system process runs in a sandbox: signed manifest, launcher (`appd`), per-job quotas, syscall allow-list per class, per-session file root, audit log; design in [SANDBOXING.md](SANDBOXING.md) | adversarial boot test passes in every CI cell; no ambient authority reachable by an app |
 
 Design rules for phase 2:
 - user-memory access through unprivileged load/store (LDTR/STTR) with PAN and fault fix-up ranges; generation-tagged handles with rights that cannot grow; atomic handle transfer; IPC memory charged per process with a collector for handle cycles;
@@ -45,7 +46,7 @@ Design rules for phase 2:
 
 Pitfalls to avoid: ambient filesystem/service authority; no memory quota or OOM policy; kernel paths that abort on allocation failure; no exploit mitigations; tests that silently skip when a host tool is missing; a single-user system without permissions.
 
-Stretch: x86_64 port, USB, audio, package manager, WASM app sandbox, Raspberry Pi boot.
+Stretch: x86_64 port, USB, audio, package manager, WASM app sandbox (as an inner sandbox, see SANDBOXING.md), Raspberry Pi boot.
 
 ## How to use the references
 
@@ -165,6 +166,7 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 | Pipelines, redirects, globbing, quoting, `$(( ))` | T (fsh tests) |
 | Invalid numeric option values are errors, not silent defaults | T for `head`, `tail`, `grep -A/-B/-C`, `find`, `mkdir -m`, `tree -L`, `fold`, `expand`, `awk` NR tests, `sed` addresses, `xxd -l`, `history`, `expr substr`, `printf` (bash-style: error plus non-zero status), `sort -k`, `cut` lists, `grep -m`, `cal`, `xargs -n`, `find -type`, `exit` |
 | Filesystem layout follows FHS (`/bin /etc /home /tmp /var /dev /proc`) per Linux From Scratch ch. 7-8 | P |
+| System paths cannot be removed or moved: `/ /bin /etc /dev /home /mnt /opt /root /tmp /usr /var /etc/passwd /etc/group /etc/shadow /home/root` are refused by `libs/vfs` (unlink, rmdir, rename as source or as an existing target, link over) with `Errno::Perm` for every user including root, decided by directory entry and directory identity so relative paths, `..`, trailing slashes and symlinks to them do not get around it; the file service (`fsserver`, EPERM, also before permission errors for `/`, `.` and `..`) and the in-kernel and EL0 shells inherit it. `rm` refuses a protected operand as a whole, naming it (also from a glob, also with `-f`), and removes the other children of a recursive walk while reporting each refusal; exit status is non-zero. The Terminal prompt shows `uid1234` for a uid without a passwd entry; `cd` without arguments reports a missing or unset home | T (`libs/vfs/tests/protect.rs`, `libs/fsh` tests, `libs/fsserver/tests/server.rs`, `libs/ush/tests/shell.rs`). Limits (P): the contents of protected directories are not protected (only the listed paths; `/etc/shadow` is not created by the in-kernel image); writing into `/etc/passwd` is not a removal and is still allowed; a client of the file service refuses by lexical path before asking (symlinks cannot be made over the wire yet; the service still refuses by entry); a protected name that does not exist yet can still be created by rename; the `..` handling of the in-kernel shell's `rm` is lexical |
 | Shell and utilities run in EL0 over the file service (#14, #18): `userland/sh` is a single EL0 program; the utilities (`echo cat ls cp mv rm mkdir rmdir touch pwd cd stat wc head tail grep ps kill run bg wait sleep uptime sh`) are its built-ins, not separate binaries (spawn passes no arguments and the kernel has no fds, so a program per utility cannot receive its operands or a file-service session). Logic lives in the host-tested `libs/ush` over a small `Sys` trait | T for the logic against the real file-server state machine (`libs/ush/tests`, 18 tests: errors, rm -r guards, cp/mv onto itself and into directories, > vs >>, empty files, files larger than the transfer buffer, MAX_PATH names, `$?`, connectors, pipe overflow, script nesting); T at boot (ktest runs a scripted session through vfsd and checks exact output lines); the in-kernel Terminal still runs the old `fsh`, not this shell: P |
 | Pipes: stages run one after another, each stage's stdout is collected in memory (64 KiB limit, overflow is an error that names the limit) and becomes the next stage's stdin; they are not concurrent and nothing streams, there is no kernel pipe object | T (host + boot) for this buffered model; real concurrent pipes need kernel support P |
 | Redirects `<` `>` `>>` are real file-service opens (O_READ, O_TRUNC, O_APPEND); every output redirect creates its file even if a later one wins; `2>`, `2>&1`, `>&2`, `&`, `$(..)`, `$VAR`, wildcards and backticks are syntax errors, not approximated (`fsh::parse::parse_strict`; the lenient parser the Terminal uses is unchanged) | T |
@@ -233,6 +235,55 @@ Design: the virtio-net driver (`kernel/src/virtio_net.rs`, polled, one RX and on
 | SMP: every lock-order and IRQ-masking assumption in `sched.rs` and `ipc.rs` (currently "syscalls run with interrupts masked, one CPU") is revisited; those comments name #28 | P |
 | Data-race checking of host crates under Miri | P |
 | ASLR, PAC/BTI | P |
+
+### M23 Sandboxing — design: [SANDBOXING.md](SANDBOXING.md); Saltzer-Schroeder, seL4/Capsicum/pledge lineage
+Only the manifest crate exists. T below means a host test in `libs/manifest/tests/manifest.rs` (named) fails when the behaviour breaks; everything about enforcement in the kernel, `vfsd` or `appd` is P because none of it exists.
+
+| # | Task | Done when |
+|---|---|---|
+| M23.0 | `libs/manifest`: strict manifest parser, validator, capability attenuation | host tests below (done) |
+| M23.1 | `libs/sysfilter` class tables with ratchet lattice test | no syscall allowed to a class that its parent class lacks |
+| M23.2 | kernel process class, job, usage counters; filter in `dispatch` | app calling `PS`/`NET_*`/`CONSOLE_READ`/unknown is killed with 137 and logged |
+| M23.3 | job limits charged in the kernel (memory, processes, handles, shm, spawn depth) and a system reserve | memory bomb and spawn bomb end in errors, the system still works |
+| M23.4 | Spawner capability replaces name-based `SYS_SPAWN` | an app cannot start `authd`/`vfsd`/`init`; child never exceeds parent |
+| M23.5 | IPC rate limit, no `R_GRANT` on service-issued caps, revocation, generation-tagged handles | flood and forwarded-cap tests |
+| M23.6 | `resolve_beneath`, per-session root, confined sessions refuse absolute paths | model-based traversal test |
+| M23.7 | `SYS_SHM_UNMAP`, dynamic sessions, per-app session cap, per-uid storage quota | no permanent slot retirement |
+| M23.8 | control-channel bind delegation by uid range | `appd` cannot bind uid 0 |
+| M23.9 | `appd` v0 and install record parser (`libs/instrec`) | sample app runs with only its private dir |
+| M23.10 | audit ring + `auditd` | boot test asserts audit lines |
+| M23.11 | break-glass: feature + boot flag, loud, taints processes | release image has no dev symbol |
+| M23.12 | per-job CPU share (needs M15), `netd` host policy (needs M17), compositor window cap and trusted path (needs M16), signed records (needs M18) | see SANDBOXING.md section 7 |
+| M23.13 | escape suite and sandbox fuzz targets required in the CI matrix | CI fails if they do not run |
+
+| Edge case | Status |
+|---|---|
+| Manifest is accepted only in its one canonical text: comments, blank lines, reordering, duplicates, CR/tab/non-ASCII, missing final newline are errors naming the line | T (`canonical_form_only`, `byte_level_rejections`, `capability_order_is_strict`, `size_and_shape_limits`) |
+| Every limit is mandatory and range-checked at its exact boundaries; zero memory/threads/handles/CPU/IPC rate is refused (no quota-free app) | T (`numbers_are_strict`) |
+| Every truncation of a valid manifest is rejected; any single-byte edit is either rejected or already canonical; random and mutated input never panics and accepted text re-encodes byte-identically | T (`every_truncation_and_single_byte_edit_is_handled`, `property_mutated_text_never_panics_and_accepts_only_canonical`, `property_text_round_trip`) |
+| Host patterns have no spelling for "any host", IP literals or loopback names; a wildcard covers subdomains only, on a label boundary, and a narrower wildcard never covers a wider one | T (`hosts_have_no_spelling_for_any`, `host_coverage_table`) |
+| Reserved services (`authd`, `vfsd`, `init`, ...) cannot be requested; app ids and service names are strictly validated | T (`reserved_services_cannot_be_requested`, `ids_and_names`) |
+| spawn caps and spawn depth must agree; helper has no window; an app cannot spawn itself | T (`cross_field_rules`) |
+| `covers` is reflexive and transitive; unrelated capabilities never cover each other | T (`property_covers_is_a_preorder`, `property_unrelated_caps_do_not_cover`) |
+| Install-time grant partitions the request and is never wider than what was approved | T (`grant_partitions_and_never_widens`) |
+| Spawn check: escalation named, depth strictly decreases, limits within parent's, child must be on the parent's spawn list | T (`spawn_rules`, `spawn_depth_and_limits`, `property_spawn_never_escalates_and_depth_terminates`) |
+| cargo-fuzz target `manifest` (canonical re-encoding, grant invariants) | P: builds, not yet run on CI (same status as the net targets) |
+| Signed install record, hash check, version monotonic | P (needs Ed25519, M18) |
+| Kernel: unknown syscall number ends the process, not `ENOSYS` | P |
+| Kernel: ambient calls (`PS`, `NET_*`, `CONSOLE_READ`, console `WRITE`, name-based `SPAWN`) unreachable to apps | P |
+| Per-job memory, process, handle, shm limits; kernel heap exhaustion is `ENOMEM` for charged allocations | P |
+| Spawn bomb leaves a reserve so `init` and `login` still start | P |
+| IPC flood is rate-limited; a forwarded service capability is refused | P |
+| Stale handle after slot reuse is `EBADF` | P |
+| File service: confined session cannot leave its root by `..`, absolute path or absolute symlink; hard links across roots refused | P |
+| File service: control channel binds only uids in the delegate's range | P |
+| File service: session slots are reusable (shm unmap); one app cannot starve the session table | P |
+| netd: host allow-list is applied to the name, the resolved address is pinned, private/loopback results refused | P |
+| Trusted path: app cannot draw a login prompt or read console input | P |
+| Audit ring never blocks; overflow increments a dropped counter | P |
+| Break-glass is a build feature and a boot flag, prints a banner, taints processes | P |
+| Escape suite (all rows of SANDBOXING.md 9.1) passes in every CI cell | P |
+| No claim against hardware side channels, kernel/TCB bugs, DMA, malicious user grants | n/a (documented limits) |
 
 ## Security principles
 - `unsafe` only in small documented modules; `unsafe_op_in_unsafe_fn` denied; SAFETY comments required (clippy `undocumented_unsafe_blocks`).

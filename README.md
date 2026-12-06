@@ -54,7 +54,7 @@ Not done (see the roadmap for the plan): persistent root filesystem, TCP/sockets
 quotas, KASLR/PAC/BTI, CI matrix with fuzzing and Miri. Known weak spot: the kernel scheduler is a single-CPU round-robin without priorities.
 
 ## Layout
-`kernel/` kernel; `libs/` host-testable `no_std` crates (vfs, ffs, fsproto, fsserver, authd, perm, net, wm, widget, gfx, kvm, elf, fdt, ...);
+`kernel/` kernel; `libs/` host-testable `no_std` crates (vfs, ffs, fsproto, fsserver, authd, perm, manifest, net, wm, widget, gfx, kvm, elf, fdt, ...);
 `userland/` separate workspace of EL0 programs (vfsd, sh, login, installer, authd, ping, ...); `scripts/` boot and fault tests; `docs/` roadmap,
 architecture, dependency policy; `fuzz/` cargo-fuzz targets.
 

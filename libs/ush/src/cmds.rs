@@ -438,32 +438,94 @@ fn mv<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
         return 2;
     };
     for (arg, from, to) in jobs {
-        if from == "/" {
-            cx.err("mv", "cannot move the root directory");
+        if vfs::is_system_path(&from) {
+            cx.err(
+                "mv",
+                &format!("refusing to move protected system path '{from}'"),
+            );
             ok = false;
         } else if from == to {
             cx.err("mv", &format!("{arg}: source and target are the same file"));
             ok = false;
         } else if let Err(e) = cx.sys.rename(&from, &to) {
-            cx.err_path("mv", &arg, e);
+            err_refusable(cx, "mv", &arg, e);
             ok = false;
         }
     }
     if ok { 0 } else { 1 }
 }
 
-/// Removes a directory and everything below it. Depth is bounded by the path length limit.
-fn remove_tree<S: Sys>(cx: &mut Cx<'_, S>, dir: &str) -> Result<(), (String, E)> {
-    while let Some(n) = cx.sys.read_dir(dir, 0).map_err(|e| (dir.into(), e))? {
-        let child = join(dir, &n).map_err(|e| (dir.into(), e))?;
-        let st = cx.sys.stat(&child).map_err(|e| (child.clone(), e))?;
-        if st.kind == b'd' {
-            remove_tree(cx, &child)?;
-        } else {
-            cx.sys.unlink(&child).map_err(|e| (child, e))?;
+/// Reports a failed removal or move; EPERM from the file service is the system-path protection.
+fn err_refusable<S: Sys>(cx: &mut Cx<'_, S>, who: &str, path: &str, e: E) {
+    if e == EPERM {
+        cx.err(
+            who,
+            &format!("{path}: protected system path ({})", errmsg(e)),
+        );
+    } else {
+        cx.err_path(who, path, e);
+    }
+}
+
+/// Removes a directory and everything below it that the file service allows. Each failure is
+/// reported on its own line and the walk continues with the siblings (a refused entry stays, so
+/// the next index moves on past it). Returns true when dir itself is gone. Depth is bounded by
+/// the path length limit.
+fn remove_tree<S: Sys>(cx: &mut Cx<'_, S>, dir: &str) -> bool {
+    if vfs::is_system_path(dir) {
+        cx.err(
+            "rm",
+            &format!("refusing to remove protected system path '{dir}'"),
+        );
+        return false;
+    }
+    let mut kept = 0u32;
+    loop {
+        let n = match cx.sys.read_dir(dir, kept) {
+            Ok(Some(n)) => n,
+            Ok(None) => break,
+            Err(e) => {
+                err_refusable(cx, "rm", dir, e);
+                return false;
+            }
+        };
+        let child = match join(dir, &n) {
+            Ok(c) => c,
+            Err(e) => {
+                err_refusable(cx, "rm", dir, e);
+                kept += 1;
+                continue;
+            }
+        };
+        let gone = match cx.sys.stat(&child) {
+            Err(e) => {
+                err_refusable(cx, "rm", &child, e);
+                false
+            }
+            Ok(st) if st.kind == b'd' => remove_tree(cx, &child),
+            Ok(_) => match cx.sys.unlink(&child) {
+                Ok(()) => true,
+                Err(e) => {
+                    err_refusable(cx, "rm", &child, e);
+                    false
+                }
+            },
+        };
+        if !gone {
+            kept += 1;
         }
     }
-    cx.sys.rmdir(dir).map_err(|e| (dir.into(), e))
+    if kept > 0 {
+        // the refusals were reported above; the directory cannot be empty
+        return false;
+    }
+    match cx.sys.rmdir(dir) {
+        Ok(()) => true,
+        Err(e) => {
+            err_refusable(cx, "rm", dir, e);
+            false
+        }
+    }
 }
 
 fn rm<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
@@ -482,8 +544,12 @@ fn rm<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
             status = 1;
             continue;
         };
-        if p == "/" {
-            cx.err("rm", "refusing to remove '/'");
+        // -f never softens this
+        if vfs::is_system_path(&p) {
+            cx.err(
+                "rm",
+                &format!("refusing to remove protected system path '{p}' (given as '{a}')"),
+            );
             status = 1;
             continue;
         }
@@ -504,17 +570,21 @@ fn rm<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
                 continue;
             }
         };
-        let res = if st.kind != b'd' {
-            cx.sys.unlink(&p).map_err(|e| (p.clone(), e))
+        let ok = if st.kind != b'd' {
+            match cx.sys.unlink(&p) {
+                Ok(()) => true,
+                Err(e) => {
+                    err_refusable(cx, "rm", &p, e);
+                    false
+                }
+            }
         } else if recursive {
             remove_tree(cx, &p)
         } else {
             cx.err("rm", &format!("{a}: is a directory (use -r)"));
-            status = 1;
-            continue;
+            false
         };
-        if let Err((at, e)) = res {
-            cx.err_path("rm", &at, e);
+        if !ok {
             status = 1;
         }
     }
@@ -574,8 +644,16 @@ fn rmdir<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
             status = 1;
             continue;
         };
+        if vfs::is_system_path(&p) {
+            cx.err(
+                "rmdir",
+                &format!("refusing to remove protected system path '{p}'"),
+            );
+            status = 1;
+            continue;
+        }
         if let Err(e) = cx.sys.rmdir(&p) {
-            cx.err_path("rmdir", a, e);
+            err_refusable(cx, "rmdir", a, e);
             status = 1;
         }
     }

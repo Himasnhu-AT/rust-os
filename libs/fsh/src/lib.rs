@@ -245,6 +245,12 @@ impl Shell {
         self.passwd_field(uid, 2, 0)
             .unwrap_or_else(|| uid.to_string())
     }
+    /// Name for display where a bare number would be mistaken for something else (the prompt):
+    /// the passwd name, or "uid1234" when /etc/passwd has no entry for it.
+    pub fn user_label(&self, uid: u32) -> String {
+        self.passwd_field(uid, 2, 0)
+            .unwrap_or_else(|| format!("uid{uid}"))
+    }
     pub fn group_name(&self, gid: u32) -> String {
         if let Ok(d) = self.vfs.read_file("/", "/etc/group") {
             for l in String::from_utf8_lossy(&d).lines() {
@@ -309,7 +315,7 @@ impl Shell {
             .unwrap_or_else(|| "ferrite".into());
         format!(
             "{}@{}:{}{} ",
-            self.user_name(self.uid),
+            self.user_label(self.uid),
             host,
             dir,
             if self.uid == 0 { '#' } else { '$' }
