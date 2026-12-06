@@ -13,13 +13,23 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         print("argcheck: undecodable arguments\n");
         exit(2)
     };
-    print("argcheck:");
+    // One write per line: concurrent programs share the console, and several small writes would
+    // interleave with their output. 16 arguments of at most 256 bytes in total plus 3 bytes of
+    // framing each fit well inside the buffer.
+    let mut line = [0u8; 512];
+    let mut n = 0;
+    let mut put = |b: &[u8]| {
+        line[n..n + b.len()].copy_from_slice(b);
+        n += b.len();
+    };
+    put(b"argcheck:");
     for s in a.iter() {
-        print(" [");
-        print(s);
-        print("]");
+        put(b" [");
+        put(s.as_bytes());
+        put(b"]");
     }
-    print("\n");
+    put(b"\n");
+    write(1, &line[..n]);
     let sixteen = [
         "sixteen", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
     ];
