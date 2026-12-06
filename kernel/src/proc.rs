@@ -160,12 +160,13 @@ pub fn spawn_code(name: &str, code: &[u8]) -> Result<u32, SpawnError> {
     sched::spawn_user(
         name,
         space,
-        USER_BASE,
-        STACK_TOP,
-        None,
-        (0, 0),
+        sched::UserInit {
+            entry: USER_BASE,
+            sp: STACK_TOP,
+            ..Default::default()
+        },
+        Vec::new(),
         sched::Origin::Kernel,
-        false,
     )
     .map_err(spawn_fail)
 }
@@ -198,7 +199,7 @@ fn sync_icache(space: &AddrSpace, va: usize, len: usize) {
 pub fn spawn_elf(
     name: &str,
     data: &[u8],
-    boot_cap: Option<crate::ipc::Cap>,
+    caps: Vec<crate::ipc::Cap>,
     args: &[u8],
     origin: sched::Origin,
     net_ok: bool,
@@ -242,17 +243,58 @@ pub fn spawn_elf(
     sched::spawn_user(
         name,
         space,
-        elf.entry as usize,
-        user_sp,
-        boot_cap,
-        user_args,
+        sched::UserInit {
+            entry: elf.entry as usize,
+            sp: user_sp,
+            args: user_args,
+            confined: utilspec::is_utility(name),
+            net_ok,
+        },
+        caps,
         origin,
-        net_ok,
     )
     .map_err(spawn_fail)
 }
 
 /// ELF programs built from userland/ and embedded in the kernel image.
+macro_rules! util_programs {
+    ($($name:literal),* $(,)?) => {
+        [$(($name, include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".elf")) as &[u8])),*]
+    };
+}
+
+/// The utility programs (see [utilspec::UTILITIES], which must list the same names).
+/// Checks that the embedded utility programs are exactly the ones `utilspec` names (the shell and the
+/// kernel's confinement rule use that list).
+pub fn assert_utilities() {
+    for name in utilspec::UTILITIES {
+        assert!(
+            UTIL_PROGRAMS.iter().any(|(n, _)| n == name),
+            "utility {name} is not embedded"
+        );
+    }
+    for (name, _) in UTIL_PROGRAMS.iter() {
+        assert!(
+            utilspec::is_utility(name),
+            "{name} is embedded but not in utilspec"
+        );
+    }
+}
+
+static UTIL_PROGRAMS: [(&str, &[u8]); 21] = util_programs!(
+    "ls", "cat", "cp", "mv", "rm", "mkdir", "rmdir", "touch", "echo", "wc", "head", "tail", "grep",
+    "ps", "kill", "pwd", "stat", "sleep", "uptime", "true", "false"
+);
+
+/// Looks a program up by name: the embedded set, then the utilities.
+pub fn find_program(name: &str) -> Option<&'static [u8]> {
+    PROGRAMS
+        .iter()
+        .chain(UTIL_PROGRAMS.iter())
+        .find(|(n, _)| *n == name)
+        .map(|(_, d)| *d)
+}
+
 pub static PROGRAMS: &[(&str, &[u8])] = &[
     (
         "hello",
@@ -417,19 +459,23 @@ fn blob(start: *const u8, end: *const u8) -> &'static [u8] {
 
 /// Starts an embedded ELF program with arguments.
 pub fn spawn_program_args(which: &str, args: &[&str]) -> Result<u32, SpawnError> {
-    let (_, data) = PROGRAMS
-        .iter()
-        .find(|(n, _)| *n == which)
-        .ok_or(SpawnError::UnknownProgram)?;
+    let data = find_program(which).ok_or(SpawnError::UnknownProgram)?;
     let mut blob = [0u8; spawnargs::MAX_BYTES];
     let n = spawnargs::encode(args, &mut blob).map_err(|_| SpawnError::BadArguments)?;
-    spawn_elf(which, data, None, &blob[..n], sched::Origin::Kernel, true)
+    spawn_elf(
+        which,
+        data,
+        Vec::new(),
+        &blob[..n],
+        sched::Origin::Kernel,
+        true,
+    )
 }
 
 /// Starts a built-in program by name: an embedded ELF, or one of the raw assembly demos.
 pub fn spawn_demo(which: &str) -> Result<u32, SpawnError> {
-    if let Some((_, data)) = PROGRAMS.iter().find(|(n, _)| *n == which) {
-        return spawn_elf(which, data, None, &[], sched::Origin::Kernel, true);
+    if let Some(data) = find_program(which) {
+        return spawn_elf(which, data, Vec::new(), &[], sched::Origin::Kernel, true);
     }
     let code = match which {
         "asm-hello" => blob(&raw const user_hello_start, &raw const user_hello_end),

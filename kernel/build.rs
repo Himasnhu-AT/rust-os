@@ -14,6 +14,7 @@ fn main() {
         "../userland/src",
         "../userland/sh",
         "../userland/vfsd",
+        "../userland/utils",
         "../userland/Cargo.lock",
         "../libs",
     ] {
@@ -94,6 +95,14 @@ fn main() {
         "nc",
         "host",
         "wget",
+    ] {
+        fs::copy(rel.join(name), out.join(format!("{name}.elf")))
+            .unwrap_or_else(|e| panic!("copy {name}: {e}"));
+    }
+    // the utility programs (userland/utils), one binary each
+    for name in [
+        "ls", "cat", "cp", "mv", "rm", "mkdir", "rmdir", "touch", "echo", "wc", "head", "tail",
+        "grep", "ps", "kill", "pwd", "stat", "sleep", "uptime", "true", "false",
     ] {
         fs::copy(rel.join(name), out.join(format!("{name}.elf")))
             .unwrap_or_else(|e| panic!("copy {name}: {e}"));

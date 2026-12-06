@@ -1,0 +1,199 @@
+//! Kernel pipes: a bounded byte stream between processes, held by two capabilities (a read end and
+//! a write end). The rules (ordering, backpressure, end of file, broken pipe) are the host-tested
+//! [pipe::Pipe] state machine; this module only parks and wakes processes around it.
+//!
+//! An end is closed when the last capability that refers to it is gone: the creator's copy, the
+//! copies handed to children at spawn, and the ones that died with their process. So a reader sees
+//! end of file exactly when every writer process has exited or closed its copy, and a writer gets
+//! "broken pipe" exactly when every reader is gone. Closing happens in [End]'s Drop, which takes
+//! the scheduler lock to wake the peer: a capability must therefore never be dropped while the
+//! scheduler lock is held (the capability table hands capabilities back instead of dropping them).
+use crate::sched;
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use pipe::{Pipe, ReadOutcome, WaitList, WriteOutcome};
+use spin::Mutex;
+
+/// Bytes a pipe buffers before a writer has to wait.
+pub const CAPACITY: usize = 4096;
+
+static LIVE_PIPES: AtomicUsize = AtomicUsize::new(0);
+
+/// Pipes that exist (both ends not yet closed everywhere); 0 once every process is gone.
+pub fn live() -> usize {
+    LIVE_PIPES.load(Ordering::Relaxed)
+}
+
+struct State {
+    pipe: Pipe,
+    readers: WaitList,
+    writers: WaitList,
+}
+
+struct Shared {
+    state: Mutex<State>,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        LIVE_PIPES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// One end of a pipe; shared (through `Arc`) by every capability copy that refers to it.
+pub struct End {
+    shared: Arc<Shared>,
+    write: bool,
+}
+
+impl End {
+    pub fn is_write(&self) -> bool {
+        self.write
+    }
+}
+
+impl Drop for End {
+    fn drop(&mut self) {
+        let d = sched::irq_save();
+        let waiting = {
+            let mut s = self.shared.state.lock();
+            if self.write {
+                s.pipe.close_write();
+                s.readers.take_all()
+            } else {
+                s.pipe.close_read();
+                s.writers.take_all()
+            }
+        };
+        for id in waiting {
+            sched::wake(id);
+        }
+        sched::irq_restore(d);
+    }
+}
+
+/// Creates a pipe; returns (read end, write end).
+pub fn create() -> Option<(Arc<End>, Arc<End>)> {
+    let shared = Arc::new(Shared {
+        state: Mutex::new(State {
+            pipe: Pipe::new(CAPACITY)?,
+            readers: WaitList::default(),
+            writers: WaitList::default(),
+        }),
+    });
+    LIVE_PIPES.fetch_add(1, Ordering::Relaxed);
+    Some((
+        Arc::new(End {
+            shared: shared.clone(),
+            write: false,
+        }),
+        Arc::new(End {
+            shared,
+            write: true,
+        }),
+    ))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PipeError {
+    Killed,
+    Timeout,
+    /// The read end is closed everywhere.
+    Broken,
+    /// The write end was closed (cannot happen through a live capability; reported, not assumed).
+    Closed,
+}
+
+/// Reads at least one byte (blocking until the deadline), or returns 0 at end of file.
+pub fn read(end: &End, me: u32, out: &mut [u8], deadline: Option<u64>) -> Result<usize, PipeError> {
+    debug_assert!(!end.write);
+    let d = sched::irq_save();
+    let r = read_masked(end, me, out, deadline);
+    sched::irq_restore(d);
+    r
+}
+
+fn read_masked(
+    end: &End,
+    me: u32,
+    out: &mut [u8],
+    deadline: Option<u64>,
+) -> Result<usize, PipeError> {
+    let mut s = end.shared.state.lock();
+    loop {
+        match s.pipe.read(out) {
+            ReadOutcome::Data(n) => {
+                let w = s.writers.take_all();
+                drop(s);
+                for id in w {
+                    sched::wake(id);
+                }
+                return Ok(n);
+            }
+            ReadOutcome::Eof => return Ok(0),
+            ReadOutcome::Empty => {
+                if sched::killed_user() {
+                    s.readers.remove(me);
+                    return Err(PipeError::Killed);
+                }
+                if sched::deadline_passed(deadline) {
+                    s.readers.remove(me);
+                    return Err(PipeError::Timeout);
+                }
+                s.readers.add(me);
+                sched::set_blocked(deadline); // under the pipe lock: no wake-up can be lost
+                drop(s);
+                sched::block();
+                s = end.shared.state.lock();
+            }
+        }
+    }
+}
+
+/// Writes at least one byte of `data` (blocking while the pipe is full); returns how many were
+/// taken. `data` must not be empty.
+pub fn write(end: &End, me: u32, data: &[u8], deadline: Option<u64>) -> Result<usize, PipeError> {
+    debug_assert!(end.write && !data.is_empty());
+    let d = sched::irq_save();
+    let r = write_masked(end, me, data, deadline);
+    sched::irq_restore(d);
+    r
+}
+
+fn write_masked(
+    end: &End,
+    me: u32,
+    data: &[u8],
+    deadline: Option<u64>,
+) -> Result<usize, PipeError> {
+    let mut s = end.shared.state.lock();
+    loop {
+        match s.pipe.write(data) {
+            WriteOutcome::Wrote(n) => {
+                let r = s.readers.take_all();
+                drop(s);
+                for id in r {
+                    sched::wake(id);
+                }
+                return Ok(n);
+            }
+            WriteOutcome::Broken => return Err(PipeError::Broken),
+            WriteOutcome::Closed => return Err(PipeError::Closed),
+            WriteOutcome::Full => {
+                if sched::killed_user() {
+                    s.writers.remove(me);
+                    return Err(PipeError::Killed);
+                }
+                if sched::deadline_passed(deadline) {
+                    s.writers.remove(me);
+                    return Err(PipeError::Timeout);
+                }
+                s.writers.add(me);
+                sched::set_blocked(deadline);
+                drop(s);
+                sched::block();
+                s = end.shared.state.lock();
+            }
+        }
+    }
+}

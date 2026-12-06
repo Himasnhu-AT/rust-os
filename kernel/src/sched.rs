@@ -76,6 +76,9 @@ pub struct Thread {
     pub user_args: (usize, usize),
     pub kstack_top: usize,
     pub caps: CapTable,
+    /// A confined process (the utilities) has no ambient authority over the console and may act on
+    /// the processes of the shell that started it; it works only through the capabilities it was given.
+    pub confined: bool,
     /// Set by kill(): a user thread exits at its next kernel exit boundary (syscall return or IRQ
     /// return), after its kernel stack has unwound so every Arc and lock it held was released.
     pub killed: bool,
@@ -181,6 +184,7 @@ pub fn init() {
             user_args: (0, 0),
             kstack_top: 0,
             caps: CapTable::default(),
+            confined: false,
             killed: false,
             deadline: None,
             parent: None,
@@ -225,48 +229,43 @@ pub fn spawn(name: &str, entry: extern "C" fn(usize), arg: usize) -> Option<u32>
         arg,
         None,
         UserInit::default(),
-        None,
+        Vec::new(),
         Origin::Kernel,
     )
     .ok()
 }
 
 /// Creates a user process: a kernel thread that switches to the address space and drops to EL0.
-#[allow(clippy::too_many_arguments)] // one call site per spawn path; a parameter struct would only move the list
 pub fn spawn_user(
     name: &str,
     space: Box<AddrSpace>,
-    entry: usize,
-    user_sp: usize,
-    boot_cap: Option<Cap>,
-    user_args: (usize, usize),
+    init: UserInit,
+    caps: Vec<Cap>,
     origin: Origin,
-    net_ok: bool,
 ) -> Result<u32, SpawnFail> {
     spawn_inner(
         name,
         crate::proc::user_main,
         0,
         Some(space),
-        UserInit {
-            entry,
-            sp: user_sp,
-            args: user_args,
-            net_ok,
-        },
-        boot_cap,
+        init,
+        caps,
         origin,
     )
 }
 
 /// Where and how a user process starts.
 #[derive(Default)]
-struct UserInit {
-    entry: usize,
-    sp: usize,
+pub struct UserInit {
+    pub entry: usize,
+    pub sp: usize,
     /// Address and length of the argument block (0, 0 = none).
-    args: (usize, usize),
-    net_ok: bool,
+    pub args: (usize, usize),
+    /// Confined processes (the utilities) have no ambient console and act for the shell that started them.
+    pub confined: bool,
+    /// May the process use the network (socket syscalls)? A deliberate decision at every spawn site:
+    /// the default (false) is no network; see `proc::spawn_elf`.
+    pub net_ok: bool,
 }
 
 fn spawn_inner(
@@ -275,16 +274,21 @@ fn spawn_inner(
     arg: usize,
     space: Option<Box<AddrSpace>>,
     user: UserInit,
-    boot_cap: Option<Cap>,
+    caps: Vec<Cap>,
     origin: Origin,
 ) -> Result<u32, SpawnFail> {
     let UserInit {
         entry: user_entry,
         sp: user_sp,
         args: user_args,
+        confined,
         net_ok,
     } = user;
-    let stack = KStack::alloc().ok_or(SpawnFail::NoMemory)?; // guard-paged slot; released when the thread is reaped
+    // guard-paged slot; released when the thread is reaped
+    let Some(stack) = KStack::alloc() else {
+        drop(caps);
+        return Err(SpawnFail::NoMemory);
+    };
     let top = stack.top();
     let sp = top - 96;
     // SAFETY: sp..sp+96 lies inside the freshly allocated, 16-byte aligned stack; the frame layout
@@ -299,7 +303,9 @@ fn spawn_inner(
     without_irq(|| {
         let mut s = SCHED.lock();
         if s.threads.len() >= MAX_THREADS {
-            return Err(SpawnFail::Full); // stack, address space and capabilities drop here
+            // the stack and address space drop here; the capabilities go back to the caller, who drops
+            // them outside the lock (see [crate::pipe])
+            return Err((SpawnFail::Full, caps));
         }
         let id = s.next_id;
         let (ident, job, parent) = match origin {
@@ -315,8 +321,10 @@ fn spawn_inner(
                         .filter(|t| t.job == p.job && t.state != State::Dead)
                         .count(),
                 };
-                let ident =
-                    sandbox::spawn_check(&p.ident, name, &load).map_err(SpawnFail::Denied)?;
+                let ident = match sandbox::spawn_check(&p.ident, name, &load) {
+                    Ok(i) => i,
+                    Err(d) => return Err((SpawnFail::Denied(d), caps)),
+                };
                 // a system process starts a fresh job for each unprivileged child; an unprivileged
                 // process's children stay in its job
                 let job = if p.ident.class == sandbox::Class::System {
@@ -345,13 +353,15 @@ fn spawn_inner(
             user_sp,
             user_args,
             kstack_top: top,
-            caps: boot_cap
-                .map(|c| {
-                    let mut t = CapTable::default();
-                    t.insert(c);
-                    t
-                })
-                .unwrap_or_default(),
+            caps: {
+                let mut t = CapTable::default();
+                for c in caps {
+                    // the callers check that they fit (at most 8, the table holds 64)
+                    assert!(t.insert(c).is_ok(), "spawn: capability table too small");
+                }
+                t
+            },
+            confined,
             killed: false,
             deadline: None,
             parent,
@@ -362,6 +372,11 @@ fn spawn_inner(
             net_ok,
         }));
         Ok(id)
+    })
+    // an Err holds the capabilities: dropped here, outside the scheduler lock
+    .map_err(|(why, caps)| {
+        drop(caps);
+        why
     })
 }
 
@@ -505,9 +520,13 @@ pub static LAST_EXIT_TICK: core::sync::atomic::AtomicU64 = core::sync::atomic::A
 extern "C" fn thread_exit() -> ! {
     irq_save();
     LAST_EXIT_TICK.store(crate::irq::ticks(), core::sync::atomic::Ordering::Relaxed);
-    // The process's memory and capabilities are released here, on its own exit, and not when the
-    // scheduler later reaps the thread: a finished process holds no frames, endpoints or shared
-    // memory from the moment it is Dead, whenever the next schedule() call happens.
+    // Capabilities and an undelivered message are released here, outside the scheduler lock: dropping
+    // the last reference to a pipe end wakes its peer, which takes that lock.
+    let (caps, mail) = with_current(|t| (core::mem::take(&mut t.caps), t.mailbox.take()));
+    drop((caps, mail));
+    // The process's memory is released here, on its own exit, and not when the scheduler later
+    // reaps the thread: a finished process holds no frames, endpoints or shared memory from the
+    // moment it is Dead, whenever the next schedule() call happens.
     let (space, caps) = {
         let mut s = SCHED.lock();
         let c = s.current;
@@ -634,16 +653,22 @@ pub fn exit_current(code: u64) -> ! {
     thread_exit()
 }
 
-/// Kills a child of `parent` (a process may only kill processes it spawned).
-pub fn kill_child(parent: u32, child: u32) -> bool {
-    let is_child = without_irq(|| {
-        SCHED
-            .lock()
-            .threads
-            .iter()
-            .any(|t| t.id == child && t.parent == Some(parent))
+/// Kills a process on behalf of `caller`: a process may kill the processes it spawned; a confined
+/// process (a utility) acts for the shell that started it, so it may kill that shell's other
+/// children, but never the shell and never itself.
+pub fn kill_child(caller: u32, child: u32) -> bool {
+    let allowed = without_irq(|| {
+        let s = SCHED.lock();
+        let scope = match s.threads.iter().find(|t| t.id == caller) {
+            Some(t) if t.confined => t.parent,
+            Some(_) => Some(caller),
+            None => None,
+        };
+        child != caller
+            && scope.is_some()
+            && s.threads.iter().any(|t| t.id == child && t.parent == scope)
     });
-    is_child && kill(child)
+    allowed && kill(child)
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -58,6 +58,23 @@ kill $!
 wait $!
 echo killed-status=$?
 kill 1
+mkdir /g
+touch /g/x.txt /g/y.txt
+echo glob /g/*.txt
+echo nomatch /g/*.zzz
+ls /g | grep y. | wc
+cat /big10 | head -n 1
+echo broken-pipe-status=$?
+ls / | ls / | ls / | ls / | ls / | ls / | ls / | ls / | ls / | ls / | ls / | ls / | ls / | ls / | ls / | ls / | ls / | ls / | ls / | ls /
+echo emfile-status=$?
+echo after-emfile
+echo bgjob &
+wait
+echo wait-status=$?
+cat < /g/x.txt
+echo none | cat > /g/z.txt
+cat /g/z.txt
+rm -r /g
 rm -r docs
 rm -r /big1 /big2 /big3 /big4 /big5 /big6 /big7 /big8 /big9 /big10 /big11
 rm /nested.sh /home/user/first.txt /home/c.txt

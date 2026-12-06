@@ -15,10 +15,12 @@ use fsproto::wire::*;
 use perm::{Access, Cred};
 use vfs::{Errno, Ino, Kind, Vfs};
 
-pub const MAX_SESSIONS: usize = 8;
+pub const MAX_SESSIONS: usize = 16;
 pub const MAX_HANDLES: usize = 16;
 /// Badges that can be bound to a user at once.
-pub const MAX_BINDINGS: usize = 16;
+pub const MAX_BINDINGS: usize = 32;
+/// Delegated badges start here, far above any badge a login or service hands out by hand.
+pub const DELEGATE_BASE: u64 = 1 << 48;
 
 const _: () = assert!(MAX_GROUPS == perm::MAX_GROUPS);
 
@@ -65,6 +67,9 @@ pub struct Server {
     retired: [bool; MAX_SESSIONS],
     /// Who each badge acts as, set over the control channel by the login authority.
     bindings: [Option<(u64, Cred)>; MAX_BINDINGS],
+    /// (delegated badge, the badge that delegated it)
+    delegated: alloc::vec::Vec<(u64, u64)>,
+    next_delegate: u64,
 }
 
 fn status(e: Errno) -> i32 {
@@ -106,6 +111,8 @@ impl Server {
             sessions: [const { None }; MAX_SESSIONS],
             retired: [false; MAX_SESSIONS],
             bindings: [const { None }; MAX_BINDINGS],
+            delegated: alloc::vec::Vec::new(),
+            next_delegate: DELEGATE_BASE,
         }
     }
 
@@ -199,7 +206,63 @@ impl Server {
             .ok_or(ENOENT)?;
         *b = None;
         self.close_session(badge);
+        // what this badge delegated ends with it; a delegate that is unbound leaves the table
+        for child in self.delegates_of(badge) {
+            let _ = self.unbind(child);
+        }
+        self.delegated.retain(|(c, p)| *c != badge && *p != badge);
         Ok(())
+    }
+
+    /// Badges delegated by `parent` that are still bound.
+    pub fn delegates_of(&self, parent: u64) -> alloc::vec::Vec<u64> {
+        self.delegated
+            .iter()
+            .filter(|(_, p)| *p == parent)
+            .map(|(c, _)| *c)
+            .collect()
+    }
+
+    /// Mints a badge for a new session that acts as the user of `parent`'s session. Refused (EPERM)
+    /// for a delegate (no chains), for an unbound badge (EACCES), and (EMFILE) when no session slot
+    /// or binding would be left for it: slots promised to delegates that have not attached yet
+    /// count as taken, so the failure is reported to the delegator and not to the child.
+    pub fn delegate(&mut self, parent: u64) -> Result<u64, i32> {
+        if self.delegated.iter().any(|(c, _)| *c == parent) {
+            return Err(EPERM);
+        }
+        let cred = *self.bound(parent).ok_or(EACCES)?;
+        let pending = self
+            .delegated
+            .iter()
+            .filter(|(c, _)| self.slot(*c).is_none())
+            .count();
+        if self.free_slots() <= pending {
+            return Err(EMFILE);
+        }
+        // a badge that is not in use (the counter wraps only after 2^48 delegations)
+        let mut badge = self.next_delegate;
+        while self.bound(badge).is_some() {
+            badge = badge.wrapping_add(1).max(DELEGATE_BASE);
+        }
+        self.bind(badge, cred)?;
+        self.next_delegate = badge.wrapping_add(1).max(DELEGATE_BASE);
+        self.delegated.push((badge, parent));
+        Ok(badge)
+    }
+
+    /// Ends a delegated session. Only the badge that delegated it may (EPERM); a badge that is not
+    /// a delegate, or was already revoked, is ENOENT.
+    pub fn revoke(&mut self, caller: u64, child: u64) -> Result<(), i32> {
+        let (_, parent) = *self
+            .delegated
+            .iter()
+            .find(|(c, _)| *c == child)
+            .ok_or(ENOENT)?;
+        if parent != caller {
+            return Err(EPERM);
+        }
+        self.unbind(child)
     }
 
     pub fn bound(&self, badge: u64) -> Option<&Cred> {
@@ -326,6 +389,8 @@ impl Server {
         match req {
             Request::AttachReply | Request::AttachShm { .. } => Err(Reply::err(EPROTO)),
             Request::Bind { .. } | Request::Unbind { .. } => Err(Reply::err(EPERM)),
+            // these carry a capability or end a session's link; only the server program does them
+            Request::Delegate | Request::Revoke { .. } => Err(Reply::err(EPROTO)),
             Request::Whoami => {
                 let cred = self.cred_of(slot)?;
                 Ok(Reply::new(OK, cred.uid() as u64, cred.gid() as u64))

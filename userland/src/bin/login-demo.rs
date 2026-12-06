@@ -72,7 +72,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     let ep = ep_create();
     check(ep >= 0, "no endpoint");
     let ep = ep as u64;
-    let vfsd = spawn("vfsd", ep, R_RECV);
+    let vfsd = spawn("vfsd", ep, R_RECV | R_SEND | R_GRANT);
     check(vfsd >= 0, "cannot start vfsd");
     SERVICES[0].store(vfsd, Ordering::Relaxed);
     let root_cap = cap_derive(ep, R_SEND | R_GRANT);

@@ -639,3 +639,117 @@ fn retired_slots_are_never_handed_out_again() {
     // retiring twice is harmless
     assert_eq!(t.s.retire_slot(0), Ok(()));
 }
+
+// ---- delegated sessions (a shell hands each utility a session of its own) ----
+
+#[test]
+fn a_delegate_acts_as_its_parent_and_has_its_own_handles() {
+    let mut t = T::new();
+    assert_eq!(t.ctl(bind(ALICE, 0, 0, &[])), OK);
+    let child = t.s.delegate(ALICE).unwrap();
+    assert!(child >= DELEGATE_BASE);
+    let who = t.call(child, Request::Whoami);
+    assert_eq!((who.status, who.a, who.b), (OK, 0, 0));
+    // handles are per session: the parent's open file is not the child's
+    let f = t.call(
+        ALICE,
+        Request::Open {
+            flags: O_WRITE | O_CREATE,
+            path: "/a",
+        },
+    );
+    assert_eq!(f.status, OK);
+    let r = t.call(child, Request::Close { handle: f.a as u32 });
+    assert_eq!(r.status, EBADF);
+    // same identity, same permissions: a path that does not exist is the same error for both
+    let r = t.call(
+        child,
+        Request::Open {
+            flags: O_WRITE | O_CREATE,
+            path: "/nodir/x",
+        },
+    );
+    assert_eq!(r.status, ENOENT);
+}
+
+#[test]
+fn delegates_cannot_delegate_and_unbound_badges_cannot_either() {
+    let mut t = T::new();
+    assert_eq!(t.ctl(bind(ALICE, 1000, 100, &[])), OK);
+    let child = t.s.delegate(ALICE).unwrap();
+    assert_eq!(t.s.delegate(child), Err(EPERM));
+    assert_eq!(t.s.delegate(BOB), Err(EACCES));
+}
+
+#[test]
+fn only_the_delegator_can_revoke() {
+    let mut t = T::new();
+    assert_eq!(t.ctl(bind(ALICE, 1000, 100, &[])), OK);
+    assert_eq!(t.ctl(bind(BOB, 1001, 100, &[])), OK);
+    let child = t.s.delegate(ALICE).unwrap();
+    assert_eq!(t.call(child, Request::Whoami).status, OK);
+    assert_eq!(t.s.revoke(BOB, child), Err(EPERM));
+    assert_eq!(t.s.revoke(child, child), Err(EPERM));
+    assert_eq!(t.s.revoke(ALICE, child), Ok(()));
+    // revoked: the badge is unbound and the session is gone
+    assert_eq!(t.s.session_for(child), Err(EACCES));
+    assert_eq!(t.s.revoke(ALICE, child), Err(ENOENT), "revoking twice");
+    assert_eq!(t.s.revoke(ALICE, ALICE), Err(ENOENT), "not a delegate");
+    assert_eq!(
+        t.s.free_slots(),
+        MAX_SESSIONS,
+        "the delegate's session is gone"
+    );
+}
+
+#[test]
+fn unbinding_the_parent_ends_its_delegates() {
+    let mut t = T::new();
+    assert_eq!(t.ctl(bind(ALICE, 1000, 100, &[])), OK);
+    let a = t.s.delegate(ALICE).unwrap();
+    let b = t.s.delegate(ALICE).unwrap();
+    t.call(a, Request::Whoami);
+    t.call(b, Request::Whoami);
+    assert_eq!(t.s.delegates_of(ALICE), [a, b]);
+    assert_eq!(t.ctl(Request::Unbind { badge: ALICE }), OK);
+    assert!(t.s.delegates_of(ALICE).is_empty());
+    assert_eq!(t.s.session_for(a), Err(EACCES));
+    assert_eq!(t.s.session_for(b), Err(EACCES));
+    assert_eq!(t.s.free_slots(), MAX_SESSIONS);
+}
+
+#[test]
+fn delegation_runs_out_of_slots_with_emfile_and_recovers_after_revoke() {
+    let mut t = T::new();
+    assert_eq!(t.ctl(bind(ALICE, 1000, 100, &[])), OK);
+    t.call(ALICE, Request::Whoami); // alice's own session takes one slot
+    let mut kids = Vec::new();
+    // slots promised to delegates that have not attached yet count as taken
+    for _ in 0..MAX_SESSIONS - 1 {
+        kids.push(t.s.delegate(ALICE).unwrap());
+    }
+    assert_eq!(t.s.delegate(ALICE), Err(EMFILE));
+    // the delegates attach lazily; the count does not change
+    for k in &kids {
+        assert_eq!(t.call(*k, Request::Whoami).status, OK);
+    }
+    assert_eq!(t.s.delegate(ALICE), Err(EMFILE));
+    assert_eq!(t.s.revoke(ALICE, kids[0]), Ok(()));
+    let again = t.s.delegate(ALICE).unwrap();
+    assert!(
+        !kids.contains(&again),
+        "a revoked badge is not reused at once"
+    );
+    assert_eq!(t.call(again, Request::Whoami).status, OK);
+}
+
+#[test]
+fn delegates_and_revokes_are_not_session_requests() {
+    let mut t = T::new();
+    assert_eq!(t.ctl(bind(ALICE, 1000, 100, &[])), OK);
+    // they carry a capability (Delegate's reply) or end a link (Revoke): only the server program handles them
+    assert_eq!(t.call(ALICE, Request::Delegate).status, EPROTO);
+    assert_eq!(t.call(ALICE, Request::Revoke { badge: 5 }).status, EPROTO);
+    // the control channel refuses them
+    assert_eq!(t.ctl(Request::Delegate), EPERM);
+}

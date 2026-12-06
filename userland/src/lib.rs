@@ -27,6 +27,12 @@ pub const SYS_CONSOLE_READ: u64 = 18;
 pub const SYS_NET_INFO: u64 = 19;
 pub const SYS_NET_PING: u64 = 20;
 pub const SYS_SANDBOX_INFO: u64 = 21;
+pub const SYS_PIPE: u64 = 22;
+pub const SYS_STREAM_READ: u64 = 23;
+pub const SYS_STREAM_WRITE: u64 = 24;
+pub const SYS_CONSOLE_CAP: u64 = 25;
+pub const SYS_SPAWN_CAPS: u64 = 26;
+pub const SYS_SHM_UNMAP: u64 = 27;
 pub const SYS_SOCKET: u64 = 40;
 pub const SYS_CONNECT: u64 = 41;
 pub const SYS_BIND: u64 = 42;
@@ -145,6 +151,8 @@ pub const FOREVER: u64 = u64::MAX;
 pub const ETIMEDOUT: i64 = -110;
 pub const ECHILD: i64 = -10;
 pub const EOVERFLOW: i64 = -75;
+/// Writing to a pipe nobody reads.
+pub const EPIPE: i64 = -32;
 
 /// Sends a message (and optionally transfers a capability); blocks until received.
 pub fn send(ep: u64, msg: &[u8], xfer: u64) -> i64 {
@@ -387,6 +395,91 @@ pub fn shm_create(pages: u64) -> i64 {
 
 pub fn shm_map(h: u64, va: u64) -> i64 {
     syscall(SYS_SHM_MAP, h, va, 0)
+}
+
+/// Removes the mapping of a shared-memory object that starts at va.
+pub fn shm_unmap(va: u64) -> i64 {
+    syscall(SYS_SHM_UNMAP, va, 0, 0)
+}
+
+/// Creates a pipe: (read end, write end) handles, or the negative error (EMFILE: no room in the
+/// capability table).
+pub fn pipe() -> Result<(u64, u64), i64> {
+    let (r, w) = syscall2(SYS_PIPE, 0, 0, 0);
+    if r < 0 {
+        Err(r)
+    } else {
+        Ok((r as u64, w as u64))
+    }
+}
+
+/// A capability for the console's input (kind 0) or output (kind 1). Not available to utilities.
+pub fn console_cap(output: bool) -> i64 {
+    syscall(SYS_CONSOLE_CAP, u64::from(output), 0, 0)
+}
+
+/// Reads from a stream capability (pipe read end or console input): the number of bytes, 0 at end
+/// of file, or a negative error (ETIMEDOUT when timeout_ms passes; 0 only looks).
+pub fn stream_read(h: u64, buf: &mut [u8], timeout_ms: u64) -> i64 {
+    syscall5(
+        SYS_STREAM_READ,
+        [h, buf.as_mut_ptr() as u64, buf.len() as u64, timeout_ms, 0],
+    )
+    .0
+}
+
+/// Writes to a stream capability: how many bytes were taken (a full pipe takes fewer than offered),
+/// or a negative error (EPIPE: nobody reads the pipe).
+pub fn stream_write(h: u64, data: &[u8], timeout_ms: u64) -> i64 {
+    syscall5(
+        SYS_STREAM_WRITE,
+        [h, data.as_ptr() as u64, data.len() as u64, timeout_ms, 0],
+    )
+    .0
+}
+
+/// Writes all of data to a stream, waiting as long as it takes; stops at the first error.
+pub fn stream_write_all(h: u64, mut data: &[u8]) -> Result<(), i64> {
+    while !data.is_empty() {
+        let n = stream_write(h, data, FOREVER);
+        if n < 0 {
+            return Err(n);
+        }
+        if n == 0 {
+            return Err(EINVAL_);
+        }
+        data = &data[n as usize..];
+    }
+    Ok(())
+}
+
+const EINVAL_: i64 = -22;
+
+/// Starts a utility program with these arguments and capabilities: the child's handles 0, 1, 2, ...
+/// are the given (handle, rights mask) pairs, in order (at most 8). Negative errors as for [spawn];
+/// EBADF if a handle is not valid, EPERM if one may not be passed on.
+pub fn spawn_caps(name: &str, args: &[&str], caps: &[(u64, u64)]) -> i64 {
+    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    let Ok(n) = spawnargs::encode(args, &mut blob) else {
+        return -22; // EINVAL
+    };
+    let mut list = [0u64; 16];
+    if caps.len() > 8 {
+        return -7; // E2BIG
+    }
+    for (i, (h, m)) in caps.iter().enumerate() {
+        list[2 * i] = *h;
+        list[2 * i + 1] = *m;
+    }
+    let r: u64;
+    // SAFETY: svc into the kernel with six arguments; the kernel validates the name, argument and
+    // capability-list buffers (the list is not read when the count is zero).
+    unsafe {
+        asm!("svc #0", in("x8") SYS_SPAWN_CAPS, inlateout("x0") name.as_ptr() as u64 => r, in("x1") name.len() as u64,
+             in("x2") blob.as_ptr() as u64, in("x3") n as u64, in("x4") list.as_ptr() as u64,
+             in("x5") caps.len() as u64, options(nostack));
+    }
+    r as i64
 }
 
 pub fn cap_derive(h: u64, mask: u64) -> i64 {

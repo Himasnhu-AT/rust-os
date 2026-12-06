@@ -205,11 +205,15 @@ for l in \
   "rm: docs: is a directory (use -r)" "rm-status=1" \
   "or-ran" "and-ran" 'single $? quoted double 1' \
   "sh: /test.sh:31: syntax error: unexpected EOF while looking for matching quote" \
-  "sh: wildcard '*' is not supported (quote it to use it literally)" \
+  "wildcard docs first.txt" \
   "nosuchcmd: command not found (programs are started with 'run NAME')" "notfound-status=127" \
   "24576 /big10" "24576 /big11" "nested script ran" \
   "run-status=0" "run: nosuchprog: no such program" "  PID S   TICKS NAME" "killed-status=137" \
   "kill: 1: not a child of this shell (only processes it started can be killed)" \
+  "glob /g/x.txt /g/y.txt" "sh: /g/*.zzz: no match (quote the word to use it literally)" "1 1 6" \
+  "cat: write error: broken pipe" "broken-pipe-status=0" \
+  "sh: ls: cannot start: too many open files" "emfile-status=1" "after-emfile" \
+  "bgjob" "wait-status=0" "none" \
   "home" "test.sh" "sh: session end" "sh: script finished with status 0" "sh-demo: shell session OK"; do
   sh_line "$l"
 done

@@ -27,6 +27,12 @@ pub const SYS_NET_INFO: u64 = 19;
 pub const SYS_NET_PING: u64 = 20;
 /// Returns the caller's sandbox identity: x0 = class (sandbox::Class number), x1 = uid | spawn depth << 32.
 pub const SYS_SANDBOX_INFO: u64 = 21;
+pub const SYS_PIPE: u64 = 22;
+pub const SYS_STREAM_READ: u64 = 23;
+pub const SYS_STREAM_WRITE: u64 = 24;
+pub const SYS_CONSOLE_CAP: u64 = 25;
+pub const SYS_SPAWN_CAPS: u64 = 26;
+pub const SYS_SHM_UNMAP: u64 = 27;
 pub const SYS_SOCKET: u64 = 40;
 pub const SYS_CONNECT: u64 = 41;
 pub const SYS_BIND: u64 = 42;
@@ -76,6 +82,10 @@ const ECHILD: u64 = (-10i64) as u64;
 const ETIMEDOUT: u64 = (-110i64) as u64;
 const ESRCH: u64 = (-3i64) as u64;
 const ERANGE: u64 = (-34i64) as u64;
+/// The capability table is full.
+const EMFILE: u64 = (-24i64) as u64;
+/// Writing to a pipe nobody reads.
+const EPIPE: u64 = (-32i64) as u64;
 /// Console input was lost since the last read.
 const EOVERFLOW: u64 = (-75i64) as u64;
 
@@ -94,6 +104,41 @@ fn deadline_arg(ms: u64) -> Result<Option<u64>, u64> {
     }
 }
 const NONE: u64 = u64::MAX;
+
+/// Most capabilities one spawn can hand to the child.
+const MAX_SPAWN_CAPS: u64 = 8;
+
+/// Starts a program and records its parent. A table that cannot hold the capabilities, or too many
+/// processes, are errors.
+fn start_program(
+    name: &str,
+    image: &[u8],
+    caps: alloc::vec::Vec<Cap>,
+    args: &[u8],
+    net_ok: bool,
+) -> u64 {
+    match crate::proc::spawn_elf(name, image, caps, args, sched::Origin::Process, net_ok) {
+        Ok(id) => 500 + id as u64,
+        Err(crate::proc::SpawnError::Denied(d)) => {
+            let n = sched::with_current(|t| (t.id, t.ident));
+            SPAWN_DENIALS[d as usize].fetch_add(1, Ordering::Relaxed);
+            crate::println!(
+                "sandbox: pid {} (class {:?}, uid {}, depth {}) may not start {name}: {d}",
+                n.0,
+                n.1.class,
+                n.1.uid,
+                n.1.depth
+            );
+            match d {
+                sandbox::Deny::SystemProgram => EPERM,
+                _ => EAGAIN,
+            }
+        }
+        Err(crate::proc::SpawnError::NoMemory | crate::proc::SpawnError::Map(_)) => ENOMEM,
+        Err(crate::proc::SpawnError::TooManyProcesses) => EAGAIN,
+        Err(_) => EINVAL,
+    }
+}
 
 /// Like [deadline_arg], but 0 means "only look": the deadline has already passed, so a socket call
 /// tries once and reports ETIMEDOUT instead of waiting for the next scheduler tick.
@@ -131,6 +176,14 @@ fn net_allowed() -> bool {
     sched::with_current(|t| t.net_ok)
 }
 
+/// Whether a child started by the calling process gets network access. Network access is never
+/// ambient: the child has it only if the spawner has it, the spawner is not a confined utility
+/// (which acts only through the capabilities it was given), the program is not itself a utility
+/// (they work on files and streams and need no network) and the spawner did not withhold it.
+fn child_net_ok(name: &str, withheld: bool) -> bool {
+    net_allowed() && !confined() && !utilspec::is_utility(name) && !withheld
+}
+
 /// The socket behind a handle, if the capability is a socket with the rights `need`.
 fn sock_cap(h: u64, need: u8) -> Result<alloc::sync::Arc<crate::netdev::SockHandle>, u64> {
     match cap_of(h) {
@@ -158,10 +211,43 @@ fn socket_cap(s: alloc::sync::Arc<crate::netdev::SockHandle>) -> Cap {
 }
 
 fn add_cap(c: Cap) -> u64 {
-    sched::with_current(|t| t.caps.insert(c))
-        .map(|i| i as u64)
-        .unwrap_or(ENOMEM)
+    // a full table hands the capability back; it is dropped here, outside the scheduler lock
+    match sched::with_current(|t| t.caps.insert(c)) {
+        Ok(i) => i as u64,
+        Err(c) => {
+            drop(c);
+            ENOMEM
+        }
+    }
 }
+
+/// Like [add_cap], but a full table is EMFILE.
+fn add_cap_emfile(c: Cap) -> u64 {
+    match sched::with_current(|t| t.caps.insert(c)) {
+        Ok(i) => i as u64,
+        Err(c) => {
+            drop(c);
+            EMFILE
+        }
+    }
+}
+
+fn confined() -> bool {
+    sched::with_current(|t| t.confined)
+}
+
+/// Timeout argument of the stream calls: 0 only looks (the deadline is already past), u64::MAX waits
+/// without limit.
+fn stream_deadline(ms: u64) -> Result<Option<u64>, u64> {
+    if ms == 0 {
+        Ok(Some(0))
+    } else {
+        deadline_arg(ms)
+    }
+}
+
+/// Most bytes one stream write or read moves per call.
+const STREAM_MAX: u64 = 64 * 1024;
 
 /// Dispatches a syscall; sets x0 (and x1 for calls that return two values).
 fn dispatch(f: &mut Frame) {
@@ -172,6 +258,9 @@ fn dispatch(f: &mut Frame) {
             if fd != 1 && fd != 2 || len > 64 * 1024 {
                 return f.x[0] = EINVAL;
             }
+            if confined() {
+                return f.x[0] = EPERM; // a utility writes only to the capabilities it was given
+            }
             match user_read(ptr, len) {
                 Some(d) => {
                     crate::console::write_bytes(&d);
@@ -181,7 +270,8 @@ fn dispatch(f: &mut Frame) {
             }
         }
         SYS_EXIT => {
-            if a0 == 0 {
+            // the self-test counts its demo programs; the utilities the shell starts are not among them
+            if a0 == 0 && !confined() {
                 EXITS_OK.fetch_add(1, Ordering::Relaxed);
             }
             sched::exit_current(a0)
@@ -315,7 +405,8 @@ fn dispatch(f: &mut Frame) {
             if ok { 0 } else { EINVAL }
         }
         SYS_CAP_CLOSE => {
-            if sched::with_current(|t| t.caps.remove(a0)) {
+            // the capability is dropped here, after the scheduler lock is released
+            if sched::with_current(|t| t.caps.remove(a0)).is_some() {
                 0
             } else {
                 EBADF
@@ -338,6 +429,9 @@ fn dispatch(f: &mut Frame) {
             // the last call: nothing is consumed, call again).
             if a1 == 0 || a1 > CONSOLE_READ_MAX {
                 return f.x[0] = EINVAL;
+            }
+            if confined() {
+                return f.x[0] = EPERM;
             }
             // The whole buffer must be writable before anything is taken from the input: a byte
             // consumed and then not delivered would be lost.
@@ -387,52 +481,215 @@ fn dispatch(f: &mut Frame) {
             let Ok(name) = core::str::from_utf8(&raw) else {
                 return f.x[0] = EINVAL;
             };
-            let Some((_, image)) = crate::proc::PROGRAMS.iter().find(|(n, _)| *n == name) else {
+            let Some(image) = crate::proc::find_program(name) else {
                 return f.x[0] = ENOENT;
             };
-            let boot = if a2 == NONE {
-                None
+            let boot: alloc::vec::Vec<Cap> = if a2 == NONE {
+                alloc::vec::Vec::new()
             } else {
                 match cap_of(a2) {
-                    Some(c) if c.rights & ipc::R_GRANT != 0 => c.derive(a3 as u8, None).ok(),
+                    Some(c) if c.rights & ipc::R_GRANT != 0 => {
+                        c.derive(a3 as u8, None).ok().into_iter().collect()
+                    }
                     Some(_) => return f.x[0] = EPERM,
                     None => return f.x[0] = EBADF,
                 }
             };
-            // the child inherits network access unless the spawner withholds it
-            let child_net = net_allowed() && a3 & SPAWN_NO_NET == 0;
-            match crate::proc::spawn_elf(
-                name,
-                image,
-                boot,
-                &args,
-                sched::Origin::Process,
-                child_net,
-            ) {
-                Ok(id) => 500 + id as u64,
-                Err(crate::proc::SpawnError::Denied(d)) => {
-                    let n = sched::with_current(|t| (t.id, t.ident));
-                    SPAWN_DENIALS[d as usize].fetch_add(1, Ordering::Relaxed);
-                    crate::println!(
-                        "sandbox: pid {} (class {:?}, uid {}, depth {}) may not start {name}: {d}",
-                        n.0,
-                        n.1.class,
-                        n.1.uid,
-                        n.1.depth
-                    );
-                    match d {
-                        sandbox::Deny::SystemProgram => EPERM,
-                        _ => EAGAIN,
+            // the child inherits network access unless the spawner withholds it (SPAWN_NO_NET); a
+            // confined utility never passes it on, and a utility program never gets it
+            let child_net = child_net_ok(name, a3 & SPAWN_NO_NET != 0);
+            start_program(name, image, boot, &args, child_net)
+        }
+        SYS_SPAWN_CAPS => {
+            // a0/a1 = program name, a2/a3 = arguments (spawnargs blob), a4 = pointer to a5 pairs of
+            // (capability handle, rights mask) as u64s; the child's capability table starts with
+            // these, in this order, as handles 0, 1, 2, ...
+            if a1 > 64 {
+                return f.x[0] = EINVAL;
+            }
+            let (ptr, count) = (f.x[4], f.x[5]);
+            if count > MAX_SPAWN_CAPS {
+                return f.x[0] = E2BIG;
+            }
+            if a3 > spawnargs::MAX_BYTES as u64 {
+                return f.x[0] = E2BIG;
+            }
+            let args = if a3 == 0 {
+                alloc::vec::Vec::new()
+            } else {
+                match user_read(a2, a3) {
+                    Some(b) => b,
+                    None => return f.x[0] = EFAULT,
+                }
+            };
+            if spawnargs::parse(&args).is_err() {
+                return f.x[0] = EINVAL;
+            }
+            let Some(raw) = user_read(a0, a1) else {
+                return f.x[0] = EFAULT;
+            };
+            let Ok(name) = core::str::from_utf8(&raw) else {
+                return f.x[0] = EINVAL;
+            };
+            let Some(image) = crate::proc::find_program(name) else {
+                return f.x[0] = ENOENT;
+            };
+            let mut caps = alloc::vec::Vec::new();
+            if count > 0 {
+                let Some(list) = user_read(ptr, count * 16) else {
+                    return f.x[0] = EFAULT;
+                };
+                for pair in list.chunks_exact(16) {
+                    let h = u64::from_le_bytes(pair[..8].try_into().expect("8 bytes"));
+                    let mask = u64::from_le_bytes(pair[8..].try_into().expect("8 bytes"));
+                    let Ok(mask) = u8::try_from(mask) else {
+                        return f.x[0] = EINVAL;
+                    };
+                    match cap_of(h) {
+                        Some(c) if c.rights & ipc::R_GRANT != 0 => match c.derive(mask, None) {
+                            Ok(d) => caps.push(d),
+                            Err(_) => return f.x[0] = EPERM,
+                        },
+                        Some(_) => return f.x[0] = EPERM,
+                        None => return f.x[0] = EBADF,
                     }
                 }
-                Err(crate::proc::SpawnError::NoMemory | crate::proc::SpawnError::Map(_)) => ENOMEM,
-                Err(crate::proc::SpawnError::TooManyProcesses) => EAGAIN,
-                Err(_) => EINVAL,
+            }
+            // no argument is left for SPAWN_NO_NET: the child has network access only when the
+            // spawner has it, is not confined, and the program is not a utility (see child_net_ok)
+            start_program(name, image, caps, &args, child_net_ok(name, false))
+        }
+        SYS_PIPE => {
+            // returns the read end in x0 and the write end in x1; both need a free slot
+            if sched::with_current(|t| t.caps.free_slots()) < 2 {
+                return f.x[0] = EMFILE;
+            }
+            let Some((r, w)) = crate::pipe::create() else {
+                return f.x[0] = ENOMEM;
+            };
+            let rh = add_cap_emfile(Cap {
+                obj: Obj::Pipe(r),
+                rights: ipc::R_RECV | ipc::R_GRANT,
+                badge: 0,
+            });
+            let wh = add_cap_emfile(Cap {
+                obj: Obj::Pipe(w),
+                rights: ipc::R_SEND | ipc::R_GRANT,
+                badge: 0,
+            });
+            f.x[1] = wh;
+            rh
+        }
+        SYS_CONSOLE_CAP => {
+            // a0 = 0 for input, 1 for output. Only a process that has the console itself can hand it
+            // on; a confined utility cannot mint it.
+            if confined() {
+                return f.x[0] = EPERM;
+            }
+            let (kind, rights) = match a0 {
+                0 => (ipc::Console::In, ipc::R_RECV | ipc::R_GRANT),
+                1 => (ipc::Console::Out, ipc::R_SEND | ipc::R_GRANT),
+                _ => return f.x[0] = EINVAL,
+            };
+            add_cap_emfile(Cap {
+                obj: Obj::Console(kind),
+                rights,
+                badge: 0,
+            })
+        }
+        SYS_STREAM_WRITE => {
+            // a0 = stream capability (pipe write end or console output), a1/a2 = data, a3 = timeout
+            // in ms (0 = do not wait, u64::MAX = forever). Returns how many bytes were taken (at
+            // least 1 for a non-empty write; a pipe may take less than offered) or a negative error:
+            // EPIPE when nobody reads the pipe any more.
+            let Some(cap) = cap_of(a0) else {
+                return f.x[0] = EBADF;
+            };
+            if cap.rights & ipc::R_SEND == 0 {
+                return f.x[0] = EPERM;
+            }
+            if a2 > STREAM_MAX {
+                return f.x[0] = EINVAL;
+            }
+            let deadline = match stream_deadline(a3) {
+                Ok(d) => d,
+                Err(e) => return f.x[0] = e,
+            };
+            let Some(data) = user_read(a1, a2) else {
+                return f.x[0] = EFAULT;
+            };
+            match &cap.obj {
+                Obj::Pipe(end) if end.is_write() => {
+                    if data.is_empty() {
+                        return f.x[0] = 0;
+                    }
+                    match crate::pipe::write(end, current_id(), &data, deadline) {
+                        Ok(n) => n as u64,
+                        Err(crate::pipe::PipeError::Killed) => EINTR,
+                        Err(crate::pipe::PipeError::Timeout) => ETIMEDOUT,
+                        Err(crate::pipe::PipeError::Broken) => EPIPE,
+                        Err(crate::pipe::PipeError::Closed) => EBADF,
+                    }
+                }
+                Obj::Console(ipc::Console::Out) => {
+                    crate::console::write_bytes(&data);
+                    a2
+                }
+                _ => EBADF,
             }
         }
+        SYS_STREAM_READ => {
+            // a0 = stream capability (pipe read end or console input), a1/a2 = buffer, a3 = timeout.
+            // Returns the number of bytes, 0 at end of file (pipes only), or a negative error.
+            let Some(cap) = cap_of(a0) else {
+                return f.x[0] = EBADF;
+            };
+            if cap.rights & ipc::R_RECV == 0 {
+                return f.x[0] = EPERM;
+            }
+            if a2 == 0 || a2 > CONSOLE_READ_MAX {
+                return f.x[0] = EINVAL;
+            }
+            let deadline = match stream_deadline(a3) {
+                Ok(d) => d,
+                Err(e) => return f.x[0] = e,
+            };
+            // the buffer must be writable before anything is taken from the stream
+            if !user_write(a1, &alloc::vec![0u8; a2 as usize]) {
+                return f.x[0] = EFAULT;
+            }
+            let mut data = alloc::vec![0u8; a2 as usize];
+            let n = match &cap.obj {
+                Obj::Pipe(end) if !end.is_write() => {
+                    match crate::pipe::read(end, current_id(), &mut data, deadline) {
+                        Ok(n) => n,
+                        Err(crate::pipe::PipeError::Killed) => return f.x[0] = EINTR,
+                        Err(crate::pipe::PipeError::Timeout) => return f.x[0] = ETIMEDOUT,
+                        Err(_) => return f.x[0] = EBADF,
+                    }
+                }
+                Obj::Console(ipc::Console::In) => match crate::console::read(&mut data, deadline) {
+                    Ok(n) => n,
+                    Err(crate::console::ReadError::Lost) => return f.x[0] = EOVERFLOW,
+                    Err(crate::console::ReadError::Timeout) => return f.x[0] = ETIMEDOUT,
+                    Err(crate::console::ReadError::Killed) => return f.x[0] = EINTR,
+                },
+                _ => return f.x[0] = EBADF,
+            };
+            if !user_write(a1, &data[..n]) {
+                return f.x[0] = EFAULT;
+            }
+            n as u64
+        }
+        SYS_SHM_UNMAP => {
+            // a0 = the address a shared-memory object was mapped at in this process
+            let ok =
+                sched::with_current(|t| t.space.as_mut().is_some_and(|s| s.unmap_shm(a0 as usize)));
+            if ok { 0 } else { EINVAL }
+        }
         SYS_WAIT => {
-            // returns the child's pid in x0 and its exit status in x1
-            let deadline = match deadline_arg(a0) {
+            // returns the child's pid in x0 and its exit status in x1; a timeout of 0 only looks
+            let deadline = match stream_deadline(a0) {
                 Ok(d) => d,
                 Err(e) => return f.x[0] = e,
             };

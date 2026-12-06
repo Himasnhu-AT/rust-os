@@ -147,6 +147,17 @@ pub enum Request<'a> {
     Unbind {
         badge: u64,
     },
+    /// Session request that carries a capability back: the service mints a new badge that acts as
+    /// this session's user and answers with a send capability for it (transferred with the reply;
+    /// the reply's a = the new badge). The holder hands it to a child process, which attaches its
+    /// own reply endpoint and buffer: a session of its own, with the same identity and no shared
+    /// handles. Delegates cannot delegate.
+    Delegate,
+    /// Ends a delegated session: only the session that delegated the badge may do this. The
+    /// service forgets the badge, closes the session's handles and releases its buffer.
+    Revoke {
+        badge: u64,
+    },
 }
 
 const OP_ATTACH_REPLY: u8 = 1;
@@ -169,6 +180,8 @@ const OP_WHOAMI: u8 = 17;
 const OP_OWNER: u8 = 18;
 const OP_BIND: u8 = 19;
 const OP_UNBIND: u8 = 20;
+const OP_DELEGATE: u8 = 21;
+const OP_REVOKE: u8 = 22;
 
 struct Out<'b> {
     buf: &'b mut [u8],
@@ -361,6 +374,11 @@ impl<'a> Request<'a> {
                 o.put(&[OP_UNBIND])?;
                 o.put(&badge.to_le_bytes())?;
             }
+            Request::Delegate => o.put(&[OP_DELEGATE])?,
+            Request::Revoke { badge } => {
+                o.put(&[OP_REVOKE])?;
+                o.put(&badge.to_le_bytes())?;
+            }
         }
         Ok(o.n)
     }
@@ -447,6 +465,8 @@ impl<'a> Request<'a> {
                 }
             }
             OP_UNBIND => Request::Unbind { badge: i.u64()? },
+            OP_DELEGATE => Request::Delegate,
+            OP_REVOKE => Request::Revoke { badge: i.u64()? },
             _ => return Err(WireError::BadOp),
         };
         i.done()?;
@@ -572,7 +592,7 @@ mod tests {
     extern crate std;
     use super::*;
 
-    fn all() -> [Request<'static>; 24] {
+    fn all() -> [Request<'static>; 27] {
         [
             Request::AttachReply,
             Request::AttachShm { pages: 4 },
@@ -641,6 +661,9 @@ mod tests {
                 ngroups: 2,
             },
             Request::Unbind { badge: 9 },
+            Request::Delegate,
+            Request::Revoke { badge: 1 << 40 },
+            Request::Revoke { badge: u64::MAX },
             Request::Chmod { path: "/", mode: 0 },
         ]
     }

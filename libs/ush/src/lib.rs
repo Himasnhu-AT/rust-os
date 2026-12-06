@@ -1,27 +1,42 @@
-//! Ferrite user-mode shell logic: parsing (via [fsh::parse::parse_strict]), expansion, redirects,
-//! pipelines and the core utilities, written against the small [Sys] trait so the same code runs in
-//! the EL0 `sh` program (over the file service) and in host tests (over [fsserver] directly).
+//! Ferrite user-mode shell logic: parsing (via [fsh::parse::parse_strict]), expansion, wildcards,
+//! pipelines of real processes, job control, and the utilities, which are separate programs.
+//!
+//! The shell and the utility programs both run against small traits, so the same code runs in the
+//! EL0 programs (over the file service and the kernel) and in host tests:
+//! - [Sys]: what a utility needs (files, process list, kill, time);
+//! - [Procs]: what the shell needs on top (start a utility, pipes, wait);
+//! - [Streams]: the standard streams a utility was given.
 //!
 //! Honest limits, all enforced with explicit errors rather than approximations:
-//! - Utilities are built-ins of this one program. A name that is not a built-in is "command not
-//!   found"; real programs are started with `run NAME [ARG...]` / `bg NAME [ARG...]` (the kernel's
-//!   built-in program set; at most [spawnargs::MAX_ARGS] arguments of [spawnargs::MAX_BYTES] bytes
-//!   in all, and their output goes straight to the console).
-//! - A pipeline runs its stages one after another; each stage's stdout is collected in memory
-//!   (at most [Shell::pipe_max] bytes, overflow is an error) and becomes the next stage's stdin.
-//! - `<`, `>` and `>>` open real files (O_READ, O_TRUNC, O_APPEND). `2>`, `2>&1`, `&`, `$(..)`,
-//!   variables and wildcards are errors; the only expansions are `$?` and `$!`.
+//! - A pipeline starts one process per stage; the stages run at the same time and the bytes stream
+//!   through kernel pipes with backpressure. The status of a pipeline is the status of its last stage.
+//! - `<`, `>` and `>>` name files that the utility opens itself through a session of its own; the
+//!   shell opens them once first, so a redirect that cannot work stops the command before it starts.
+//!   `2>`, `2>&1`, `$(..)`, variables and backquotes are errors; the only expansions are `$?` and `$!`.
+//! - Wildcards (`* ? [..]`) are expanded by the shell: sorted, never matching names that start with a
+//!   dot unless the pattern does, and a pattern that matches nothing is an error, not a literal word.
+//!   Quote a word to use it literally.
+//! - `cmd &` runs a pipeline in the background (its input is empty, its output goes to the console);
+//!   `jobs`, `wait [PID]` and `$!` manage it. There is no terminal job control (^Z, fg).
+//! - The built-ins that change the shell itself are `cd exit wait jobs help id sh run bg`; everything
+//!   else is a program from [utilspec::UTILITIES] or an error. `run NAME [ARG...]` starts any other
+//!   program of the kernel's built-in set (it talks to the console directly).
 //! - Reading command lines from the console is the job of the `sh` program (line editing is in the
 //!   `lineedit` crate); this crate runs one line at a time, so scripts (`sh FILE`) and the
 //!   interactive shell behave the same.
-//! - Error messages go to the console, never into a pipe.
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
+mod builtins;
 mod cmds;
+pub use cmds::id_of;
+pub mod glob;
 pub mod path;
+mod stdio;
+
+pub use stdio::{Streams, run_util, run_util_id};
 
 use alloc::{
     format,
@@ -32,35 +47,44 @@ use alloc::{
 use fsh::parse::{self, Conn, Item, Pipeline, Redir, SegKind, SimpleCmd, Word};
 use fsproto::wire::*;
 use psinfo::PsEntry;
+use utilspec::{In, Out, Stage};
 
 /// Negative errno, as in [fsproto::wire].
 pub type E = i32;
 pub type Res<T> = Result<T, E>;
 
 pub const ESRCH: E = -3;
+pub const E2BIG: E = -7;
 pub const ECHILD: E = -10;
 pub const EAGAIN: E = -11;
 pub const ENOMEM: E = -12;
 pub const EFAULT: E = -14;
+pub const EPIPE: E = -32;
 pub const ERANGE: E = -34;
 pub const ETIMEDOUT: E = -110;
+/// A utility that needs the file service was started without a session.
+pub const ENOSESSION: E = -107;
 
 /// Text for an error code (the file service's codes plus the kernel's process errors).
 pub fn errmsg(e: E) -> &'static str {
     match e {
         ESRCH => "no such process",
+        E2BIG => "argument list too long",
         ECHILD => "no child processes",
         EAGAIN => "too many processes",
         ENOMEM => "out of memory",
         EFAULT => "bad address",
+        EPIPE => "broken pipe",
         ERANGE => "buffer too small",
         ETIMEDOUT => "timed out",
+        ENOSESSION => "no file-service session",
+        -27 => "line too long",
         _ => status_msg(e),
     }
 }
 
-/// Everything the shell needs from the system. The EL0 implementation talks to the file service and
-/// the kernel; tests implement it over an in-process server.
+/// What a utility needs from the system. The EL0 implementation talks to the file service and the
+/// kernel; tests implement it over an in-process server.
 pub trait Sys {
     type File;
     fn open(&mut self, path: &str, flags: u32) -> Res<Self::File>;
@@ -76,55 +100,76 @@ pub trait Sys {
     fn unlink(&mut self, path: &str) -> Res<()>;
     fn rmdir(&mut self, path: &str) -> Res<()>;
     fn rename(&mut self, from: &str, to: &str) -> Res<()>;
-    /// Writes to the console (standard output and standard error).
-    fn console(&mut self, bytes: &[u8]);
-    /// Starts a built-in program with these arguments (already checked against the limits of
-    /// [spawnargs]); returns its pid.
-    fn spawn(&mut self, name: &str, args: &[String]) -> Res<u64>;
-    /// The (uid, gid) the file service says this shell acts as.
-    fn whoami(&mut self) -> Res<(u32, u32)>;
-    /// Waits for any child: (pid, exit status). ECHILD when there is none.
-    fn wait_any(&mut self) -> Res<(u64, i64)>;
-    /// Kills a child this process started.
+    /// Kills a process the shell that started the caller started.
     fn kill(&mut self, pid: u64) -> Res<()>;
     fn ps(&mut self) -> Res<Vec<PsEntry>>;
     fn uptime_ms(&mut self) -> u64;
     fn sleep_ms(&mut self, ms: u64) -> Res<()>;
 }
 
+/// What the shell needs on top of [Sys]: processes, pipes and the console.
+pub trait Procs: Sys {
+    /// Read end of a pipe.
+    type Rd;
+    /// Write end of a pipe.
+    type Wr;
+    /// Writes to the console (the shell's own messages and built-ins).
+    fn console(&mut self, bytes: &[u8]);
+    /// The (uid, gid) the file service says this shell acts as.
+    fn whoami(&mut self) -> Res<(u32, u32)>;
+    /// Starts a program of the kernel's built-in set with these arguments (already checked against
+    /// the limits of [spawnargs]); returns its pid.
+    fn spawn(&mut self, name: &str, args: &[String]) -> Res<u64>;
+    /// Waits for any child: (pid, exit status). ECHILD when there is none.
+    fn wait_any(&mut self) -> Res<(u64, i64)>;
+    /// Like [Procs::wait_any] but never blocks: None if no child has exited yet (or there is none).
+    fn try_wait_any(&mut self) -> Res<Option<(u64, i64)>>;
+    fn pipe(&mut self) -> Res<(Self::Rd, Self::Wr)>;
+    fn close_rd(&mut self, r: Self::Rd);
+    fn close_wr(&mut self, w: Self::Wr);
+    /// Starts the utility `name` as a process of its own with `stage` (see [utilspec]) and `args`.
+    /// Standard input is `stdin` when the stage says `in:cap` (None: the console); standard output
+    /// is `stdout` when the stage says `out:cap` (None: the console). The caller closes its own
+    /// copies of the pipe ends afterwards. Returns the pid.
+    fn start_util(
+        &mut self,
+        name: &str,
+        stage: &Stage,
+        args: &[String],
+        stdin: Option<&Self::Rd>,
+        stdout: Option<&Self::Wr>,
+    ) -> Res<u64>;
+}
+
 /// Size of one copy/read chunk.
 pub(crate) const CHUNK: usize = 4096;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum OutErr {
-    PipeFull,
-    Errno(E),
-}
-
-enum Dest<F> {
-    Console,
-    Pipe(Vec<u8>),
-    File { f: F, off: u64 },
-}
+/// Largest script file `sh FILE` reads.
+pub(crate) const SCRIPT_MAX: usize = 64 * 1024;
 
 /// An expanded command: its words and its redirects (operator, target).
-type Stage = (Vec<String>, Vec<(Redir, String)>);
+struct StageCmd {
+    args: Vec<String>,
+    redirs: Vec<(Redir, String)>,
+}
 
 /// Shell state that persists across lines.
+/// The input file and the output file (path, append) a command redirects to, if any.
+type Redirects = (Option<String>, Option<(String, bool)>);
+
 pub struct Shell {
     pub cwd: String,
     /// Exit status of the last pipeline (`$?`).
     pub status: i32,
-    /// Pid of the last `bg` job (`$!`).
+    /// Pid of the last background job (`$!`).
     pub last_bg: Option<u64>,
     /// Set by `exit`.
     pub exit: Option<i32>,
-    /// Largest amount of data held in memory for one pipe, redirected input or script.
-    pub pipe_max: usize,
     /// Deepest nesting of `sh FILE`.
     pub max_depth: u32,
     pub(crate) children: Vec<u64>,
     reaped: Vec<(u64, i64)>,
+    /// Background jobs not yet announced as done: (pid of the last stage, command name).
+    pub(crate) jobs: Vec<(u64, String)>,
     pub(crate) depth: u32,
 }
 
@@ -134,6 +179,14 @@ impl Default for Shell {
     }
 }
 
+pub(crate) fn status_of(code: i64) -> i32 {
+    i32::try_from(code).unwrap_or(i32::MAX)
+}
+
+pub(crate) fn say<P: Procs>(sys: &mut P, text: &str) {
+    sys.console(text.as_bytes());
+}
+
 impl Shell {
     pub fn new() -> Shell {
         Shell {
@@ -141,10 +194,10 @@ impl Shell {
             status: 0,
             last_bg: None,
             exit: None,
-            pipe_max: 64 * 1024,
             max_depth: 4,
             children: Vec::new(),
             reaped: Vec::new(),
+            jobs: Vec::new(),
             depth: 0,
         }
     }
@@ -154,13 +207,22 @@ impl Shell {
         self.children.len()
     }
 
-    fn err<S: Sys>(sys: &mut S, who: &str, msg: &str) {
+    pub(crate) fn err<P: Procs>(sys: &mut P, who: &str, msg: &str) {
         sys.console(format!("{who}: {msg}\n").as_bytes());
+    }
+
+    /// Collects the children that have exited without waiting for the others (so their sessions
+    /// are released and their status stays available to `wait`).
+    pub fn reap_finished<P: Procs>(&mut self, sys: &mut P) {
+        while let Ok(Some((p, code))) = sys.try_wait_any() {
+            self.children.retain(|c| *c != p);
+            self.reaped.push((p, code));
+        }
     }
 
     /// Runs a script: one command line per line; stops at `exit`. Returns the status of the last
     /// command (or the exit code).
-    pub fn run_script<S: Sys>(&mut self, sys: &mut S, name: &str, text: &str) -> i32 {
+    pub fn run_script<P: Procs>(&mut self, sys: &mut P, name: &str, text: &str) -> i32 {
         let mut status = self.status;
         for (n, line) in text.lines().enumerate() {
             status = self.run_line_at(sys, Some((name, n + 1)), line);
@@ -172,11 +234,12 @@ impl Shell {
     }
 
     /// Runs one command line and returns its status (also stored in `self.status`).
-    pub fn run_line<S: Sys>(&mut self, sys: &mut S, line: &str) -> i32 {
+    pub fn run_line<P: Procs>(&mut self, sys: &mut P, line: &str) -> i32 {
         self.run_line_at(sys, None, line)
     }
 
-    fn run_line_at<S: Sys>(&mut self, sys: &mut S, at: Option<(&str, usize)>, line: &str) -> i32 {
+    fn run_line_at<P: Procs>(&mut self, sys: &mut P, at: Option<(&str, usize)>, line: &str) -> i32 {
+        self.reap_finished(sys);
         let items = match parse::parse_strict(line) {
             Ok(i) => i,
             Err(e) => {
@@ -189,15 +252,15 @@ impl Shell {
         self.run_items(sys, &items)
     }
 
-    fn run_items<S: Sys>(&mut self, sys: &mut S, items: &[Item]) -> i32 {
+    fn run_items<P: Procs>(&mut self, sys: &mut P, items: &[Item]) -> i32 {
         for (i, item) in items.iter().enumerate() {
             let run = match i.checked_sub(1).map(|p| items[p].conn) {
-                None | Some(Conn::Semi) => true,
+                None | Some(Conn::Semi) | Some(Conn::Bg) => true,
                 Some(Conn::And) => self.status == 0,
                 Some(Conn::Or) => self.status != 0,
             };
             if run {
-                self.status = self.run_pipeline(sys, &item.pipe);
+                self.status = self.run_pipeline(sys, &item.pipe, item.conn == Conn::Bg);
                 if self.exit.is_some() {
                     break;
                 }
@@ -206,11 +269,13 @@ impl Shell {
         self.status
     }
 
-    fn expand(&self, w: &Word) -> Result<String, String> {
-        let mut out = String::new();
+    /// Expands one word: `$?` and `$!`, quotes. Each character is paired with whether it is an
+    /// active wildcard (unquoted `*`, `?` or `[`).
+    fn expand(&self, w: &Word) -> Result<Vec<(char, bool)>, String> {
+        let mut out: Vec<(char, bool)> = Vec::new();
         for seg in &w.0 {
             if seg.kind == SegKind::Single {
-                out.push_str(&seg.text);
+                out.extend(seg.text.chars().map(|c| (c, false)));
                 continue;
             }
             let plain = seg.kind == SegKind::Plain;
@@ -218,9 +283,11 @@ impl Shell {
             while let Some(c) = it.next() {
                 match c {
                     '$' => match it.next() {
-                        Some('?') => out.push_str(&self.status.to_string()),
+                        Some('?') => {
+                            out.extend(self.status.to_string().chars().map(|c| (c, false)))
+                        }
                         Some('!') => match self.last_bg {
-                            Some(p) => out.push_str(&p.to_string()),
+                            Some(p) => out.extend(p.to_string().chars().map(|c| (c, false))),
                             None => return Err("$!: no background job has been started".into()),
                         },
                         other => {
@@ -230,11 +297,7 @@ impl Shell {
                             ));
                         }
                     },
-                    '*' | '?' | '[' if plain => {
-                        return Err(format!(
-                            "wildcard '{c}' is not supported (quote it to use it literally)"
-                        ));
-                    }
+                    '*' | '?' | '[' if plain => out.push((c, true)),
                     '(' | ')' if plain => {
                         return Err(format!(
                             "'{c}' is not supported (quote it to use it literally)"
@@ -243,17 +306,30 @@ impl Shell {
                     '`' => {
                         return Err("command substitution with backticks is not supported".into());
                     }
-                    c => out.push(c),
+                    // unquoted characters stay "active" so a character class can see its `]`, `-` and `!`
+                    c => out.push((c, plain)),
                 }
             }
         }
         Ok(out)
     }
 
-    fn expand_cmd(&self, c: &SimpleCmd) -> Result<Stage, String> {
-        let mut args = Vec::new();
-        for w in &c.words {
-            args.push(self.expand(w)?);
+    fn expand_cmd<P: Procs>(&self, sys: &mut P, c: &SimpleCmd) -> Result<StageCmd, String> {
+        let mut args: Vec<String> = Vec::new();
+        for (i, w) in c.words.iter().enumerate() {
+            let e = self.expand(w)?;
+            if !glob::has_wildcard(&e) {
+                args.push(e.into_iter().map(|(c, _)| c).collect());
+                continue;
+            }
+            if i == 0 {
+                return Err("a wildcard in a command name is not supported".into());
+            }
+            let shown: String = e.iter().map(|(c, _)| *c).collect();
+            match glob::expand(sys, &self.cwd, &e) {
+                Ok(v) => args.extend(v),
+                Err(g) => return Err(g.text(&shown)),
+            }
         }
         let mut redirs = Vec::new();
         for (r, w) in &c.redirs {
@@ -266,7 +342,14 @@ impl Shell {
                     );
                 }
             }
-            let target = self.expand(w.as_ref().ok_or("missing redirection target")?)?;
+            let e = self.expand(w.as_ref().ok_or("missing redirection target")?)?;
+            if glob::has_wildcard(&e) {
+                return Err(
+                    "a wildcard in a redirection target is not supported (quote it to use it literally)"
+                        .into(),
+                );
+            }
+            let target: String = e.into_iter().map(|(c, _)| c).collect();
             if target.is_empty() {
                 return Err("empty redirection target".into());
             }
@@ -278,14 +361,14 @@ impl Shell {
         if args[0].is_empty() {
             return Err("empty command name".into());
         }
-        Ok((args, redirs))
+        Ok(StageCmd { args, redirs })
     }
 
-    fn run_pipeline<S: Sys>(&mut self, sys: &mut S, p: &Pipeline) -> i32 {
+    fn run_pipeline<P: Procs>(&mut self, sys: &mut P, p: &Pipeline, bg: bool) -> i32 {
         // expand everything first: a bad word stops the whole pipeline before anything runs
         let mut stages = Vec::new();
         for c in &p.cmds {
-            match self.expand_cmd(c) {
+            match self.expand_cmd(sys, c) {
                 Ok(s) => stages.push(s),
                 Err(e) => {
                     Self::err(sys, "sh", &e);
@@ -293,126 +376,240 @@ impl Shell {
                 }
             }
         }
-        let mut stdin: Vec<u8> = Vec::new();
+        if stages.len() == 1 && builtins::is_builtin(&stages[0].args[0]) {
+            let s = &stages[0];
+            let name = s.args[0].as_str();
+            if bg {
+                Self::err(
+                    sys,
+                    "sh",
+                    &format!("built-in '{name}' cannot run in the background"),
+                );
+                return 2;
+            }
+            if !s.redirs.is_empty() {
+                Self::err(
+                    sys,
+                    "sh",
+                    &format!("built-in '{name}' cannot be redirected"),
+                );
+                return 2;
+            }
+            return builtins::run(self, sys, name, &s.args[1..]);
+        }
+        for s in &stages {
+            let name = s.args[0].as_str();
+            if builtins::is_builtin(name) {
+                Self::err(
+                    sys,
+                    "sh",
+                    &format!("built-in '{name}' cannot be part of a pipeline"),
+                );
+                return 2;
+            }
+            if !utilspec::is_utility(name) {
+                Self::err(
+                    sys,
+                    name,
+                    "command not found (programs are started with 'run NAME')",
+                );
+                return 127;
+            }
+        }
+        self.run_stages(sys, stages, bg)
+    }
+
+    /// Resolves and checks the redirects of one stage; returns (input file, output file and
+    /// whether to append). Every named file is opened once here (outputs are created or truncated
+    /// as the shell always did, even when a later redirect replaces them), so a redirect that cannot
+    /// work stops the command before anything runs.
+    fn prepare_redirects<P: Procs>(
+        &mut self,
+        sys: &mut P,
+        redirs: &[(Redir, String)],
+    ) -> Result<Redirects, String> {
+        let (mut input, mut output) = (None, None);
+        for (r, target) in redirs {
+            let path =
+                path::resolve(&self.cwd, target).map_err(|e| format!("{target}: {}", errmsg(e)))?;
+            let flags = match r {
+                Redir::In => O_READ,
+                Redir::Append => O_WRITE | O_CREATE | O_APPEND,
+                _ => O_WRITE | O_CREATE | O_TRUNC,
+            };
+            let f = sys
+                .open(&path, flags)
+                .map_err(|e| format!("{target}: {}", errmsg(e)))?;
+            sys.close(f)
+                .map_err(|e| format!("{target}: {}", errmsg(e)))?;
+            if *r == Redir::In {
+                input = Some(path);
+            } else {
+                output = Some((path, *r == Redir::Append));
+            }
+        }
+        Ok((input, output))
+    }
+
+    fn run_stages<P: Procs>(&mut self, sys: &mut P, stages: Vec<StageCmd>, bg: bool) -> i32 {
+        // plan every stage first (paths, header size) so a stage that cannot be described stops the
+        // whole pipeline before any process exists
+        struct Plan {
+            stage: Stage,
+            args: Vec<String>,
+        }
+        let mut plans: Vec<Plan> = Vec::new();
+        for (i, st) in stages.iter().enumerate() {
+            let name = st.args[0].as_str();
+            let mut paths = Vec::new();
+            for (r, t) in &st.redirs {
+                match path::resolve(&self.cwd, t) {
+                    Ok(p) => paths.push((*r, p)),
+                    Err(e) => {
+                        Self::err(sys, "sh", &format!("{t}: {}", errmsg(e)));
+                        return 1;
+                    }
+                }
+            }
+            let input = paths
+                .iter()
+                .rev()
+                .find(|(r, _)| *r == Redir::In)
+                .map(|(_, p)| p.clone());
+            let output = paths
+                .iter()
+                .rev()
+                .find(|(r, _)| *r != Redir::In)
+                .map(|(r, p)| (p.clone(), *r == Redir::Append));
+            let args = st.args[1..].to_vec();
+            let fs = utilspec::needs_fs(name, &args) || input.is_some() || output.is_some();
+            let stage = Stage {
+                cwd: self.cwd.clone(),
+                fs,
+                stdin: match input {
+                    Some(p) => In::File(p),
+                    // the first stage of a background job must not compete for the console
+                    None if i == 0 && bg => In::Null,
+                    None => In::Cap,
+                },
+                stdout: match output {
+                    Some((path, append)) => Out::File { path, append },
+                    None => Out::Cap,
+                },
+            };
+            if let Err(why) = check_args(&stage, &args) {
+                Self::err(sys, name, &why);
+                return 2;
+            }
+            plans.push(Plan { stage, args });
+        }
+        // redirect files: opened (and created or truncated) once by the shell
+        for st in &stages {
+            if let Err(msg) = self.prepare_redirects(sys, &st.redirs) {
+                Self::err(sys, "sh", &msg);
+                return 1;
+            }
+        }
+        let n = plans.len();
+        let mut pids: Vec<u64> = Vec::new();
+        let mut prev: Option<P::Rd> = None;
+        let mut failed = false;
+        for (i, plan) in plans.iter().enumerate() {
+            let name = stages[i].args[0].as_str();
+            let (nrd, nwr) = if i + 1 == n {
+                (None, None)
+            } else {
+                match sys.pipe() {
+                    Ok((r, w)) => (Some(r), Some(w)),
+                    Err(e) => {
+                        Self::err(
+                            sys,
+                            "sh",
+                            &format!("{name}: cannot create a pipe: {}", errmsg(e)),
+                        );
+                        failed = true;
+                        break;
+                    }
+                }
+            };
+            // a stage whose input or output is redirected to a file does not use the pipe on that side
+            let stdin = if plan.stage.stdin == In::Cap {
+                prev.as_ref()
+            } else {
+                None
+            };
+            let stdout = if plan.stage.stdout == Out::Cap {
+                nwr.as_ref()
+            } else {
+                None
+            };
+            let started = sys.start_util(name, &plan.stage, &plan.args, stdin, stdout);
+            // the shell's copies of the pipe ends go now, started or not: that is what lets a reader
+            // see end of file and a writer see a broken pipe
+            if let Some(r) = prev.take() {
+                sys.close_rd(r);
+            }
+            if let Some(w) = nwr {
+                sys.close_wr(w);
+            }
+            prev = nrd;
+            match started {
+                Ok(pid) => {
+                    self.children.push(pid);
+                    pids.push(pid);
+                }
+                Err(e) => {
+                    Self::err(sys, "sh", &format!("{name}: cannot start: {}", errmsg(e)));
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        if let Some(r) = prev.take() {
+            sys.close_rd(r);
+        }
+        if failed {
+            for pid in &pids {
+                let _ = sys.kill(*pid);
+            }
+            for pid in &pids {
+                let _ = self.wait_for(sys, *pid);
+            }
+            return 1;
+        }
+        let Some(&last) = pids.last() else {
+            return 0;
+        };
+        if bg {
+            self.last_bg = Some(last);
+            let label = stages[n - 1].args[0].clone();
+            say(sys, &format!("[{last}] {label}\n"));
+            self.jobs.push((last, label));
+            return 0;
+        }
         let mut status = 0;
-        let n = stages.len();
-        for (i, (args, redirs)) in stages.into_iter().enumerate() {
-            let (st, next) =
-                self.run_stage(sys, &args, &redirs, core::mem::take(&mut stdin), i + 1 == n);
-            status = st;
-            stdin = next.unwrap_or_default();
-            if self.exit.is_some() {
-                break;
+        for pid in pids {
+            match self.wait_for(sys, pid) {
+                Ok(code) => status = status_of(code),
+                Err(e) => {
+                    Self::err(sys, "sh", &format!("waiting for {pid}: {}", errmsg(e)));
+                    status = 1;
+                }
             }
         }
         status
     }
 
-    /// Runs one stage. Returns its status and, if its stdout was collected for a pipe, that data.
-    fn run_stage<S: Sys>(
-        &mut self,
-        sys: &mut S,
-        args: &[String],
-        redirs: &[(Redir, String)],
-        mut stdin: Vec<u8>,
-        last: bool,
-    ) -> (i32, Option<Vec<u8>>) {
-        let name = args[0].as_str();
-        let mut dest: Dest<S::File> = if last {
-            Dest::Console
-        } else {
-            Dest::Pipe(Vec::new())
-        };
-        // redirects in order; every output redirect creates/truncates its file even when a later one
-        // replaces it as the destination
-        for (r, target) in redirs {
-            let path = match path::resolve(&self.cwd, target) {
-                Ok(p) => p,
-                Err(e) => {
-                    Self::err(sys, "sh", &format!("{target}: {}", errmsg(e)));
-                    return (1, None);
-                }
-            };
-            if *r == Redir::In {
-                match read_all(sys, &path, self.pipe_max) {
-                    Ok(d) => stdin = d,
-                    Err(e) => {
-                        Self::err(sys, "sh", &format!("{target}: {}", e.text(self.pipe_max)));
-                        return (1, None);
-                    }
-                }
-                continue;
-            }
-            let flags = O_WRITE
-                | O_CREATE
-                | if *r == Redir::Append {
-                    O_APPEND
-                } else {
-                    O_TRUNC
-                };
-            match sys.open(&path, flags) {
-                Ok(f) => {
-                    if let Dest::File { f: old, .. } =
-                        core::mem::replace(&mut dest, Dest::File { f, off: 0 })
-                    {
-                        let _ = sys.close(old);
-                    }
-                }
-                Err(e) => {
-                    if let Dest::File { f: old, .. } = dest {
-                        let _ = sys.close(old);
-                    }
-                    Self::err(sys, "sh", &format!("{target}: {}", errmsg(e)));
-                    return (1, None);
-                }
-            }
-        }
-        let pipe_max = self.pipe_max;
-        let mut cx = Cx {
-            sys,
-            sh: self,
-            stdin: &stdin,
-            dest,
-            pipe_max,
-            out_err: None,
-        };
-        let mut status = cmds::dispatch(&mut cx, name, &args[1..]);
-        let Cx {
-            sys, dest, out_err, ..
-        } = cx;
-        let mut collected = None;
-        match dest {
-            Dest::Console => {}
-            Dest::Pipe(buf) => collected = Some(buf),
-            Dest::File { f, .. } => {
-                if let Err(e) = sys.close(f) {
-                    Self::err(sys, name, &format!("closing output: {}", errmsg(e)));
-                    status = 1;
-                }
-            }
-        }
-        match out_err {
-            None => {}
-            Some(OutErr::PipeFull) => {
-                Self::err(
-                    sys,
-                    name,
-                    &format!("output does not fit the pipe buffer ({pipe_max} bytes)"),
-                );
-                status = 1;
-            }
-            Some(OutErr::Errno(e)) => {
-                Self::err(sys, name, &format!("write error: {}", errmsg(e)));
-                status = 1;
-            }
-        }
-        (status, collected)
+    /// The status of a child that has exited and was collected but not yet waited for.
+    pub(crate) fn reaped_status(&self, pid: u64) -> Option<i64> {
+        self.reaped.iter().find(|r| r.0 == pid).map(|r| r.1)
     }
 
     /// Waits until the child `pid` has exited; other children that exit meanwhile are remembered.
     /// ESRCH if it is not a child of this shell.
-    pub(crate) fn wait_for<S: Sys>(&mut self, sys: &mut S, pid: u64) -> Res<i64> {
+    pub(crate) fn wait_for<P: Procs>(&mut self, sys: &mut P, pid: u64) -> Res<i64> {
         if let Some(i) = self.reaped.iter().position(|r| r.0 == pid) {
+            self.jobs.retain(|j| j.0 != pid);
             return Ok(self.reaped.remove(i).1);
         }
         if !self.children.contains(&pid) {
@@ -422,6 +619,7 @@ impl Shell {
             let (p, code) = sys.wait_any()?;
             self.children.retain(|c| *c != p);
             if p == pid {
+                self.jobs.retain(|j| j.0 != pid);
                 return Ok(code);
             }
             self.reaped.push((p, code));
@@ -429,19 +627,21 @@ impl Shell {
     }
 }
 
-pub(crate) enum ReadErr {
-    Errno(E),
-    TooBig,
-    NotUtf8,
-}
-
-impl ReadErr {
-    pub(crate) fn text(&self, max: usize) -> String {
-        match self {
-            ReadErr::Errno(e) => errmsg(*e).into(),
-            ReadErr::TooBig => format!("larger than the {max}-byte limit"),
-            ReadErr::NotUtf8 => "not valid UTF-8".into(),
-        }
+/// Checks that the header and arguments of a stage fit one spawn call.
+fn check_args(stage: &Stage, args: &[String]) -> Result<(), String> {
+    let all = stage.encode(args);
+    let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+    let mut blob = vec![0u8; spawnargs::MAX_BYTES];
+    match spawnargs::encode(&refs, &mut blob) {
+        Ok(_) => Ok(()),
+        Err(spawnargs::ArgsError::TooMany) => Err(format!(
+            "too many arguments (at most {})",
+            spawnargs::MAX_ARGS - utilspec::HEADER_ARGS
+        )),
+        Err(_) => Err(format!(
+            "arguments too long (at most about {} bytes in all, counting the working directory and redirect names)",
+            spawnargs::MAX_BYTES
+        )),
     }
 }
 
@@ -468,58 +668,18 @@ pub(crate) fn read_all<S: Sys>(sys: &mut S, path: &str, max: usize) -> Result<Ve
     Ok(data)
 }
 
-/// What a command sees: the system, the shell state, its standard input and its standard output.
-pub struct Cx<'a, S: Sys> {
-    pub sys: &'a mut S,
-    pub sh: &'a mut Shell,
-    pub stdin: &'a [u8],
-    dest: Dest<S::File>,
-    pipe_max: usize,
-    out_err: Option<OutErr>,
+pub(crate) enum ReadErr {
+    Errno(E),
+    TooBig,
+    NotUtf8,
 }
 
-impl<S: Sys> Cx<'_, S> {
-    /// Writes to standard output. Returns false (and the command should stop) after a failure; the
-    /// failure is reported once when the command ends.
-    pub fn put(&mut self, b: &[u8]) -> bool {
-        if self.out_err.is_some() {
-            return false;
+impl ReadErr {
+    pub(crate) fn text(&self, max: usize) -> String {
+        match self {
+            ReadErr::Errno(e) => errmsg(*e).into(),
+            ReadErr::TooBig => format!("larger than the {max}-byte limit"),
+            ReadErr::NotUtf8 => "not valid UTF-8".into(),
         }
-        match &mut self.dest {
-            Dest::Console => self.sys.console(b),
-            Dest::Pipe(buf) => {
-                if buf.len() + b.len() > self.pipe_max {
-                    self.out_err = Some(OutErr::PipeFull);
-                    return false;
-                }
-                buf.extend_from_slice(b);
-            }
-            Dest::File { f, off } => match self.sys.write(f, *off, b) {
-                Ok(n) if n == b.len() => *off += n as u64,
-                Ok(_) => {
-                    self.out_err = Some(OutErr::Errno(EPROTO));
-                    return false;
-                }
-                Err(e) => {
-                    self.out_err = Some(OutErr::Errno(e));
-                    return false;
-                }
-            },
-        }
-        true
-    }
-
-    pub fn put_str(&mut self, s: &str) -> bool {
-        self.put(s.as_bytes())
-    }
-
-    /// Prints "who: msg" on the console.
-    pub fn err(&mut self, who: &str, msg: &str) {
-        Shell::err(self.sys, who, msg);
-    }
-
-    /// Prints "who: path: reason".
-    pub fn err_path(&mut self, who: &str, path: &str, e: E) {
-        self.err(who, &format!("{path}: {}", errmsg(e)));
     }
 }

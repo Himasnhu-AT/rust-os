@@ -1,18 +1,23 @@
-//! Host tests of the shell and utilities against the real file-service state machine.
+//! Host tests of the shell and utilities against the real file-service state machine. The
+//! utilities run in-process (one after another) behind the same `run_util` entry the EL0 programs use.
 use fsproto::wire::*;
 use fsserver::Server;
 use psinfo::PsEntry;
-use ush::{ECHILD, ESRCH, Res, Shell, Sys};
+use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+use ush::{ECHILD, ESRCH, Procs, Res, Shell, Streams, Sys};
+use utilspec::{In, Stage};
 const EACCES_: i32 = -13;
+
+type Buf = Rc<RefCell<Vec<u8>>>;
 
 struct TestSys {
     server: Server,
     buf: Vec<u8>,
     slot: usize,
-    console: Vec<u8>,
+    console: Buf,
     next_pid: u64,
     alive: Vec<(u64, String)>,
-    exited: std::collections::VecDeque<(u64, i64)>,
+    exited: VecDeque<(u64, i64)>,
     slept: Vec<u64>,
     /// read errors injected after this many successful reads (None = never)
     fail_write_after: Option<usize>,
@@ -20,6 +25,10 @@ struct TestSys {
     ident: Option<(u32, u32)>,
     /// every spawn: program and arguments
     spawned: Vec<(String, Vec<String>)>,
+    /// every utility start: name, arguments, stage header
+    started: Vec<(String, Vec<String>, Stage)>,
+    /// utilities that cannot be started (start_util fails with this error)
+    refuse: Option<(String, i32)>,
 }
 
 impl TestSys {
@@ -30,7 +39,7 @@ impl TestSys {
             server,
             buf: vec![0; BUF_SIZE],
             slot,
-            console: Vec::new(),
+            console: Rc::new(RefCell::new(Vec::new())),
             next_pid: 501,
             alive: Vec::new(),
             exited: Default::default(),
@@ -38,12 +47,41 @@ impl TestSys {
             fail_write_after: None,
             ident: Some((1000, 100)),
             spawned: Vec::new(),
+            started: Vec::new(),
+            refuse: None,
         }
     }
 
     fn call(&mut self, req: Request<'_>) -> Res<Reply> {
         let r = self.server.handle(self.slot, req, &mut self.buf);
         if r.status < 0 { Err(r.status) } else { Ok(r) }
+    }
+}
+
+/// The standard streams of one in-process utility run.
+struct Mem {
+    input: Vec<u8>,
+    pos: usize,
+    out: Option<Buf>, // None: the console
+    console: Buf,
+}
+
+impl Streams for Mem {
+    fn read_in(&mut self, buf: &mut [u8]) -> Res<usize> {
+        let n = buf.len().min(self.input.len() - self.pos);
+        buf[..n].copy_from_slice(&self.input[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+    fn write_out(&mut self, data: &[u8]) -> Res<()> {
+        match &self.out {
+            Some(p) => p.borrow_mut().extend_from_slice(data),
+            None => self.console.borrow_mut().extend_from_slice(data),
+        }
+        Ok(())
+    }
+    fn write_err(&mut self, data: &[u8]) {
+        self.console.borrow_mut().extend_from_slice(data);
     }
 }
 
@@ -116,27 +154,6 @@ impl Sys for TestSys {
     fn rename(&mut self, from: &str, to: &str) -> Res<()> {
         self.call(Request::Rename { from, to }).map(|_| ())
     }
-    fn console(&mut self, bytes: &[u8]) {
-        self.console.extend_from_slice(bytes);
-    }
-    fn whoami(&mut self) -> Res<(u32, u32)> {
-        self.ident.ok_or(EACCES_)
-    }
-    fn spawn(&mut self, name: &str, args: &[String]) -> Res<u64> {
-        let pid = self.next_pid;
-        self.spawned.push((name.to_string(), args.to_vec()));
-        match name {
-            "hello" => self.exited.push_back((pid, 0)),
-            "fail" => self.exited.push_back((pid, 3)),
-            "spin" => self.alive.push((pid, name.into())),
-            _ => return Err(ENOENT),
-        }
-        self.next_pid += 1;
-        Ok(pid)
-    }
-    fn wait_any(&mut self) -> Res<(u64, i64)> {
-        self.exited.pop_front().ok_or(ECHILD)
-    }
     fn kill(&mut self, pid: u64) -> Res<()> {
         let i = self.alive.iter().position(|a| a.0 == pid).ok_or(ESRCH)?;
         self.alive.remove(i);
@@ -159,6 +176,73 @@ impl Sys for TestSys {
     }
 }
 
+impl Procs for TestSys {
+    type Rd = Buf;
+    type Wr = Buf;
+    fn console(&mut self, bytes: &[u8]) {
+        self.console.borrow_mut().extend_from_slice(bytes);
+    }
+    fn whoami(&mut self) -> Res<(u32, u32)> {
+        self.ident.ok_or(EACCES_)
+    }
+    fn spawn(&mut self, name: &str, args: &[String]) -> Res<u64> {
+        let pid = self.next_pid;
+        self.spawned.push((name.to_string(), args.to_vec()));
+        match name {
+            "hello" => self.exited.push_back((pid, 0)),
+            "fail" => self.exited.push_back((pid, 3)),
+            "spin" => self.alive.push((pid, name.into())),
+            _ => return Err(ENOENT),
+        }
+        self.next_pid += 1;
+        Ok(pid)
+    }
+    fn wait_any(&mut self) -> Res<(u64, i64)> {
+        self.exited.pop_front().ok_or(ECHILD)
+    }
+    fn try_wait_any(&mut self) -> Res<Option<(u64, i64)>> {
+        Ok(self.exited.pop_front())
+    }
+    fn pipe(&mut self) -> Res<(Buf, Buf)> {
+        let p: Buf = Rc::new(RefCell::new(Vec::new()));
+        Ok((p.clone(), p))
+    }
+    fn close_rd(&mut self, _: Buf) {}
+    fn close_wr(&mut self, _: Buf) {}
+    fn start_util(
+        &mut self,
+        name: &str,
+        stage: &Stage,
+        args: &[String],
+        stdin: Option<&Buf>,
+        stdout: Option<&Buf>,
+    ) -> Res<u64> {
+        if let Some((n, e)) = &self.refuse
+            && n == name
+        {
+            return Err(*e);
+        }
+        let pid = self.next_pid;
+        self.next_pid += 1;
+        self.started
+            .push((name.to_string(), args.to_vec(), stage.clone()));
+        // the stage header decides what the process gets, exactly as in the real system
+        let input = match (&stage.stdin, stdin) {
+            (In::Cap, Some(p)) => std::mem::take(&mut *p.borrow_mut()),
+            _ => Vec::new(),
+        };
+        let mut streams = Mem {
+            input,
+            pos: 0,
+            out: stdout.cloned(),
+            console: self.console.clone(),
+        };
+        let st = ush::run_util(self, &mut streams, stage, name, args);
+        self.exited.push_back((pid, i64::from(st)));
+        Ok(pid)
+    }
+}
+
 struct T {
     sys: TestSys,
     sh: Shell,
@@ -173,9 +257,10 @@ impl T {
     }
     /// Runs a line; returns (status, console output since the last call).
     fn run(&mut self, line: &str) -> (i32, String) {
-        self.sys.console.clear();
+        self.sys.console.borrow_mut().clear();
         let s = self.sh.run_line(&mut self.sys, line);
-        (s, String::from_utf8(self.sys.console.clone()).unwrap())
+        let out = String::from_utf8(self.sys.console.borrow().clone()).unwrap();
+        (s, out)
     }
     fn out(&mut self, line: &str) -> String {
         let (s, o) = self.run(line);
@@ -189,7 +274,7 @@ impl T {
     }
     fn file(&mut self, path: &str) -> Vec<u8> {
         let f = self.sys.open(path, O_READ).unwrap();
-        let mut v = vec![0u8; 200_000];
+        let mut v = vec![0u8; 400_000];
         let n = self.sys.read(&f, 0, &mut v).unwrap();
         self.sys.close(f).unwrap();
         v.truncate(n);
@@ -253,9 +338,11 @@ fn quoting_and_status_expansion() {
     t.fails("echo $", 2, "unsupported expansion '$'");
     t.fails("echo $!", 2, "no background job");
     t.fails("echo $(date)", 2, "syntax error");
-    t.fails("echo *", 2, "wildcard '*'");
-    t.fails("echo a?b", 2, "wildcard '?'");
-    t.fails("echo [a]", 2, "wildcard '['");
+    // wildcards: a pattern that matches nothing is an error, never a literal
+    t.fails("echo *", 2, "*: no match");
+    t.fails("echo a?b", 2, "a?b: no match");
+    t.fails("echo [a]", 2, "[a]: no match");
+    t.fails("echo [a", 2, "'[' without a closing ']'");
     t.fails("echo (x)", 2, "'(' is not supported");
     t.fails("echo \u{60}x\u{60}", 2, "backticks");
     assert_eq!(t.out("echo '*' \"?\" '(' \"[\""), "* ? ( [\n");
@@ -272,7 +359,7 @@ fn syntax_errors_are_explicit() {
         ("echo >", "syntax error"),
         ("echo |", "syntax error"),
         ("| echo", "syntax error"),
-        ("echo a &", "background jobs"),
+        ("echo a & &", "syntax error"),
         ("echo a >&2", "'>&2'"),
         ("echo a 2> /x", "standard error"),
         ("echo a 2>&1", "standard error"),
@@ -336,25 +423,105 @@ fn pipes() {
 }
 
 #[test]
-fn pipe_buffer_limit_is_an_error() {
+fn utilities_are_not_started_with_run_or_bg() {
     let mut t = T::new();
-    t.sh.pipe_max = 100;
-    t.put("/big", &vec![b'x'; 5000]);
-    let (s, o) = t.run("cat /big | wc");
-    assert_eq!(s, 0); // wc of the (empty) remainder is its own success
-    assert!(
-        o.contains("cat: output does not fit the pipe buffer (100 bytes)"),
-        "{o}"
+    t.fails(
+        "run ls /",
+        2,
+        "ls is a utility: start it by its name, not with run",
     );
-    // exactly at the limit is fine
-    t.put("/exact", &[b'y'; 100]);
-    assert_eq!(t.out("cat /exact | wc -c"), "100\n");
-    t.put("/over", &[b'y'; 101]);
-    t.fails("cat /over | wc -c", 0, "does not fit");
-    // redirected input over the limit
-    t.fails("cat < /big", 1, "larger than the 100-byte limit");
-    // last stage writing to the console is not limited
-    assert_eq!(t.out("cat /big").len(), 5000);
+    t.fails(
+        "bg cat",
+        2,
+        "cat is a utility: start it by its name, not with bg",
+    );
+}
+
+#[test]
+fn pipelines_stream_any_amount_of_data() {
+    let mut t = T::new();
+    // far more than a pipe buffer (4096) or a script limit holds
+    let data: Vec<u8> = (0..300_000u32).map(|i| b'a' + (i % 23) as u8).collect();
+    t.put("/big", &data);
+    assert_eq!(t.out("cat /big | wc -c"), "300000\n");
+    assert_eq!(t.out("cat /big | cat | cat | wc -c"), "300000\n");
+    t.out("cat /big | cat > /copy");
+    assert_eq!(t.file("/copy").len(), data.len());
+    assert!(t.file("/copy") == data, "content differs");
+    // redirected input of any size reaches a filter
+    assert_eq!(t.out("wc -c < /big"), "300000\n");
+    // the stage headers say what each process was given
+    let started = &t.sys.started;
+    let wc = started.iter().rev().find(|s| s.0 == "wc").unwrap();
+    assert!(
+        matches!(wc.2.stdin, In::File(ref p) if p == "/big"),
+        "{:?}",
+        wc.2
+    );
+    assert!(wc.2.fs, "a file redirect needs a session");
+}
+
+#[test]
+fn each_stage_gets_exactly_the_session_it_needs() {
+    let mut t = T::new();
+    t.put("/f", b"x\n");
+    t.out("ls / | grep f | wc");
+    let s = &t.sys.started;
+    let by = |n: &str| s.iter().rev().find(|x| x.0 == n).unwrap().2.clone();
+    assert!(by("ls").fs, "ls names files");
+    assert!(!by("grep").fs, "grep PATTERN only filters standard input");
+    assert!(
+        !by("wc").fs,
+        "wc without operands only counts standard input"
+    );
+    assert_eq!(by("ls").cwd, "/");
+    t.out("cd /; echo a | grep a");
+    // the working directory travels in the header
+    t.out("mkdir /d; cd /d; pwd");
+    assert_eq!(t.sys.started.last().unwrap().2.cwd, "/d");
+}
+
+#[test]
+fn a_stage_that_cannot_start_stops_the_pipeline() {
+    let mut t = T::new();
+    t.sys.refuse = Some(("wc".into(), -24));
+    let (s, o) = t.run("echo hi | cat | wc");
+    assert_eq!(s, 1);
+    assert_eq!(o, "sh: wc: cannot start: too many open files\n");
+    // nothing is left behind: the next command works and no child is pending
+    t.sys.refuse = None;
+    assert_eq!(t.sh.live_children(), 0);
+    assert_eq!(t.out("echo fine"), "fine\n");
+}
+
+#[test]
+fn background_pipelines_and_jobs() {
+    let mut t = T::new();
+    let o = t.out("echo bg-output &");
+    // (the in-process test double runs the job at once, so its output comes first)
+    let line = o.lines().find(|l| l.starts_with('[')).unwrap();
+    let pid: u64 = line[1..line.find(']').unwrap()].parse().unwrap();
+    assert_eq!(o, format!("bg-output\n[{pid}] echo\n"));
+    assert_eq!(t.sh.last_bg, Some(pid));
+    // the job is announced as done once, with its status
+    let j = t.out("jobs");
+    assert_eq!(j, format!("[{pid}] done 0 echo\n"));
+    assert_eq!(t.out("jobs"), "");
+    assert_eq!(
+        t.run(&format!("wait {pid}")).0,
+        0,
+        "its status stays available to wait"
+    );
+    // a background job gets no standard input
+    let started = &t.sys.started;
+    assert!(matches!(started.last().unwrap().2.stdin, In::Null));
+    // & with other commands on the line
+    assert!(t.out("echo a & echo b; wait").matches('\n').count() >= 3);
+    // built-ins cannot be backgrounded, redirected or piped
+    t.fails("cd / &", 2, "cannot run in the background");
+    t.fails("cd / > /x", 2, "cannot be redirected");
+    t.fails("echo a | cd /", 2, "cannot be part of a pipeline");
+    t.fails("jobs x", 2, "no arguments");
 }
 
 #[test]
@@ -598,7 +765,7 @@ fn text_utilities() {
 fn id_reports_what_the_file_service_says() {
     let mut t = T::new();
     assert_eq!(t.out("id"), "uid=1000 gid=100\n");
-    assert_eq!(t.out("id | cat"), "uid=1000 gid=100\n");
+    t.fails("id | cat", 2, "built-in 'id' cannot be part of a pipeline");
     t.fails("id extra", 2, "usage");
     t.sys.ident = None;
     t.fails("id", 1, "permission denied");
@@ -631,21 +798,21 @@ fn processes() {
     assert!(t.sys.spawned.last().unwrap().1.is_empty());
     // the limits of the spawn call are checked before anything starts
     let n = t.sys.spawned.len();
-    let many = vec!["x"; 17].join(" ");
+    let many = vec!["x"; 33].join(" ");
     t.fails(
         &format!("run hello {many}"),
         2,
-        "too many arguments (at most 16)",
+        "too many arguments (at most 32)",
     );
-    let long = "y".repeat(256);
+    let long = "y".repeat(1024);
     t.fails(&format!("run hello {long}"), 2, "arguments too long");
     assert_eq!(
-        t.run(&format!("run hello {}", "y".repeat(255))).0,
+        t.run(&format!("run hello {}", "y".repeat(1023))).0,
         0,
-        "255 bytes plus the terminator fit"
+        "1023 bytes plus the terminator fit"
     );
     assert_eq!(
-        t.run(&format!("run hello {}", vec!["x"; 16].join(" "))).0,
+        t.run(&format!("run hello {}", vec!["x"; 32].join(" "))).0,
         0
     );
     assert_eq!(
@@ -750,9 +917,8 @@ fn scripts() {
     t.put("/bin.sh", &[0xff, 0xfe, b'\n']);
     t.fails("sh /bin.sh", 1, "not valid UTF-8");
     // too big
-    t.sh.pipe_max = 10;
-    t.put("/long.sh", b"echo 1234567890\n");
-    t.fails("sh /long.sh", 1, "larger than the 10-byte limit");
+    t.put("/long.sh", "echo x\n".repeat(10_000).as_bytes());
+    t.fails("sh /long.sh", 1, "larger than the 65536-byte limit");
 }
 
 #[test]
