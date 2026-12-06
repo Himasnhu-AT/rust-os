@@ -202,6 +202,7 @@ pub fn spawn_elf(
     caps: Vec<crate::ipc::Cap>,
     args: &[u8],
     origin: sched::Origin,
+    net_ok: bool,
 ) -> Result<u32, SpawnError> {
     let stack_bottom = STACK_TOP - STACK_PAGES * 4096;
     let elf = elf::parse(data, USER_BASE as u64, stack_bottom as u64).map_err(SpawnError::Elf)?;
@@ -247,6 +248,7 @@ pub fn spawn_elf(
             sp: user_sp,
             args: user_args,
             confined: utilspec::is_utility(name),
+            net_ok,
         },
         caps,
         origin,
@@ -435,6 +437,19 @@ pub static PROGRAMS: &[(&str, &[u8])] = &[
         "sandbox-probe",
         include_bytes!(concat!(env!("OUT_DIR"), "/sandbox-probe.elf")),
     ),
+    (
+        "netcheck",
+        include_bytes!(concat!(env!("OUT_DIR"), "/netcheck.elf")),
+    ),
+    ("nc", include_bytes!(concat!(env!("OUT_DIR"), "/nc.elf"))),
+    (
+        "host",
+        include_bytes!(concat!(env!("OUT_DIR"), "/host.elf")),
+    ),
+    (
+        "wget",
+        include_bytes!(concat!(env!("OUT_DIR"), "/wget.elf")),
+    ),
 ];
 
 fn blob(start: *const u8, end: *const u8) -> &'static [u8] {
@@ -447,13 +462,20 @@ pub fn spawn_program_args(which: &str, args: &[&str]) -> Result<u32, SpawnError>
     let data = find_program(which).ok_or(SpawnError::UnknownProgram)?;
     let mut blob = [0u8; spawnargs::MAX_BYTES];
     let n = spawnargs::encode(args, &mut blob).map_err(|_| SpawnError::BadArguments)?;
-    spawn_elf(which, data, Vec::new(), &blob[..n], sched::Origin::Kernel)
+    spawn_elf(
+        which,
+        data,
+        Vec::new(),
+        &blob[..n],
+        sched::Origin::Kernel,
+        true,
+    )
 }
 
 /// Starts a built-in program by name: an embedded ELF, or one of the raw assembly demos.
 pub fn spawn_demo(which: &str) -> Result<u32, SpawnError> {
     if let Some(data) = find_program(which) {
-        return spawn_elf(which, data, Vec::new(), &[], sched::Origin::Kernel);
+        return spawn_elf(which, data, Vec::new(), &[], sched::Origin::Kernel, true);
     }
     let code = match which {
         "asm-hello" => blob(&raw const user_hello_start, &raw const user_hello_end),

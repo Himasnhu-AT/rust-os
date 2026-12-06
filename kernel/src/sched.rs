@@ -93,6 +93,9 @@ pub struct Thread {
     /// Id of the process that started this job (a system process starts one per unprivileged child);
     /// system processes and kernel threads are their own job.
     pub job: u32,
+    /// May create sockets and use the resolver and the interface queries. Inherited by children
+    /// (unless the spawner withholds it) and clearable, never regained: a ratchet.
+    pub net_ok: bool,
 }
 
 struct Sched {
@@ -189,6 +192,7 @@ pub fn init() {
             mailbox: None,
             ident: sandbox::Identity::KERNEL,
             job: 0,
+            net_ok: false,
         }));
         s.ready = true;
     });
@@ -259,6 +263,9 @@ pub struct UserInit {
     pub args: (usize, usize),
     /// Confined processes (the utilities) have no ambient console and act for the shell that started them.
     pub confined: bool,
+    /// May the process use the network (socket syscalls)? A deliberate decision at every spawn site:
+    /// the default (false) is no network; see `proc::spawn_elf`.
+    pub net_ok: bool,
 }
 
 fn spawn_inner(
@@ -275,6 +282,7 @@ fn spawn_inner(
         sp: user_sp,
         args: user_args,
         confined,
+        net_ok,
     } = user;
     // guard-paged slot; released when the thread is reaped
     let Some(stack) = KStack::alloc() else {
@@ -361,6 +369,7 @@ fn spawn_inner(
             mailbox: None,
             ident,
             job,
+            net_ok,
         }));
         Ok(id)
     })

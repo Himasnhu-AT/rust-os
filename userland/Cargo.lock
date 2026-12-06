@@ -87,6 +87,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "net"
+version = "0.1.0"
+
+[[package]]
 name = "perm"
 version = "0.1.0"
 
@@ -143,6 +147,7 @@ dependencies = [
  "fsproto",
  "lineedit",
  "linked_list_allocator",
+ "net",
  "perm",
  "sandbox",
  "spawnargs",

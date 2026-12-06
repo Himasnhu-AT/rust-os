@@ -3,6 +3,7 @@ use crate::{Error, Ipv4, checksum};
 
 pub const HEADER_LEN: usize = 20;
 pub const PROTO_ICMP: u8 = 1;
+pub const PROTO_TCP: u8 = 6;
 pub const PROTO_UDP: u8 = 17;
 pub const DEFAULT_TTL: u8 = 64;
 pub const MTU: usize = 1500;

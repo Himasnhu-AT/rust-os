@@ -18,10 +18,15 @@ fn read_be32() -> u32 {
 
 /// Looks a file up in the fw_cfg directory and returns its selector.
 pub fn find_file(name: &str) -> Option<u16> {
+    find_entry(name).map(|(sel, _)| sel)
+}
+
+/// Selector and size of a fw_cfg file.
+fn find_entry(name: &str) -> Option<(u16, u32)> {
     select(0x19);
     let count = read_be32();
     for _ in 0..count.min(256) {
-        let _size = read_be32();
+        let size = read_be32();
         let sel = read_be16();
         let _reserved = read_be16();
         let mut n = [0u8; 56];
@@ -30,7 +35,7 @@ pub fn find_file(name: &str) -> Option<u16> {
         }
         let len = n.iter().position(|&c| c == 0).unwrap_or(56);
         if &n[..len] == name.as_bytes() {
-            return Some(sel);
+            return Some((sel, size));
         }
     }
     None
@@ -78,4 +83,19 @@ pub fn ramfb_init(fb_pa: u64, w: u32, h: u32) -> bool {
     cfg[24..28].copy_from_slice(&(w * 4).to_be_bytes());
     dma_write(sel, &cfg);
     true
+}
+
+/// Reads a fw_cfg file (for example one given with `-fw_cfg name=opt/...,string=...`) into `out`.
+/// Returns its length, or None when the file does not exist or does not fit.
+pub fn read_file(name: &str, out: &mut [u8]) -> Option<usize> {
+    let (sel, size) = find_entry(name)?;
+    let size = size as usize;
+    if size > out.len() {
+        return None;
+    }
+    select(sel);
+    for b in out[..size].iter_mut() {
+        *b = read8();
+    }
+    Some(size)
 }
