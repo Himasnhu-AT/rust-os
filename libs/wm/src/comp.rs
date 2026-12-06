@@ -208,6 +208,7 @@ impl Compositor {
             }
             Request::SetTitle { id, title } => {
                 let i = self.owned_index(client, id)?;
+                check_title(title)?;
                 self.windows[i].title = String::from(title);
                 self.damage.add(self.windows[i].title_rect());
                 Ok(Reply::Ok)
@@ -232,9 +233,7 @@ impl Compositor {
         title: &str,
     ) -> Result<WindowId, WmError> {
         check_size(w, h)?;
-        if title.len() > MAX_TITLE || title.chars().any(char::is_control) {
-            return Err(WmError::BadSize);
-        }
+        check_title(title)?;
         if self.windows.len() >= MAX_WINDOWS
             || self.windows.iter().filter(|x| x.owner == client).count() >= MAX_PER_CLIENT
         {
@@ -245,7 +244,7 @@ impl Compositor {
         let surface = new_surface(w, h)?;
         let step = (self.created % 8) as i32 * 24;
         self.created = self.created.wrapping_add(1);
-        let (x, y) = (8 + step, 8 + step);
+        let (x, y) = self.clamp_pos(8 + step as i64, 8 + step as i64, w);
         self.windows.push(Window {
             id,
             owner: client,
@@ -267,6 +266,10 @@ impl Compositor {
         let surface = new_surface(w, h)?;
         let old = self.windows[i].frame();
         self.windows[i].surface = surface;
+        // A narrower window must keep its title bar reachable at the old origin.
+        let (x, y) = self.clamp_pos(self.windows[i].x as i64, self.windows[i].y as i64, w);
+        self.windows[i].x = x;
+        self.windows[i].y = y;
         let new = self.windows[i].frame();
         self.damage.add(old);
         self.damage.add(new);
@@ -370,6 +373,15 @@ impl Compositor {
             && x <= self.screen.w as i64 - keep
             && y >= 0
             && y <= self.screen.h as i64 - TITLE_H as i64
+    }
+
+    /// Nearest position to (x, y) for a window of surface width `sw` that satisfies `pos_ok`.
+    fn clamp_pos(&self, x: i64, y: i64, sw: u32) -> (i32, i32) {
+        let keep = sw.min(CLOSE_W) as i64;
+        let nx = x.clamp(keep - sw as i64, self.screen.w as i64 - keep);
+        let ny = y.clamp(0, self.screen.h as i64 - TITLE_H as i64);
+        // Both are inside the screen-sized range, so they fit in i32.
+        (nx as i32, ny as i32)
     }
 
     fn set_pos(&mut self, i: usize, x: i32, y: i32) {
@@ -518,14 +530,12 @@ impl Compositor {
             match g {
                 Grab::Move { id, dx, dy } => {
                     if let Some(i) = self.index(id) {
-                        let w = self.windows[i].sw() as i64;
-                        let keep = w.min(CLOSE_W as i64);
-                        let nx = (self.ptr.0 as i64 - dx as i64)
-                            .clamp(keep - w, self.screen.w as i64 - keep)
-                            as i32;
-                        let ny = (self.ptr.1 as i64 - dy as i64)
-                            .clamp(0, self.screen.h as i64 - TITLE_H as i64)
-                            as i32;
+                        let sw = self.windows[i].sw();
+                        let (nx, ny) = self.clamp_pos(
+                            self.ptr.0 as i64 - dx as i64,
+                            self.ptr.1 as i64 - dy as i64,
+                            sw,
+                        );
                         self.set_pos(i, nx, ny);
                     }
                 }
@@ -657,6 +667,13 @@ impl Compositor {
         }
         gfx::cursor(fb, self.ptr.0, self.ptr.1);
     }
+}
+
+fn check_title(t: &str) -> Result<(), WmError> {
+    if t.len() > MAX_TITLE || t.chars().any(char::is_control) {
+        return Err(WmError::BadTitle);
+    }
+    Ok(())
 }
 
 fn check_size(w: u32, h: u32) -> Result<(), WmError> {

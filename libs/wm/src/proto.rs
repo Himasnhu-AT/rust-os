@@ -42,6 +42,8 @@ pub enum WmError {
     NoMemory = 6,
     /// Requested position would leave the window's title bar off screen.
     OffScreen = 7,
+    /// Title longer than `MAX_TITLE` or containing a control character.
+    BadTitle = 8,
 }
 
 impl WmError {
@@ -54,6 +56,7 @@ impl WmError {
             5 => WmError::TooManyWindows,
             6 => WmError::NoMemory,
             7 => WmError::OffScreen,
+            8 => WmError::BadTitle,
             _ => return Err(WireError::BadValue),
         })
     }
@@ -69,6 +72,7 @@ impl core::fmt::Display for WmError {
             WmError::TooManyWindows => "too many windows",
             WmError::NoMemory => "out of memory",
             WmError::OffScreen => "position leaves the title bar off screen",
+            WmError::BadTitle => "title too long or contains a control character",
         })
     }
 }

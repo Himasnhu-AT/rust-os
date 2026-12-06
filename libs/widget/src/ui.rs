@@ -299,16 +299,22 @@ impl Ui {
         }
     }
 
-    /// Draws every widget. Resets the canvas clip rectangle.
+    /// Draws every widget. Resets the canvas clip rectangle. All coordinate arithmetic saturates,
+    /// so widgets at extreme positions or sizes draw (clipped) instead of overflowing.
     pub fn draw<S: AsRef<[u32]> + AsMut<[u32]>>(&self, fb: &mut Canvas<S>) {
         let focus = self.focus.current();
+        let add = i32::saturating_add;
+        let cols_px = |c: usize| i32::try_from(c).unwrap_or(i32::MAX).saturating_mul(CHAR_W);
         for w in &self.widgets {
             let r = w.rect;
             if r.is_empty() {
                 continue;
             }
-            fb.set_clip(r.x, r.y, r.w as i32, r.h as i32);
-            let (rw, rh) = (r.w as i32, r.h as i32);
+            let (rw, rh) = (
+                i32::try_from(r.w).unwrap_or(i32::MAX),
+                i32::try_from(r.h).unwrap_or(i32::MAX),
+            );
+            fb.set_clip(r.x, r.y, rw, rh);
             let fg = if w.enabled {
                 rgb(0xee, 0xee, 0xee)
             } else {
@@ -319,16 +325,17 @@ impl Ui {
             } else {
                 rgb(0x20, 0x24, 0x28)
             };
+            let mid = add(r.y, (rh - 8) / 2);
             match &w.kind {
                 Kind::Label(s) => {
-                    fb.text(r.x, r.y + (rh - 8) / 2, s, fg, 1);
+                    fb.text(r.x, mid, s, fg, 1);
                 }
                 Kind::Button(s) => {
                     let down = self.pressed == Some(w.id);
                     fb.rect(r.x, r.y, rw, rh, ring);
                     fb.rect(
-                        r.x + 1,
-                        r.y + 1,
+                        add(r.x, 1),
+                        add(r.y, 1),
                         rw - 2,
                         rh - 2,
                         if down {
@@ -337,25 +344,38 @@ impl Ui {
                             rgb(0x44, 0x4b, 0x55)
                         },
                     );
-                    let tw = (s.chars().count() as i32).saturating_mul(CHAR_W);
-                    fb.text(r.x + (rw - tw) / 2, r.y + (rh - 8) / 2, s, fg, 1);
+                    let tw = cols_px(s.chars().count());
+                    fb.text(add(r.x, rw.saturating_sub(tw) / 2), mid, s, fg, 1);
                 }
                 Kind::Check { label, checked } => {
-                    let by = r.y + (rh - BOX) / 2;
+                    let by = add(r.y, (rh - BOX) / 2);
                     fb.rect(r.x, by, BOX, BOX, ring);
-                    fb.rect(r.x + 1, by + 1, BOX - 2, BOX - 2, rgb(0x18, 0x1b, 0x1f));
+                    fb.rect(
+                        add(r.x, 1),
+                        add(by, 1),
+                        BOX - 2,
+                        BOX - 2,
+                        rgb(0x18, 0x1b, 0x1f),
+                    );
                     if *checked {
-                        fb.rect(r.x + 3, by + 3, BOX - 6, BOX - 6, fg);
+                        fb.rect(add(r.x, 3), add(by, 3), BOX - 6, BOX - 6, fg);
                     }
-                    fb.text(r.x + BOX + 6, r.y + (rh - 8) / 2, label, fg, 1);
+                    fb.text(add(r.x, BOX + 6), mid, label, fg, 1);
                 }
                 Kind::Text(t) => {
                     fb.rect(r.x, r.y, rw, rh, ring);
-                    fb.rect(r.x + 1, r.y + 1, rw - 2, rh - 2, rgb(0x10, 0x12, 0x14));
+                    fb.rect(
+                        add(r.x, 1),
+                        add(r.y, 1),
+                        rw - 2,
+                        rh - 2,
+                        rgb(0x10, 0x12, 0x14),
+                    );
                     let cols = text_cols(&r);
-                    let ty = r.y + (rh - 8) / 2;
-                    let tx = r.x + PAD;
-                    let base = t.text()[..]
+                    let ty = mid;
+                    let tx = add(r.x, PAD);
+                    let base = t
+                        .text()
                         .char_indices()
                         .nth(t.scroll())
                         .map_or(t.text().len(), |(i, _)| i);
@@ -369,9 +389,9 @@ impl Ui {
                             .count()
                             .saturating_sub(t.scroll());
                         fb.rect(
-                            tx + ca as i32 * CHAR_W,
-                            ty - 1,
-                            (cb - ca) as i32 * CHAR_W,
+                            add(tx, cols_px(ca)),
+                            add(ty, -1),
+                            cols_px(cb - ca),
                             10,
                             rgb(0x2f, 0x5f, 0xa8),
                         );
@@ -380,8 +400,8 @@ impl Ui {
                     if focus == Some(w.id) {
                         let cc = t.cursor_char().saturating_sub(t.scroll());
                         fb.rect(
-                            tx + cc as i32 * CHAR_W,
-                            ty - 1,
+                            add(tx, cols_px(cc)),
+                            add(ty, -1),
                             1,
                             10,
                             rgb(0xff, 0xff, 0xff),

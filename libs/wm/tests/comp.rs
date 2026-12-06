@@ -53,10 +53,10 @@ fn window_size_limits() {
         assert_eq!(c.create(A, w, h, "t"), Err(WmError::BadSize), "{w}x{h}");
     }
     assert!(c.create(A, MAX_DIM, 1, "t").is_ok());
-    assert_eq!(c.create(A, 10, 10, "bad\ntitle"), Err(WmError::BadSize));
+    assert_eq!(c.create(A, 10, 10, "bad\ntitle"), Err(WmError::BadTitle));
     assert_eq!(
         c.create(A, 10, 10, &"x".repeat(MAX_TITLE + 1)),
-        Err(WmError::BadSize)
+        Err(WmError::BadTitle)
     );
 }
 
@@ -314,27 +314,17 @@ fn partial_repaint_equals_full_repaint() {
 
 #[test]
 fn headless_scene_checksum_is_stable() {
-    // A deterministic scene rendered to an in-memory framebuffer; the checksum pins the compositor
+    // The same scene the EL0 program wm-demo renders at boot; the checksum pins the compositor
     // output (layout, colours, text, cursor) so unintended rendering changes are caught.
-    let build = || {
-        let mut c = Compositor::new(128, 96).unwrap();
-        let a = c.create(A, 60, 40, "files").unwrap();
-        let b = c.create(B, 50, 30, "term").unwrap();
-        fill(&mut c, A, a, 0xe0e0e0);
-        fill(&mut c, B, b, 0x101010);
-        c.surface_mut(B, b).unwrap().text(2, 2, "ok", 0x00ff00, 1);
-        c.pointer(70, 50, 0);
-        let mut f = fb(&c);
-        c.render(&mut f).unwrap();
-        // Not a blank screen: both windows, their title bars and the cursor are drawn.
-        assert!(f.px.iter().filter(|p| **p != f.px[120]).count() > 3000);
-        fnv(&f)
-    };
-    let h = build();
-    assert_eq!(h, build());
-    assert_eq!(h, GOLDEN);
+    let fb = wm::scene::render_demo().unwrap();
+    let blank = fb.px[120];
+    assert!(
+        fb.px.iter().filter(|p| **p != blank).count() > 3000,
+        "scene is not blank"
+    );
+    assert_eq!(wm::scene::fnv1a(&fb), wm::scene::DEMO_CHECKSUM);
+    assert_eq!(wm::scene::demo_checksum(), wm::scene::DEMO_CHECKSUM);
 }
-const GOLDEN: u64 = 6735513625086745327;
 
 #[test]
 fn focus_follows_creation_clicks_and_closing() {
@@ -710,4 +700,126 @@ fn window_geometry_never_overflows_at_extremes() {
         c.window_at(MAX_SCREEN as i32 - 1, MAX_SCREEN as i32 - 1)
             .is_some()
     );
+}
+
+#[test]
+fn cascade_keeps_every_title_bar_reachable_on_a_small_screen() {
+    let mut c = Compositor::new(MIN_SCREEN, MIN_SCREEN).unwrap();
+    for n in 0..MAX_PER_CLIENT {
+        let id = c.create(A, 20, 10, "w").unwrap();
+        let f = c.window_info(id).unwrap().frame;
+        assert!(
+            f.y >= 0 && f.y <= MIN_SCREEN as i32 - TITLE_H as i32,
+            "window {n}: {f:?}"
+        );
+        assert!(
+            f.x as i64 <= MIN_SCREEN as i64 - 16 && f.right() >= 16,
+            "window {n}: {f:?}"
+        );
+        let (x, y) = (f.x, f.y);
+        assert_eq!(c.handle(A, &Request::Move { id, x, y }), Ok(Reply::Ok));
+    }
+    let mut d = Compositor::new(200, 100).unwrap();
+    for _ in 0..6 {
+        let id = d.create(A, 8, 8, "w").unwrap();
+        let f = d.window_info(id).unwrap().frame;
+        assert!(f.y <= 100 - TITLE_H as i32);
+        assert!(d.window_at(f.x, f.y).is_some());
+    }
+}
+
+#[test]
+fn shrinking_a_window_keeps_its_title_bar_reachable() {
+    let mut c = Compositor::new(200, 100).unwrap();
+    let a = c.create(A, 80, 40, "a").unwrap();
+    assert_eq!(
+        c.handle(
+            A,
+            &Request::Move {
+                id: a,
+                x: -64,
+                y: 0
+            }
+        ),
+        Ok(Reply::Ok)
+    );
+    assert_eq!(
+        c.handle(
+            A,
+            &Request::Resize {
+                id: a,
+                w: 10,
+                h: 10
+            }
+        ),
+        Ok(Reply::Ok)
+    );
+    let f = c.window_info(a).unwrap().frame;
+    assert!(f.right() >= 10, "{f:?}");
+    assert!(c.window_at(f.x, f.y).is_some());
+    // And a grow at the right edge does not push the origin off either.
+    assert_eq!(
+        c.handle(
+            A,
+            &Request::Move {
+                id: a,
+                x: 190,
+                y: 84
+            }
+        ),
+        Ok(Reply::Ok)
+    );
+    assert_eq!(
+        c.handle(
+            A,
+            &Request::Resize {
+                id: a,
+                w: 100,
+                h: 5
+            }
+        ),
+        Ok(Reply::Ok)
+    );
+    let f = c.window_info(a).unwrap().frame;
+    assert!(f.x <= 200 - 16 && f.y <= 100 - TITLE_H as i32, "{f:?}");
+}
+
+#[test]
+fn titles_are_validated_on_create_and_set_title() {
+    let mut c = Compositor::new(200, 100).unwrap();
+    assert_eq!(c.create(A, 8, 8, "a\nb"), Err(WmError::BadTitle));
+    assert_eq!(
+        c.create(A, 8, 8, &"x".repeat(MAX_TITLE + 1)),
+        Err(WmError::BadTitle)
+    );
+    let a = c.create(A, 8, 8, "ok").unwrap();
+    for t in ["a\0b", "\u{7f}", "\u{85}"] {
+        assert_eq!(
+            c.handle(A, &Request::SetTitle { id: a, title: t }),
+            Err(WmError::BadTitle)
+        );
+    }
+    let long = "y".repeat(MAX_TITLE + 1);
+    assert_eq!(
+        c.handle(
+            A,
+            &Request::SetTitle {
+                id: a,
+                title: &long
+            }
+        ),
+        Err(WmError::BadTitle)
+    );
+    assert_eq!(c.window_info(a).unwrap().title, "ok");
+    assert_eq!(
+        c.handle(
+            A,
+            &Request::SetTitle {
+                id: a,
+                title: "new"
+            }
+        ),
+        Ok(Reply::Ok)
+    );
+    assert_eq!(c.window_info(a).unwrap().title, "new");
 }

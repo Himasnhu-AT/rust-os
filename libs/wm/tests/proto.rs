@@ -91,6 +91,7 @@ fn round_trips() {
         Reply::Created { id: 8 },
         Reply::Err(WmError::NotOwner),
         Reply::Err(WmError::OffScreen),
+        Reply::Err(WmError::BadTitle),
     ] {
         let n = r.encode(&mut b).unwrap();
         assert_eq!(Reply::decode(&b[..n]), Ok(r));
@@ -289,7 +290,7 @@ fn keys_flags_and_enums_are_validated() {
         Err(WireError::BadFlag)
     );
     assert_eq!(Reply::decode(&[0x82, 0]), Err(WireError::BadValue));
-    assert_eq!(Reply::decode(&[0x82, 8]), Err(WireError::BadValue));
+    assert_eq!(Reply::decode(&[0x82, 9]), Err(WireError::BadValue));
 }
 
 #[test]

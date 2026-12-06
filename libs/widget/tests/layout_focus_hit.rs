@@ -266,3 +266,19 @@ fn hit_test_topmost_clip_and_disabled() {
     }];
     assert_eq!(hit_test(&far, i32::MAX, i32::MAX), Some(9));
 }
+
+#[test]
+fn huge_padding_near_the_coordinate_limit_stays_representable() {
+    let area = Rect::new(i32::MAX - 5, i32::MAX - 5, 100, 100);
+    for pad in [0, 1, 5, 6, 1000, u32::MAX] {
+        for axis in [Axis::Row, Axis::Column] {
+            for r in linear(area, axis, &[it(3, 1), it(3, 0)], 1, pad) {
+                assert!(r.right() <= i32::MAX as i64 && r.bottom() <= i32::MAX as i64);
+                assert!(
+                    r.x >= area.x && r.y >= area.y,
+                    "origin must not wrap: {r:?}"
+                );
+            }
+        }
+    }
+}

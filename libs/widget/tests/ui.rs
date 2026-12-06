@@ -334,3 +334,56 @@ fn drawing_stays_inside_widget_rects() {
     }
     assert!(changed > 200);
 }
+
+#[test]
+fn drawing_at_extreme_coordinates_does_not_overflow() {
+    let mut u = Ui::new();
+    let far = |id, kind| Widget {
+        id,
+        rect: Rect::new(i32::MAX - 3, i32::MAX - 3, u32::MAX, u32::MAX),
+        kind,
+        enabled: true,
+    };
+    let near_min = |id, kind| Widget {
+        id,
+        rect: Rect::new(i32::MIN, i32::MIN, u32::MAX, u32::MAX),
+        kind,
+        enabled: true,
+    };
+    let mut t = TextInput::new(32);
+    t.set_text("abcdef").unwrap();
+    t.select_all();
+    u.add(far(
+        1,
+        Kind::Check {
+            label: "far".into(),
+            checked: true,
+        },
+    ))
+    .unwrap();
+    u.add(far(2, Kind::Text(t.clone()))).unwrap();
+    u.add(far(3, Kind::Button("far".into()))).unwrap();
+    u.add(far(4, Kind::Label("far".into()))).unwrap();
+    u.add(near_min(
+        5,
+        Kind::Check {
+            label: "min".into(),
+            checked: true,
+        },
+    ))
+    .unwrap();
+    u.add(near_min(6, Kind::Text(t))).unwrap();
+    u.add(near_min(7, Kind::Button("min".into()))).unwrap();
+    u.add(Widget {
+        id: 8,
+        rect: Rect::new(0, 0, 0x8000_0000, 0x8000_0000),
+        kind: Kind::Button("half".into()),
+        enabled: true,
+    })
+    .unwrap();
+    u.set_focus(2).unwrap();
+    let mut fb = Canvas::new(40, 40, 0);
+    u.draw(&mut fb);
+    u.set_focus(6).unwrap();
+    u.draw(&mut fb);
+}

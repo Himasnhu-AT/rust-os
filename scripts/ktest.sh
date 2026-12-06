@@ -58,6 +58,8 @@ echo "$out" | grep -q "vfsd: serving"
 echo "$out" | grep -q "vfs-client: file API OK"
 echo "$out" | grep -q "vfs-client2: isolated session OK"
 echo "$out" | grep -q "vfs-demo: file service OK"
+# headless compositor scene rendered on aarch64 through wm + gfx; the checksum is the one the host tests pin
+echo "$out" | grep -q "wm-demo: compositor scene checksum 5d7959f4ab195aef OK"
 # scripted shell session (sh-demo stores userland/sh/session.sh as /test.sh, sh runs it): every line is an
 # exact, whole-line match; the pids and tick counts in the ps lines are matched as numbers
 # the serial console ends lines with CR LF; printf (not echo) keeps backslashes in the output intact

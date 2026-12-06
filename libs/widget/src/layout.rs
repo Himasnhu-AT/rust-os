@@ -31,7 +31,8 @@ pub fn linear(area: Rect, axis: Axis, items: &[Item], gap: u32, pad: u32) -> Vec
     let right = area.right().min(i32::MAX as i64);
     let bottom = area.bottom().min(i32::MAX as i64);
     // Padding larger than the area leaves an empty inner box at the padded origin.
-    let (il, it) = (left + pad as i64, top + pad as i64);
+    let max = i32::MAX as i64;
+    let (il, it) = ((left + pad as i64).min(max), (top + pad as i64).min(max));
     let (ir, ib) = ((right - pad as i64).max(il), (bottom - pad as i64).max(it));
     let (mstart, mend, cstart, cend) = match axis {
         Axis::Row => (il, ir, it, ib),

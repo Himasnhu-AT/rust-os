@@ -10,6 +10,7 @@ extern crate alloc;
 pub mod comp;
 pub mod geom;
 pub mod proto;
+pub mod scene;
 
 pub use comp::{ClientId, Compositor, Part, WindowId, WindowInfo};
 pub use geom::{Rect, Region};

@@ -59,6 +59,7 @@ fn main() {
         "vfsd",
         "sh",
         "sh-demo",
+        "wmdemo",
         "vfs-demo",
         "vfs-client",
         "vfs-client2",
