@@ -109,7 +109,7 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 | Edge case | Status |
 |---|---|
 | Pipelines, redirects, globbing, quoting, `$(( ))` | T (fsh tests) |
-| Invalid numeric option values are errors, not silent defaults | T for `head`, `tail`, `grep -A/-B/-C`, `find`, `mkdir -m`, `tree -L`, `fold`, `expand`; P for `awk` NR tests, `sed` ranges, `xxd -l`, `history`, `expr`, `printf` |
+| Invalid numeric option values are errors, not silent defaults | T for `head`, `tail`, `grep -A/-B/-C`, `find`, `mkdir -m`, `tree -L`, `fold`, `expand`, `awk` NR tests, `sed` addresses, `xxd -l`, `history`, `expr substr`, `printf` (bash-style: error plus non-zero status), `sort -k`, `cut` lists, `grep -m`, `cal`, `xargs -n`, `find -type`, `exit` |
 | Filesystem layout follows FHS (`/bin /etc /home /tmp /var /dev /proc`) per Linux From Scratch ch. 7-8 | P |
 | Utilities run as userland programs, not inside the kernel (#14, #18) | P |
 

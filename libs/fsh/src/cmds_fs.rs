@@ -1442,7 +1442,19 @@ fn find(sh: &mut Shell, host: &mut dyn Host, argv: &[String], io: &mut Io) -> i3
                     return 1;
                 }
             },
-            "-type" => Pred::Type(arg(&mut i).and_then(|v| v.chars().next()).unwrap_or('f')),
+            "-type" => match arg(&mut i) {
+                Some(v) if matches!(v.as_str(), "f" | "d" | "l") => {
+                    Pred::Type(v.chars().next().unwrap_or('f'))
+                }
+                Some(v) => {
+                    io.error("find", &format!("unknown argument to -type: '{v}'"));
+                    return 1;
+                }
+                None => {
+                    io.error("find", &format!("missing argument to '{a}'"));
+                    return 1;
+                }
+            },
             "-empty" => Pred::Empty,
             "-perm" => {
                 let Some(m) = arg(&mut i).and_then(|v| u16::from_str_radix(&v, 8).ok()) else {

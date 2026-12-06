@@ -311,17 +311,28 @@ fn sort(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 
     let (ins, st) = read_inputs(sh, io, "sort", &o.pos);
     let mut lines: Vec<String> = ins.iter().flat_map(|(_, d)| lines_of(d)).collect();
     let sep: Option<char> = o.val('t').and_then(|t| t.chars().next());
-    let key_spec = o.val('k').map(|k| {
-        let k = k.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-        let (a, b) = k.split_once(',').unwrap_or((k, ""));
-        (
-            a.split('.')
-                .next()
-                .and_then(|x| x.parse::<usize>().ok())
-                .unwrap_or(1),
-            b.split('.').next().and_then(|x| x.parse::<usize>().ok()),
-        )
-    });
+    let key_spec = match o.val('k') {
+        None => None,
+        Some(spec) => {
+            let k = spec.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+            let field = |s: &str| match s.split('.').next().unwrap_or("").parse::<usize>() {
+                Ok(0) => Err("field number is zero: invalid field specification".to_string()),
+                Ok(n) => Ok(n),
+                Err(_) => Err(format!("invalid number at field start: '{spec}'")),
+            };
+            let parsed = match k.split_once(',') {
+                Some((a, b)) => field(a).and_then(|a| Ok((a, Some(field(b)?)))),
+                None => field(k).map(|a| (a, None)),
+            };
+            match parsed {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    io.error("sort", &e);
+                    return 2;
+                }
+            }
+        }
+    };
     let key = |l: &str| -> String {
         match key_spec {
             None => l.to_string(),
@@ -433,17 +444,25 @@ fn uniq(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 
     st
 }
 
-fn parse_list(spec: &str) -> Vec<(usize, usize)> {
+fn parse_list(spec: &str) -> Result<Vec<(usize, usize)>, String> {
+    let bad = || format!("invalid byte, character or field list: '{spec}'");
+    let num = |s: &str| match s.parse::<usize>() {
+        Ok(0) => Err("fields and positions are numbered from 1".to_string()),
+        Ok(n) => Ok(n),
+        Err(_) => Err(bad()),
+    };
     spec.split(',')
-        .filter_map(|p| {
+        .map(|p| {
             let (a, b) = p.split_once('-').unwrap_or((p, p));
-            let a = if a.is_empty() { 1 } else { a.parse().ok()? };
-            let b = if b.is_empty() {
-                usize::MAX
-            } else {
-                b.parse().ok()?
-            };
-            Some((a, b))
+            if p.is_empty() || (a.is_empty() && b.is_empty()) {
+                return Err(bad());
+            }
+            let a = if a.is_empty() { 1 } else { num(a)? };
+            let b = if b.is_empty() { usize::MAX } else { num(b)? };
+            if a > b {
+                return Err("invalid decreasing range".to_string());
+            }
+            Ok((a, b))
         })
         .collect()
 }
@@ -458,7 +477,13 @@ fn cut(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 {
         );
         return 1;
     };
-    let ranges = parse_list(spec);
+    let ranges = match parse_list(spec) {
+        Ok(r) => r,
+        Err(e) => {
+            io.error("cut", &e);
+            return 1;
+        }
+    };
     let pick = |i: usize| ranges.iter().any(|&(a, b)| i >= a && i <= b);
     let (ins, st) = read_inputs(sh, io, "cut", &o.pos);
     let delim = o.val('d').and_then(|d| d.chars().next()).unwrap_or('\t');
@@ -676,7 +701,16 @@ fn grep(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 
     };
     let after = numopt!(io, argv, o, 'A', numopt!(io, argv, o, 'C', 0));
     let before = numopt!(io, argv, o, 'B', numopt!(io, argv, o, 'C', 0));
-    let maxc = o.val('m').and_then(|m| m.parse::<usize>().ok());
+    let maxc = match o.val('m') {
+        None => None,
+        Some(m) => match m.parse::<usize>() {
+            Ok(n) => Some(n),
+            Err(_) => {
+                io.error(&argv[0], &format!("invalid max count: '{m}'"));
+                return 2;
+            }
+        },
+    };
     // gather inputs (recursive directory walk with -r)
     let recursive = o.has('r') || o.has('R');
     let mut files: Vec<String> = pos.clone();
@@ -878,18 +912,28 @@ fn sed(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 {
                     i += 1;
                 }
                 let t: String = cs[st..i].iter().collect();
-                addr = match t.split_once(',') {
-                    Some((a, b)) => Addr::Range(
-                        a.parse().unwrap_or(1),
-                        if b == "$" {
-                            usize::MAX
-                        } else {
-                            b.parse().unwrap_or(usize::MAX)
-                        },
-                    ),
-                    None if t == "$" => Addr::Last,
-                    None => Addr::Line(t.parse().unwrap_or(1)),
+                let line_no = |s: &str| -> Result<usize, String> {
+                    match s.parse::<usize>() {
+                        Ok(0) => Err("invalid usage of line address 0".into()),
+                        Ok(n) => Ok(n),
+                        Err(_) => Err(format!("invalid line address '{s}' in '{t}'")),
+                    }
                 };
+                let parsed = match t.split_once(',') {
+                    Some((a, b)) => line_no(a).and_then(|a| {
+                        let b = if b == "$" { Ok(usize::MAX) } else { line_no(b) }?;
+                        Ok(Addr::Range(a, b))
+                    }),
+                    None if t == "$" => Ok(Addr::Last),
+                    None => line_no(&t).map(Addr::Line),
+                };
+                match parsed {
+                    Ok(a) => addr = a,
+                    Err(e) => {
+                        io.error("sed", &e);
+                        return 1;
+                    }
+                }
             }
             let Some(&c) = cs.get(i) else {
                 io.error("sed", "missing command");
@@ -1088,10 +1132,51 @@ fn awk(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 {
         vec![]
     };
     let re = if pattern.starts_with('/') && pattern.ends_with('/') && pattern.len() > 1 {
-        Regex::new(&pattern[1..pattern.len() - 1], false).ok()
+        match Regex::new(&pattern[1..pattern.len() - 1], false) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                io.error("awk", &format!("invalid regex in pattern '{pattern}': {e}"));
+                return 1;
+            }
+        }
     } else {
         None
     };
+    // Numeric record-number patterns: (operator, operand). Anything else is rejected
+    // instead of silently matching every line.
+    let mut nr_pat: Option<(char, usize)> = None;
+    if re.is_none() && !pattern.is_empty() && !is_begin && !is_end {
+        let (op, num) = if let Some(n) = pattern.strip_prefix("NR==") {
+            ('=', n)
+        } else if let Some(n) = pattern.strip_prefix("NR>") {
+            ('>', n)
+        } else if let Some(n) = pattern.strip_prefix("NR<") {
+            ('<', n)
+        } else {
+            io.error("awk", &format!("unsupported pattern '{pattern}'"));
+            return 1;
+        };
+        match num.trim().parse::<usize>() {
+            Ok(n) => nr_pat = Some((op, n)),
+            Err(_) => {
+                io.error(
+                    "awk",
+                    &format!("invalid number '{}' in pattern '{pattern}'", num.trim()),
+                );
+                return 1;
+            }
+        }
+    }
+    for it in &items {
+        let it = it.trim();
+        if let Some(n) = it.strip_prefix('$')
+            && n != "NF"
+            && (n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()))
+        {
+            io.error("awk", &format!("unsupported field expression '{it}'"));
+            return 1;
+        }
+    }
     let (ins, st) = read_inputs(sh, io, "awk", &pos);
     let mut nr = 0usize;
     let mut last_fields: Vec<String> = Vec::new();
@@ -1144,18 +1229,15 @@ fn awk(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 {
             if is_end {
                 continue;
             }
-            let ok = if pattern.is_empty() {
-                true
-            } else if let Some(r) = &re {
+            let ok = if let Some(r) = &re {
                 r.is_match(&l)
-            } else if let Some(n) = pattern.strip_prefix("NR==") {
-                n.trim().parse() == Ok(nr)
-            } else if let Some(n) = pattern.strip_prefix("NR>") {
-                nr > n.trim().parse().unwrap_or(0)
-            } else if let Some(n) = pattern.strip_prefix("NR<") {
-                nr < n.trim().parse().unwrap_or(usize::MAX)
             } else {
-                true
+                match nr_pat {
+                    Some(('=', n)) => nr == n,
+                    Some(('>', n)) => nr > n,
+                    Some(('<', n)) => nr < n,
+                    _ => true,
+                }
             };
             if ok {
                 io.line(&render(&items, &l, &fields, nr));
@@ -1405,6 +1487,7 @@ fn printf(_sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i
         return 1;
     };
     let args = &argv[2..];
+    let mut pst = 0;
     let mut ai = 0;
     let (fmt_u, _) = unescape(fmt, false);
     let fc: Vec<char> = fmt_u.chars().collect();
@@ -1454,6 +1537,29 @@ fn printf(_sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i
             i += 1;
             let arg = args.get(ai).map(String::as_str);
             ai += 1;
+            // Numeric conversions: a non-numeric argument is reported and the conversion
+            // prints 0 with a non-zero final status, like bash. A missing argument is 0.
+            let mut iv: i64 = 0;
+            let mut fv: f64 = 0.0;
+            if let Some(a) = arg {
+                if matches!(conv, 'd' | 'i' | 'u' | 'x' | 'X' | 'o') {
+                    match parse_printf_int(a) {
+                        Ok(v) => iv = v,
+                        Err(e) => {
+                            io.error("printf", &e);
+                            pst = 1;
+                        }
+                    }
+                } else if matches!(conv, 'f' | 'F') {
+                    match parse_printf_float(a) {
+                        Ok(v) => fv = v,
+                        Err(e) => {
+                            io.error("printf", &e);
+                            pst = 1;
+                        }
+                    }
+                }
+            }
             let body = match conv {
                 's' => {
                     let s = arg.unwrap_or("");
@@ -1468,8 +1574,8 @@ fn printf(_sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i
                     .map(|c| c.to_string())
                     .unwrap_or_default(),
                 'd' | 'i' => {
-                    let v: i64 = arg.and_then(|s| s.parse().ok()).unwrap_or(0);
-                    let s = v.abs().to_string();
+                    let v = iv;
+                    let s = v.unsigned_abs().to_string();
                     let sign = if v < 0 {
                         "-"
                     } else if plus {
@@ -1485,18 +1591,11 @@ fn printf(_sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i
                         format!("{sign}{s}")
                     }
                 }
-                'u' => arg
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0)
-                    .to_string(),
-                'x' => format!("{:x}", arg.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0)),
-                'X' => format!("{:X}", arg.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0)),
-                'o' => format!("{:o}", arg.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0)),
-                'f' | 'F' => format!(
-                    "{:.*}",
-                    prec.unwrap_or(6),
-                    arg.and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0)
-                ),
+                'u' => (iv as u64).to_string(),
+                'x' => format!("{iv:x}"),
+                'X' => format!("{iv:X}"),
+                'o' => format!("{iv:o}"),
+                'f' | 'F' => format!("{:.*}", prec.unwrap_or(6), fv),
                 other => {
                     io.error(
                         "printf",
@@ -1524,7 +1623,50 @@ fn printf(_sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i
         }
     }
     io.put(&out);
-    0
+    pst
+}
+
+/// Parses a printf integer argument the way bash does: decimal, 0x hex, leading-0 octal,
+/// optional sign, or a quote-prefixed character constant ('A gives 65).
+fn parse_printf_int(s: &str) -> Result<i64, String> {
+    let bad = || format!("{s}: invalid number");
+    if s.is_empty() {
+        return Ok(0);
+    }
+    if let Some(c) = s.strip_prefix(['\'', '"']) {
+        return c.chars().next().map(|c| c as i64).ok_or_else(bad);
+    }
+    let (neg, body) = match s.as_bytes()[0] {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let (radix, digits) =
+        if let Some(h) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+            (16, h)
+        } else if body.len() > 1 && body.starts_with('0') {
+            (8, &body[1..])
+        } else {
+            (10, body)
+        };
+    if digits.is_empty() || !digits.bytes().all(|b| (b as char).is_digit(radix)) {
+        return Err(bad());
+    }
+    let range = || format!("{s}: Numerical result out of range");
+    let mag = u64::from_str_radix(digits, radix).map_err(|_| range())?;
+    if neg {
+        0i64.checked_sub_unsigned(mag)
+    } else {
+        i64::try_from(mag).ok()
+    }
+    .ok_or_else(range)
+}
+
+fn parse_printf_float(s: &str) -> Result<f64, String> {
+    if s.is_empty() {
+        return Ok(0.0);
+    }
+    s.parse::<f64>().map_err(|_| format!("{s}: invalid number"))
 }
 
 fn yes(_sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 {
@@ -1780,6 +1922,16 @@ fn comm(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 
 fn xxd(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 {
     let canonical = argv[0] == "hexdump";
     let o = opts!(io, &argv[0], &argv[1..], "lc", "pCb");
+    let limit = match o.val('l') {
+        None => usize::MAX,
+        Some(l) => match l.parse::<usize>() {
+            Ok(v) => v,
+            Err(_) => {
+                io.error(&argv[0], &format!("invalid length: '{l}'"));
+                return 2;
+            }
+        },
+    };
     let (ins, st) = read_inputs(sh, io, &argv[0], &o.pos);
     for (_, d) in ins {
         if o.has('p') {
@@ -1789,10 +1941,6 @@ fn xxd(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 {
             }
             continue;
         }
-        let limit = o
-            .val('l')
-            .and_then(|l| l.parse().ok())
-            .unwrap_or(usize::MAX);
         for (n, chunk) in d.chunks(16).enumerate() {
             if n * 16 >= limit {
                 break;

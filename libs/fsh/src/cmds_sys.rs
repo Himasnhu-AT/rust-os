@@ -221,7 +221,20 @@ fn date(sh: &mut Shell, host: &mut dyn Host, argv: &[String], io: &mut Io) -> i3
 
 fn cal(_sh: &mut Shell, host: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 {
     let now = datetime(host.unix_time());
-    let nums: Vec<i64> = argv[1..].iter().filter_map(|a| a.parse().ok()).collect();
+    let mut nums: Vec<i64> = Vec::new();
+    for a in &argv[1..] {
+        match a.parse::<i64>() {
+            Ok(v) => nums.push(v),
+            Err(_) => {
+                io.error("cal", &format!("illegal numeric value: '{a}'"));
+                return 1;
+            }
+        }
+    }
+    if nums.len() > 2 {
+        io.error("cal", "too many arguments");
+        return 1;
+    }
     let (month, year) = match nums.len() {
         0 => (now.month, now.year),
         1 => (now.month, nums[0]),
@@ -663,10 +676,16 @@ fn history(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i
         sh.history.clear();
         return 0;
     }
-    let n = argv
-        .get(1)
-        .and_then(|a| a.parse::<usize>().ok())
-        .unwrap_or(usize::MAX);
+    let n = match argv.get(1) {
+        None => usize::MAX,
+        Some(a) => match a.parse::<usize>() {
+            Ok(n) => n,
+            Err(_) => {
+                io.error("history", &format!("{a}: numeric argument required"));
+                return 1;
+            }
+        },
+    };
     let start = sh.history.len().saturating_sub(n);
     for (i, l) in sh.history.iter().enumerate().skip(start) {
         io.line(&format!("{:>5}  {l}", i + 1));
@@ -679,11 +698,18 @@ fn clear(sh: &mut Shell, _h: &mut dyn Host, _a: &[String], _io: &mut Io) -> i32 
     0
 }
 
-fn exit(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], _io: &mut Io) -> i32 {
-    let code = argv
-        .get(1)
-        .and_then(|a| a.parse().ok())
-        .unwrap_or(sh.status);
+fn exit(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 {
+    let code = match argv.get(1) {
+        None => sh.status,
+        Some(a) => match a.parse::<i32>() {
+            Ok(c) => c,
+            Err(_) => {
+                // bash reports the error and still exits, with status 2.
+                io.error("exit", &format!("{a}: numeric argument required"));
+                2
+            }
+        },
+    };
     sh.exit = Some(code);
     code
 }
@@ -998,11 +1024,16 @@ fn xargs(sh: &mut Shell, host: &mut dyn Host, argv: &[String], io: &mut Io) -> i
             .map(|it| cmd.iter().map(|c| c.replace(rep, it)).collect())
             .collect()
     } else {
-        let n = o
-            .val('n')
-            .and_then(|n| n.parse::<usize>().ok())
-            .unwrap_or(items.len())
-            .max(1);
+        let n = match o.val('n') {
+            None => items.len(),
+            Some(v) => match v.parse::<usize>() {
+                Ok(n) if n > 0 => n,
+                _ => {
+                    io.error("xargs", &format!("invalid number for -n option: '{v}'"));
+                    return 1;
+                }
+            },
+        };
         items
             .chunks(n)
             .map(|ch| cmd.iter().cloned().chain(ch.iter().cloned()).collect())
@@ -1124,12 +1155,20 @@ fn expr(_sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32
         return 0;
     }
     if argv[1] == "substr" && argv.len() == 5 {
-        let (s, p, l): (Vec<char>, usize, usize) = (
-            argv[2].chars().collect(),
-            argv[3].parse().unwrap_or(1),
-            argv[4].parse().unwrap_or(0),
-        );
-        let out: String = s.iter().skip(p.saturating_sub(1)).take(l).collect();
+        let (Ok(p), Ok(l)) = (argv[3].parse::<i64>(), argv[4].parse::<i64>()) else {
+            io.error("expr", "non-integer argument");
+            return 2;
+        };
+        // Like GNU expr: a position or length below 1 selects nothing.
+        let out: String = if p < 1 || l < 1 {
+            String::new()
+        } else {
+            argv[2]
+                .chars()
+                .skip((p - 1) as usize)
+                .take(l as usize)
+                .collect()
+        };
         io.line(&out);
         return if out.is_empty() { 1 } else { 0 };
     }
