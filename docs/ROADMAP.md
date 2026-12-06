@@ -141,7 +141,12 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 | Pipelines, redirects, globbing, quoting, `$(( ))` | T (fsh tests) |
 | Invalid numeric option values are errors, not silent defaults | T for `head`, `tail`, `grep -A/-B/-C`, `find`, `mkdir -m`, `tree -L`, `fold`, `expand`, `awk` NR tests, `sed` addresses, `xxd -l`, `history`, `expr substr`, `printf` (bash-style: error plus non-zero status), `sort -k`, `cut` lists, `grep -m`, `cal`, `xargs -n`, `find -type`, `exit` |
 | Filesystem layout follows FHS (`/bin /etc /home /tmp /var /dev /proc`) per Linux From Scratch ch. 7-8 | P |
-| Utilities run as userland programs, not inside the kernel (#14, #18) | P |
+| Shell and utilities run in EL0 over the file service (#14, #18): `userland/sh` is a single EL0 program; the utilities (`echo cat ls cp mv rm mkdir rmdir touch pwd cd stat wc head tail grep ps kill run bg wait sleep uptime sh`) are its built-ins, not separate binaries (spawn passes no arguments and the kernel has no fds, so a program per utility cannot receive its operands or a file-service session). Logic lives in the host-tested `libs/ush` over a small `Sys` trait | T for the logic against the real file-server state machine (`libs/ush/tests`, 18 tests: errors, rm -r guards, cp/mv onto itself and into directories, > vs >>, empty files, files larger than the transfer buffer, MAX_PATH names, `$?`, connectors, pipe overflow, script nesting); T at boot (ktest runs a scripted session through vfsd and checks exact output lines); the in-kernel Terminal still runs the old `fsh`, not this shell: P |
+| Pipes: stages run one after another, each stage's stdout is collected in memory (64 KiB limit, overflow is an error that names the limit) and becomes the next stage's stdin; they are not concurrent and nothing streams, there is no kernel pipe object | T (host + boot) for this buffered model; real concurrent pipes need kernel support P |
+| Redirects `<` `>` `>>` are real file-service opens (O_READ, O_TRUNC, O_APPEND); every output redirect creates its file even if a later one wins; `2>`, `2>&1`, `>&2`, `&`, `$(..)`, `$VAR`, wildcards and backticks are syntax errors, not approximated (`fsh::parse::parse_strict`; the lenient parser the Terminal uses is unchanged) | T |
+| Interactive input: there is no console-read system call, so the shell runs a script (`/test.sh`, written by `sh-demo`) and cannot read a command line | P |
+| `ps` through a real system call (`SYS_PS`, fixed 32-byte records shared via `libs/psinfo`; a buffer that is too small is ERANGE and nothing is written; overlong names are flagged, not silently cut) | T (psinfo codec incl. hostile records; ptrcheck sends hostile pointers and sizes to the call at boot) |
+| `kill` only works on processes the shell started (kernel rule); other pids give an explicit "not a child of this shell"; programs started with `run`/`bg` take no arguments and write straight to the console | T (host mock + boot: `bg spin`, `kill $!`, `wait $!` gives 137) |
 
 ### M8 Users & login — LFS userland conventions, OSTEP ch. 53 (security intro) as background
 | Edge case | Status |
@@ -185,5 +190,7 @@ See DEPENDENCIES.md. Pure-Rust, `no_std`, minimal. No `-sys` crates, no libc, no
 
 ## Status notes
 
+Completed tasks (closed via PR): #6 frame allocator, #9 exception vectors + fault reporting, #10 GICv3 + timer tick, #19 virtio-input, #20 virtio-gpu.
+Partly done (kept open): #3 (identity map with W^X; higher-half still to do), #4 (heap and guard pages done), #14/#18 (an EL0 shell with built-in utilities over the file service now exists and is boot-tested; it has no interactive input, no concurrent pipes and no wildcards, and the Terminal still uses the in-kernel `fsh`), #21 (done: canvas + font are the host-tested `gfx` crate).
 Completed tasks (closed via PR): #3 higher-half kernel with W^X (see the M2 table for what is still P), #6 frame allocator, #9 exception vectors + fault reporting, #10 GICv3 + timer tick, #19 virtio-input, #20 virtio-gpu.
 Partly done (kept open): #4 (heap and guard pages done), #14/#18 (shell and utils run in-kernel as the `fsh` crate; userspace port comes with M4/M5), #21 (done: canvas + font are the host-tested `gfx` crate).

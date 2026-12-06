@@ -21,6 +21,7 @@ pub const SYS_SPAWN: u64 = 13;
 pub const SYS_WAIT: u64 = 14;
 pub const SYS_SLEEP: u64 = 15;
 pub const SYS_KILL: u64 = 16;
+pub const SYS_PS: u64 = 17;
 
 pub const R_SEND: u64 = 1;
 pub const R_RECV: u64 = 2;
@@ -102,7 +103,11 @@ pub fn send(ep: u64, msg: &[u8], xfer: u64) -> i64 {
 
 /// Like send, but gives up with ETIMEDOUT after timeout_ms.
 pub fn send_timeout(ep: u64, msg: &[u8], xfer: u64, timeout_ms: u64) -> i64 {
-    syscall5(SYS_SEND, [ep, msg.as_ptr() as u64, msg.len() as u64, xfer, timeout_ms]).0
+    syscall5(
+        SYS_SEND,
+        [ep, msg.as_ptr() as u64, msg.len() as u64, xfer, timeout_ms],
+    )
+    .0
 }
 
 /// Receives a message into buf (at least 256 bytes): returns (length or negative error, received
@@ -145,6 +150,12 @@ pub fn sleep_ms(ms: u64) {
 /// Kills a process this one spawned.
 pub fn kill(pid: i64) -> i64 {
     syscall(SYS_KILL, pid as u64, 0, 0)
+}
+
+/// Fills buf with one psinfo record per user process; returns how many, or a negative error
+/// (ERANGE if buf cannot hold them all: nothing is written then).
+pub fn ps(buf: &mut [u8]) -> i64 {
+    syscall(SYS_PS, buf.as_mut_ptr() as u64, buf.len() as u64, 0)
 }
 
 /// Tells the supervisor (handle 0, a send-only endpoint passed by init) that this service is ready.

@@ -21,6 +21,7 @@ pub const SYS_SPAWN: u64 = 13;
 pub const SYS_WAIT: u64 = 14;
 pub const SYS_SLEEP: u64 = 15;
 pub const SYS_KILL: u64 = 16;
+pub const SYS_PS: u64 = 17;
 
 pub const ENOSYS: u64 = (-38i64) as u64;
 pub const EFAULT: u64 = (-14i64) as u64;
@@ -52,6 +53,7 @@ const EINTR: u64 = (-4i64) as u64;
 const ECHILD: u64 = (-10i64) as u64;
 const ETIMEDOUT: u64 = (-110i64) as u64;
 const ESRCH: u64 = (-3i64) as u64;
+const ERANGE: u64 = (-34i64) as u64;
 
 /// Longest time a process may sleep or wait in one call.
 const MAX_TIMEOUT_MS: u64 = 60_000;
@@ -328,6 +330,36 @@ fn dispatch(f: &mut Frame) {
             } else {
                 ESRCH
             }
+        }
+        SYS_PS => {
+            // a0 = buffer, a1 = its size in bytes. Writes one psinfo record per user process and
+            // returns how many; a buffer that cannot hold them all is an error (nothing is written).
+            let procs = sched::user_snapshot();
+            let need = procs.len() * psinfo::RECORD_SIZE;
+            if a1 < need as u64 {
+                return f.x[0] = ERANGE;
+            }
+            let mut out = alloc::vec![0u8; need];
+            for (rec, (id, name, state, ticks)) in
+                out.chunks_exact_mut(psinfo::RECORD_SIZE).zip(&procs)
+            {
+                let st = match state {
+                    sched::State::Running => psinfo::STATE_RUNNING,
+                    sched::State::Sleeping(_) => psinfo::STATE_SLEEPING,
+                    sched::State::Blocked => psinfo::STATE_BLOCKED,
+                    sched::State::Ready | sched::State::Dead => psinfo::STATE_READY,
+                };
+                if psinfo::PsEntry::new(500 + *id as u64, st, *ticks, name)
+                    .encode(rec)
+                    .is_err()
+                {
+                    return f.x[0] = EINVAL;
+                }
+            }
+            if !user_write(a0, &out) {
+                return f.x[0] = EFAULT;
+            }
+            procs.len() as u64
         }
         _ => ENOSYS,
     };

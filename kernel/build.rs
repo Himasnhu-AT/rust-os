@@ -57,6 +57,8 @@ fn main() {
         "spin",
         "timeouts",
         "vfsd",
+        "sh",
+        "sh-demo",
         "vfs-demo",
         "vfs-client",
         "vfs-client2",

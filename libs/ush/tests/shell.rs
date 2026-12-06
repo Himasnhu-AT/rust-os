@@ -1,0 +1,699 @@
+//! Host tests of the shell and utilities against the real file-service state machine.
+use fsproto::wire::*;
+use fsserver::Server;
+use psinfo::PsEntry;
+use ush::{ECHILD, ESRCH, Res, Shell, Sys};
+
+struct TestSys {
+    server: Server,
+    buf: Vec<u8>,
+    slot: usize,
+    console: Vec<u8>,
+    next_pid: u64,
+    alive: Vec<(u64, String)>,
+    exited: std::collections::VecDeque<(u64, i64)>,
+    slept: Vec<u64>,
+    /// read errors injected after this many successful reads (None = never)
+    fail_write_after: Option<usize>,
+}
+
+impl TestSys {
+    fn new() -> TestSys {
+        let mut server = Server::new(1 << 20);
+        let slot = server.open_session(1, perm::Cred::ROOT).unwrap();
+        TestSys {
+            server,
+            buf: vec![0; BUF_SIZE],
+            slot,
+            console: Vec::new(),
+            next_pid: 501,
+            alive: Vec::new(),
+            exited: Default::default(),
+            slept: Vec::new(),
+            fail_write_after: None,
+        }
+    }
+
+    fn call(&mut self, req: Request<'_>) -> Res<Reply> {
+        let r = self.server.handle(self.slot, req, &mut self.buf);
+        if r.status < 0 { Err(r.status) } else { Ok(r) }
+    }
+}
+
+impl Sys for TestSys {
+    type File = u32;
+    fn open(&mut self, path: &str, flags: u32) -> Res<u32> {
+        Ok(self.call(Request::Open { flags, path })?.a as u32)
+    }
+    fn read(&mut self, f: &u32, off: u64, out: &mut [u8]) -> Res<usize> {
+        let mut done = 0;
+        while done < out.len() {
+            let want = (out.len() - done).min(BUF_SIZE);
+            let r = self.call(Request::Read {
+                handle: *f,
+                offset: off + done as u64,
+                len: want as u32,
+            })?;
+            let n = r.a as usize;
+            out[done..done + n].copy_from_slice(&self.buf[..n]);
+            done += n;
+            if n < want {
+                break;
+            }
+        }
+        Ok(done)
+    }
+    fn write(&mut self, f: &u32, off: u64, data: &[u8]) -> Res<usize> {
+        if let Some(n) = &mut self.fail_write_after {
+            if *n == 0 {
+                return Err(ENOSPC);
+            }
+            *n -= 1;
+        }
+        let mut done = 0;
+        while done < data.len() {
+            let n = (data.len() - done).min(BUF_SIZE);
+            self.buf[..n].copy_from_slice(&data[done..done + n]);
+            self.call(Request::Write {
+                handle: *f,
+                offset: off + done as u64,
+                len: n as u32,
+            })?;
+            done += n;
+        }
+        Ok(done)
+    }
+    fn close(&mut self, f: u32) -> Res<()> {
+        self.call(Request::Close { handle: f }).map(|_| ())
+    }
+    fn stat(&mut self, path: &str) -> Res<StatInfo> {
+        Ok(StatInfo::from_reply(&self.call(Request::Stat { path })?))
+    }
+    fn read_dir(&mut self, path: &str, index: u32) -> Res<Option<String>> {
+        let r = self.call(Request::ReadDir { path, index })?;
+        Ok(if r.status == END {
+            None
+        } else {
+            Some(r.name().to_string())
+        })
+    }
+    fn mkdir(&mut self, path: &str) -> Res<()> {
+        self.call(Request::Mkdir { path }).map(|_| ())
+    }
+    fn unlink(&mut self, path: &str) -> Res<()> {
+        self.call(Request::Unlink { path }).map(|_| ())
+    }
+    fn rmdir(&mut self, path: &str) -> Res<()> {
+        self.call(Request::Rmdir { path }).map(|_| ())
+    }
+    fn rename(&mut self, from: &str, to: &str) -> Res<()> {
+        self.call(Request::Rename { from, to }).map(|_| ())
+    }
+    fn console(&mut self, bytes: &[u8]) {
+        self.console.extend_from_slice(bytes);
+    }
+    fn spawn(&mut self, name: &str) -> Res<u64> {
+        let pid = self.next_pid;
+        match name {
+            "hello" => self.exited.push_back((pid, 0)),
+            "fail" => self.exited.push_back((pid, 3)),
+            "spin" => self.alive.push((pid, name.into())),
+            _ => return Err(ENOENT),
+        }
+        self.next_pid += 1;
+        Ok(pid)
+    }
+    fn wait_any(&mut self) -> Res<(u64, i64)> {
+        self.exited.pop_front().ok_or(ECHILD)
+    }
+    fn kill(&mut self, pid: u64) -> Res<()> {
+        let i = self.alive.iter().position(|a| a.0 == pid).ok_or(ESRCH)?;
+        self.alive.remove(i);
+        self.exited.push_back((pid, 137));
+        Ok(())
+    }
+    fn ps(&mut self) -> Res<Vec<PsEntry>> {
+        let mut v = vec![PsEntry::new(500, psinfo::STATE_RUNNING, 9, "sh")];
+        for (p, n) in &self.alive {
+            v.push(PsEntry::new(*p, psinfo::STATE_READY, 1, n));
+        }
+        Ok(v)
+    }
+    fn uptime_ms(&mut self) -> u64 {
+        1234
+    }
+    fn sleep_ms(&mut self, ms: u64) -> Res<()> {
+        self.slept.push(ms);
+        Ok(())
+    }
+}
+
+struct T {
+    sys: TestSys,
+    sh: Shell,
+}
+
+impl T {
+    fn new() -> T {
+        T {
+            sys: TestSys::new(),
+            sh: Shell::new(),
+        }
+    }
+    /// Runs a line; returns (status, console output since the last call).
+    fn run(&mut self, line: &str) -> (i32, String) {
+        self.sys.console.clear();
+        let s = self.sh.run_line(&mut self.sys, line);
+        (s, String::from_utf8(self.sys.console.clone()).unwrap())
+    }
+    fn out(&mut self, line: &str) -> String {
+        let (s, o) = self.run(line);
+        assert_eq!(s, 0, "{line}: {o}");
+        o
+    }
+    fn fails(&mut self, line: &str, status: i32, needle: &str) {
+        let (s, o) = self.run(line);
+        assert_eq!(s, status, "{line}: {o}");
+        assert!(o.contains(needle), "{line}: expected {needle:?} in {o:?}");
+    }
+    fn file(&mut self, path: &str) -> Vec<u8> {
+        let f = self.sys.open(path, O_READ).unwrap();
+        let mut v = vec![0u8; 200_000];
+        let n = self.sys.read(&f, 0, &mut v).unwrap();
+        self.sys.close(f).unwrap();
+        v.truncate(n);
+        v
+    }
+    fn put(&mut self, path: &str, data: &[u8]) {
+        let f = self.sys.open(path, O_WRITE | O_CREATE | O_TRUNC).unwrap();
+        self.sys.write(&f, 0, data).unwrap();
+        self.sys.close(f).unwrap();
+    }
+}
+
+#[test]
+fn echo_cat_redirects() {
+    let mut t = T::new();
+    assert_eq!(t.out("echo hello  world"), "hello world\n");
+    assert_eq!(t.out("echo -n a b"), "a b");
+    assert_eq!(t.out("echo"), "\n");
+    t.out("echo one > /f");
+    assert_eq!(t.file("/f"), b"one\n");
+    t.out("echo two >> /f");
+    assert_eq!(t.file("/f"), b"one\ntwo\n");
+    t.out("echo three > /f"); // truncates
+    assert_eq!(t.file("/f"), b"three\n");
+    assert_eq!(t.out("cat /f"), "three\n");
+    assert_eq!(t.out("cat < /f"), "three\n");
+    assert_eq!(t.out("cat /f /f"), "three\nthree\n");
+    // an empty file
+    t.out("echo -n > /empty");
+    assert_eq!(t.file("/empty"), b"");
+    assert_eq!(t.out("cat /empty"), "");
+    assert_eq!(t.out("wc /empty"), "0 0 0 /empty\n");
+    // output redirect of a failing command still creates the file (POSIX)
+    t.fails(
+        "cat /missing > /made",
+        1,
+        "cat: /missing: no such file or directory",
+    );
+    assert_eq!(t.file("/made"), b"");
+    // >> creates a missing file
+    t.out("echo x >> /new");
+    assert_eq!(t.file("/new"), b"x\n");
+    // the last of several redirects wins but every file is created
+    t.out("echo y > /a1 > /a2");
+    assert_eq!((t.file("/a1"), t.file("/a2")), (vec![], b"y\n".to_vec()));
+}
+
+#[test]
+fn quoting_and_status_expansion() {
+    let mut t = T::new();
+    assert_eq!(t.out("echo 'a  b' \"c  d\" e\\ f"), "a  b c  d e f\n");
+    assert_eq!(t.out("echo 'it''s' \"q\\\"q\""), "its q\"q\n");
+    t.run("false");
+    assert_eq!(t.out("echo $?"), "1\n");
+    assert_eq!(t.out("echo $?"), "0\n");
+    assert_eq!(t.out("echo \"st=$?\""), "st=0\n");
+    assert_eq!(t.out("echo '$?' \"\\$?\""), "$? $?\n");
+    // a literal backslash before an expansion is not an escape of the dollar sign
+    assert_eq!(t.out("echo \"\\\\$?\""), "\\0\n");
+    t.fails("echo $HOME", 2, "unsupported expansion '$H'");
+    t.fails("echo $", 2, "unsupported expansion '$'");
+    t.fails("echo $!", 2, "no background job");
+    t.fails("echo $(date)", 2, "syntax error");
+    t.fails("echo *", 2, "wildcard '*'");
+    t.fails("echo a?b", 2, "wildcard '?'");
+    t.fails("echo [a]", 2, "wildcard '['");
+    t.fails("echo (x)", 2, "'(' is not supported");
+    t.fails("echo \u{60}x\u{60}", 2, "backticks");
+    assert_eq!(t.out("echo '*' \"?\" '(' \"[\""), "* ? ( [\n");
+    // a bad word stops the whole pipeline before anything runs
+    t.fails("echo made > /nope1 | echo $HOME", 2, "unsupported");
+    assert!(t.sys.stat("/nope1").is_err());
+}
+
+#[test]
+fn syntax_errors_are_explicit() {
+    let mut t = T::new();
+    for (line, needle) in [
+        ("echo 'oops", "syntax error"),
+        ("echo >", "syntax error"),
+        ("echo |", "syntax error"),
+        ("| echo", "syntax error"),
+        ("echo a &", "background jobs"),
+        ("echo a >&2", "'>&2'"),
+        ("echo a 2> /x", "standard error"),
+        ("echo a 2>&1", "standard error"),
+        ("> /x", "needs a command"),
+        ("echo a && && echo b", "syntax error"),
+    ] {
+        t.fails(line, 2, needle);
+    }
+    assert!(t.sys.stat("/x").is_err());
+    // a syntax error sets $? so scripts can see it
+    assert_eq!(t.out("echo $?"), "2\n");
+    assert_eq!(t.out("echo ''x"), "x\n");
+    t.fails("'' a", 2, "empty command name");
+    t.fails("nosuch a", 127, "nosuch: command not found");
+}
+
+#[test]
+fn connectors() {
+    let mut t = T::new();
+    assert_eq!(t.out("true && echo yes"), "yes\n");
+    assert_eq!(t.run("false && echo no").1, "");
+    assert_eq!(t.out("false || echo or"), "or\n");
+    assert_eq!(t.run("true || echo no").1, "");
+    // left to right: a failed && chain falls through to ||
+    assert_eq!(t.out("false && echo a || echo b"), "b\n");
+    assert_eq!(t.out("true && echo a || echo b"), "a\n");
+    assert_eq!(t.out("false; echo after"), "after\n");
+    assert_eq!(t.out("echo a; echo b"), "a\nb\n");
+    assert_eq!(t.run("echo a # comment").1, "a\n");
+    assert_eq!(t.run("").0, 0);
+    assert_eq!(t.run("   ; ").0, 0);
+}
+
+#[test]
+fn pipes() {
+    let mut t = T::new();
+    t.put("/words", b"apple\nbanana\ncherry\navocado\n");
+    assert_eq!(t.out("cat /words | grep a | wc"), "3 3 21\n");
+    assert_eq!(t.out("cat /words | grep -c a"), "3\n");
+    assert_eq!(t.out("cat /words | head -n 2 | tail -n 1"), "banana\n");
+    assert_eq!(t.out("echo hi | cat | cat"), "hi\n");
+    // a pipeline's status is that of the last stage; a failing earlier stage still lets it run
+    let (s, o) = t.run("cat /missing | wc");
+    assert_eq!(s, 0);
+    assert_eq!(o, "cat: /missing: no such file or directory\n0 0 0\n");
+    let (s, o) = t.run("echo x | false");
+    assert_eq!((s, o.as_str()), (1, ""));
+    // redirect inside a pipeline: the next stage sees empty input
+    assert_eq!(t.out("echo data > /p1 | wc"), "0 0 0\n");
+    assert_eq!(t.file("/p1"), b"data\n");
+    // redirected input beats the pipe, last redirect wins
+    assert_eq!(t.out("echo ignored | cat < /words | head -n 1"), "apple\n");
+    // pipe to a file
+    t.out("cat /words | grep an > /out");
+    assert_eq!(t.file("/out"), b"banana\n");
+    // errors never enter the pipe
+    assert_eq!(
+        t.run("cat /nope | cat").1,
+        "cat: /nope: no such file or directory\n"
+    );
+}
+
+#[test]
+fn pipe_buffer_limit_is_an_error() {
+    let mut t = T::new();
+    t.sh.pipe_max = 100;
+    t.put("/big", &vec![b'x'; 5000]);
+    let (s, o) = t.run("cat /big | wc");
+    assert_eq!(s, 0); // wc of the (empty) remainder is its own success
+    assert!(
+        o.contains("cat: output does not fit the pipe buffer (100 bytes)"),
+        "{o}"
+    );
+    // exactly at the limit is fine
+    t.put("/exact", &[b'y'; 100]);
+    assert_eq!(t.out("cat /exact | wc -c"), "100\n");
+    t.put("/over", &[b'y'; 101]);
+    t.fails("cat /over | wc -c", 0, "does not fit");
+    // redirected input over the limit
+    t.fails("cat < /big", 1, "larger than the 100-byte limit");
+    // last stage writing to the console is not limited
+    assert_eq!(t.out("cat /big").len(), 5000);
+}
+
+#[test]
+fn large_files_cross_the_transfer_buffer() {
+    let mut t = T::new();
+    let data: Vec<u8> = (0..(BUF_SIZE * 2 + 4321))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    t.put("/big", &data);
+    t.out("cp /big /big2");
+    assert_eq!(t.file("/big2"), data);
+    t.out("cat /big > /big3");
+    assert_eq!(t.file("/big3"), data);
+    assert_eq!(t.out("wc -c /big"), format!("{} /big\n", data.len()));
+    t.out("cat /big >> /big3");
+    assert_eq!(t.file("/big3").len(), data.len() * 2);
+    // cp over an existing, longer file truncates it
+    t.put("/short", b"abc");
+    t.out("cp /short /big2");
+    assert_eq!(t.file("/big2"), b"abc");
+}
+
+#[test]
+fn ls_variants() {
+    let mut t = T::new();
+    t.out("mkdir /d");
+    t.out("echo hello > /d/b");
+    t.out("echo -n > /d/a");
+    t.out("mkdir /d/sub");
+    assert_eq!(t.out("ls /d"), "a\nb\nsub\n");
+    let l = t.out("ls -l /d");
+    assert_eq!(
+        l,
+        "-rw-r--r--        0 a\n-rw-r--r--        6 b\ndrwxr-xr-x     4096 sub\n"
+    );
+    t.out("cd /d");
+    assert_eq!(t.out("ls"), "a\nb\nsub\n");
+    assert_eq!(t.out("ls b"), "b\n");
+    assert_eq!(t.out("ls -l b"), "-rw-r--r--        6 b\n");
+    assert_eq!(t.out("ls sub"), "");
+    assert_eq!(t.out("ls /d/sub /d/b"), "/d/sub:\n/d/b\n");
+    t.fails("ls /nope", 1, "ls: /nope: no such file or directory");
+    t.fails("ls -z", 2, "invalid option -- 'z'");
+    t.fails("ls /d /nope", 1, "no such file");
+    // -- ends options, a lone - is an operand
+    t.fails("ls -- -x", 1, "no such file");
+    t.fails("ls -", 1, "no such file");
+    assert_eq!(t.out("ls /"), "d\n");
+}
+
+#[test]
+fn cd_pwd_and_relative_paths() {
+    let mut t = T::new();
+    assert_eq!(t.out("pwd"), "/\n");
+    t.out("mkdir -p /a/b/c");
+    t.out("cd /a/b");
+    assert_eq!(t.out("pwd"), "/a/b\n");
+    assert_eq!(t.out("cd ..; pwd"), "/a\n");
+    assert_eq!(t.out("cd ../../..; pwd"), "/\n");
+    t.out("cd /a/b/c");
+    t.out("echo x > ../f");
+    assert_eq!(t.file("/a/b/f"), b"x\n");
+    assert_eq!(t.out("cd; pwd"), "/\n");
+    t.fails("cd /nope", 1, "no such file");
+    t.fails("cd /a/b/f", 1, "not a directory");
+    t.fails("cd a b", 2, "too many");
+    t.fails("pwd x", 2, "takes no arguments");
+    assert_eq!(t.sh.cwd, "/");
+}
+
+#[test]
+fn cp_edge_cases() {
+    let mut t = T::new();
+    t.out("echo data > /f");
+    t.out("mkdir /d");
+    t.out("cp /f /g");
+    assert_eq!(t.file("/g"), b"data\n");
+    t.out("cp /f /d"); // into a directory
+    assert_eq!(t.file("/d/f"), b"data\n");
+    t.out("cp /f /g /d/");
+    t.fails("cp /f /f", 1, "same file");
+    t.fails("cp /f /d/../f", 1, "same file");
+    assert_eq!(t.file("/f"), b"data\n"); // not destroyed
+    t.fails("cp /d /e", 1, "is a directory");
+    t.fails("cp /nope /e", 1, "no such file");
+    assert!(t.sys.stat("/e").is_err());
+    t.fails("cp /f /nodir/x", 1, "no such file");
+    t.fails("cp /f /g /h", 2, "not a directory");
+    t.fails("cp /f", 2, "usage");
+    t.fails("cp -r /d /e", 2, "invalid option -- 'r'");
+    // onto a directory-looking name that is a file
+    t.fails("cp /f /g/x", 1, "not a directory");
+    // copy to a path that is too long
+    let long = format!("/{}", "n".repeat(MAX_PATH));
+    t.fails(&format!("cp /f {long}"), 1, "file name too long");
+    // a write failure midway is reported, not swallowed
+    t.sys.fail_write_after = Some(0);
+    t.fails("cp /f /h", 1, "no space");
+}
+
+#[test]
+fn mv_edge_cases() {
+    let mut t = T::new();
+    t.out("echo data > /f");
+    t.out("mkdir /d /e");
+    t.out("mv /f /d");
+    assert!(t.sys.stat("/f").is_err());
+    assert_eq!(t.file("/d/f"), b"data\n");
+    t.out("mv /d/f /e/renamed");
+    assert_eq!(t.file("/e/renamed"), b"data\n");
+    t.out("mv /d /e/dd"); // directory across parents
+    assert!(t.sys.stat("/e/dd").is_ok());
+    t.fails("mv /e/renamed /e/renamed", 1, "same file");
+    t.fails("mv /nope /x", 1, "no such file");
+    t.fails("mv / /x", 1, "root");
+    t.fails("mv /e /e/dd/inside", 1, ""); // into its own subtree: the server refuses
+    assert!(t.sys.stat("/e/dd").is_ok());
+    t.out("echo a > /a; echo b > /b; mkdir /dst");
+    t.out("mv /a /b /dst");
+    assert_eq!(t.file("/dst/b"), b"b\n");
+    t.fails("mv /a", 2, "usage");
+    t.fails("mv /dst/a /dst/b /e/renamed", 2, "not a directory");
+}
+
+#[test]
+fn rm_edge_cases() {
+    let mut t = T::new();
+    t.out("mkdir -p /d/x/y; echo 1 > /d/x/y/f; echo 2 > /d/g; echo 3 > /top");
+    t.fails("rm /d", 1, "is a directory (use -r)");
+    t.fails("rm /nope", 1, "no such file");
+    assert_eq!(t.run("rm -f /nope").0, 0);
+    t.fails("rm -f /d", 1, "is a directory");
+    t.fails("rm", 2, "missing operand");
+    assert_eq!(t.run("rm -f").0, 0);
+    t.out("rm /top");
+    assert!(t.sys.stat("/top").is_err());
+    t.fails("rmdir /d", 1, "directory not empty");
+    t.fails("rm -r /", 1, "refusing to remove '/'");
+    t.fails("rm -r /d/..", 1, "refusing to remove '/'");
+    t.out("cd /d/x");
+    t.fails("rm -r /d", 1, "refusing to remove the current directory");
+    t.fails("rm -r .", 1, "refusing");
+    t.fails("rm -r ..", 1, "refusing");
+    t.out("cd /");
+    t.out("rm -r /d");
+    assert!(t.sys.stat("/d").is_err());
+    assert_eq!(t.out("ls /"), "");
+    // rm on a missing path with a path component that is a file
+    t.out("echo x > /file");
+    t.fails("rm /file/y", 1, "not a directory");
+    t.fails("rm -z /file", 2, "invalid option");
+    t.out("rm -rf /file /nothing");
+    assert_eq!(t.out("ls /"), "");
+}
+
+#[test]
+fn mkdir_rmdir_touch_stat() {
+    let mut t = T::new();
+    t.out("mkdir /a");
+    t.fails("mkdir /a", 1, "file exists");
+    t.fails("mkdir /x/y", 1, "no such file");
+    t.out("mkdir -p /x/y/z");
+    assert_eq!(t.run("mkdir -p /x/y/z").0, 0); // existing directory is fine with -p
+    t.out("echo 1 > /file");
+    t.fails("mkdir -p /file", 1, "file exists");
+    t.fails("mkdir -p /file/sub", 1, "not a directory");
+    t.fails("mkdir", 2, "missing operand");
+    t.out("mkdir /m1 /m2");
+    t.out("rmdir /m1 /m2");
+    t.fails("rmdir /m1", 1, "no such file");
+    t.fails("rmdir /x", 1, "not empty");
+    t.fails("rmdir /file", 1, "not a directory");
+    t.out("touch /t");
+    assert_eq!(t.file("/t"), b"");
+    t.out("echo keep > /t; touch /t");
+    assert_eq!(t.file("/t"), b"keep\n");
+    t.fails("touch /a", 1, "is a directory");
+    t.fails("touch /nodir/f", 1, "no such file");
+    let s = t.out("stat /t /a");
+    assert!(s.contains("/t: file, 5 bytes, mode 644, 1 links"), "{s}");
+    assert!(s.contains("/a: directory"), "{s}");
+    t.fails("stat /nope", 1, "no such file");
+    // path limits
+    let long = format!("/{}", "n".repeat(MAX_PATH - 1));
+    t.out(&format!("touch {long}"));
+    t.fails(&format!("touch {long}x"), 1, "file name too long");
+}
+
+#[test]
+fn text_utilities() {
+    let mut t = T::new();
+    t.put("/t", b"one\ntwo\nthree\nfour\nfive");
+    assert_eq!(t.out("head -n 2 /t"), "one\ntwo\n");
+    assert_eq!(t.out("head /t").lines().count(), 5);
+    assert_eq!(t.out("tail -n 2 /t"), "four\nfive");
+    assert_eq!(t.out("head -n 0 /t"), "");
+    assert_eq!(t.out("tail -n 0 /t"), "");
+    assert_eq!(t.out("head -n 99 /t").len(), 23);
+    assert_eq!(t.out("tail -n 99 /t").len(), 23);
+    for bad in [
+        "head -n x /t",
+        "head -n -1 /t",
+        "head -n 1.5 /t",
+        "tail -n '' /t",
+        "head -n +3 /t",
+        "head -n 99999999999999999999999 /t",
+    ] {
+        t.fails(bad, 2, "invalid number of lines");
+    }
+    t.fails("head -n", 2, "requires an argument");
+    t.fails("head -x /t", 2, "invalid option");
+    t.fails("head /t /t", 2, "only one file");
+    t.fails("head /nope", 1, "no such file");
+    assert_eq!(t.out("wc /t"), "4 5 23 /t\n");
+    assert_eq!(t.out("wc -l /t"), "4 /t\n");
+    assert_eq!(t.out("wc -w -c /t"), "5 23 /t\n");
+    assert_eq!(t.out("wc /t /t"), "4 5 23 /t\n4 5 23 /t\n8 10 46 total\n");
+    assert_eq!(t.out("echo a b | wc -w"), "2\n");
+    t.fails("wc /nope /t", 1, "no such file");
+    // grep
+    assert_eq!(t.out("grep o /t"), "one\ntwo\nfour\n");
+    assert_eq!(t.out("grep -n e /t"), "1:one\n3:three\n5:five\n");
+    assert_eq!(t.out("grep -v o /t"), "three\nfive\n");
+    assert_eq!(t.out("grep -c e /t"), "3\n");
+    assert_eq!(t.out("grep five /t"), "five\n"); // last line without newline
+    t.fails("grep zzz /t", 1, "");
+    assert_eq!(t.run("grep zzz /t").1, "");
+    assert_eq!(t.out("grep '' /t").lines().count(), 5);
+    t.fails("grep", 2, "usage");
+    t.fails("grep -z a /t", 2, "invalid option");
+    t.fails("grep a /nope", 2, "no such file");
+    t.fails("grep 'a.*' /t", 1, ""); // a pattern is a fixed string
+    t.fails("echo -n | grep a", 1, "");
+}
+
+#[test]
+fn processes() {
+    let mut t = T::new();
+    assert_eq!(t.run("run hello").0, 0);
+    assert_eq!(t.run("run fail").0, 3);
+    assert_eq!(t.out("echo $?"), "3\n");
+    t.fails("run nosuch", 2, "nosuch: no such program");
+    t.fails("run", 2, "usage");
+    t.fails("run hello hello", 2, "usage");
+    t.fails("bg", 2, "usage");
+    // a background process: visible in ps, killable, status 137 from wait
+    let o = t.out("bg spin");
+    assert!(o.starts_with("[") && o.ends_with("] spin\n"), "{o}");
+    let pid: u64 = o[1..o.find(']').unwrap()].parse().unwrap();
+    assert_eq!(t.sh.last_bg, Some(pid));
+    assert_eq!(t.sh.live_children(), 1);
+    assert_eq!(t.out("echo $!"), format!("{pid}\n"));
+    let ps = t.out("ps");
+    assert!(ps.starts_with("  PID S   TICKS NAME\n"), "{ps}");
+    assert!(
+        ps.contains("  500 R       9 sh\n") && ps.contains(&format!("{pid:>5} r       1 spin\n")),
+        "{ps}"
+    );
+    assert_eq!(
+        t.out("ps | grep spin"),
+        format!("{pid:>5} r       1 spin\n")
+    );
+    t.out("kill $!");
+    assert_eq!(t.run("wait $!").0, 137);
+    assert_eq!(t.sh.live_children(), 0);
+    // already waited for: explicit error
+    t.fails("wait $!", 127, "not a child of this shell");
+    t.fails("kill $!", 1, "not a child of this shell");
+    t.fails("kill 1", 1, "not a child of this shell");
+    t.fails("kill abc", 2, "not a process id");
+    t.fails("kill -9 1", 2, "usage");
+    t.fails("kill -9", 2, "not a process id");
+    t.fails("kill", 2, "usage");
+    t.fails("wait abc", 2, "not a process id");
+    // a child that exits while waiting for another is remembered
+    let a = t.out("bg hello");
+    let b = t.out("bg fail");
+    let pa: u64 = a[1..a.find(']').unwrap()].parse().unwrap();
+    let pb: u64 = b[1..b.find(']').unwrap()].parse().unwrap();
+    assert_eq!(t.run(&format!("wait {pb}")).0, 3);
+    assert_eq!(t.run(&format!("wait {pa}")).0, 0);
+    // wait with no operands waits for everything
+    t.out("bg hello; bg fail");
+    assert_eq!(t.run("wait").0, 0);
+    assert_eq!(t.sh.live_children(), 0);
+    assert_eq!(t.run("wait").0, 0);
+    t.fails("ps x", 2, "no arguments");
+}
+
+#[test]
+fn misc_commands() {
+    let mut t = T::new();
+    assert_eq!(t.out("uptime"), "up 1234 ms\n");
+    assert_eq!(t.run("sleep 25").0, 0);
+    assert_eq!(t.sys.slept, [25]);
+    for bad in ["sleep", "sleep x", "sleep -1", "sleep 1 2", "sleep ''"] {
+        assert_eq!(t.run(bad).0, 2, "{bad}");
+    }
+    assert!(t.out("help").contains("built-ins:"));
+    t.fails("true x", 2, "takes no arguments");
+    assert_eq!(t.run("false").0, 1);
+    t.fails("exit 256", 2, "not an exit status");
+    t.fails("exit -1", 2, "not an exit status");
+    t.fails("exit 1 2", 2, "too many");
+    assert!(t.sh.exit.is_none());
+    t.run("exit 7");
+    assert_eq!(t.sh.exit, Some(7));
+}
+
+#[test]
+fn scripts() {
+    let mut t = T::new();
+    t.put(
+        "/s.sh",
+        b"echo one\n# comment\n\necho two > /o\nfalse\necho status=$?\ncat /o\n",
+    );
+    assert_eq!(t.out("sh /s.sh"), "one\nstatus=1\ntwo\n");
+    // errors carry file and line
+    t.put("/bad.sh", b"echo ok\necho 'unterminated\necho after\n");
+    let (s, o) = t.run("sh /bad.sh");
+    assert_eq!(s, 0); // the script's last line succeeded
+    assert!(o.contains("sh: /bad.sh:2: syntax error"), "{o}");
+    assert!(o.ends_with("after\n"), "{o}");
+    // exit stops the script and the shell
+    t.put("/e.sh", b"echo a\nexit 5\necho never\n");
+    let (s, o) = t.run("sh /e.sh; echo not-reached");
+    assert_eq!((s, o.as_str()), (5, "a\n"));
+    assert_eq!(t.sh.exit, Some(5));
+    // recursion is bounded
+    let mut t = T::new();
+    t.put("/r.sh", b"echo level; sh /r.sh\n");
+    let o = t.run("sh /r.sh").1;
+    assert_eq!(o.matches("level").count(), 4, "{o}");
+    assert!(o.contains("nested more than 4 deep"), "{o}");
+    t.fails("sh /missing", 1, "no such file");
+    t.fails("sh", 2, "usage");
+    t.fails("sh /", 1, "is a directory");
+    // not UTF-8
+    t.put("/bin.sh", &[0xff, 0xfe, b'\n']);
+    t.fails("sh /bin.sh", 1, "not valid UTF-8");
+    // too big
+    t.sh.pipe_max = 10;
+    t.put("/long.sh", b"echo 1234567890\n");
+    t.fails("sh /long.sh", 1, "larger than the 10-byte limit");
+}
+
+#[test]
+fn write_errors_are_reported() {
+    let mut t = T::new();
+    t.out("echo x > /f");
+    t.sys.fail_write_after = Some(0);
+    t.fails("echo hi > /f", 1, "write error: no space");
+}
