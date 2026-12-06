@@ -1,5 +1,6 @@
 //! Memory management: MMU (W^X identity map), frame allocator, kernel heap.
 pub mod frame;
+pub mod kstack;
 pub mod mmu;
 pub mod uspace;
 
@@ -20,6 +21,7 @@ pub fn kernel_end() -> usize {
 pub fn init() {
     mmu::init();
     frame::init(kernel_end());
+    frame::reserve(kstack::ARENA_BASE, kstack::ARENA_FRAMES);
     let base = frame::alloc_contig(HEAP_FRAMES).expect("heap frames");
     // SAFETY: the range was just reserved exclusively for the heap and is mapped RW.
     unsafe { crate::ALLOC.init(base as *mut u8, HEAP_FRAMES * PAGE) };

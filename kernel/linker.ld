@@ -27,6 +27,8 @@ SECTIONS
     }
 
     . = ALIGN(4K);
+    __boot_guard = .;
+    . += 0x1000; /* unmapped guard page below the boot stack (mmu::init) */
     . += 0x40000; /* 256 KiB boot stack */
     __stack_top = .;
     . = ALIGN(4K);

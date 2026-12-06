@@ -16,8 +16,5 @@ jobs:
         run: sh scripts/ktest.sh
       - name: Boot test without a disk (explicit virtio-blk skip)
         run: KTEST_NO_DISK=1 sh scripts/ktest.sh
-      - name: W^X fault test
-        run: |
-          cargo build -p kernel --target aarch64-unknown-none-softfloat --features fault-test
-          out=$(timeout 60 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -nographic -semihosting -kernel target/aarch64-unknown-none-softfloat/debug/kernel || true)
-          echo "$out"; echo "$out" | grep -q "EC=0x25"
+      - name: Fault tests (W^X, stack overflow, heap exhaustion)
+        run: sh scripts/fault-tests.sh

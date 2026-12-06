@@ -15,6 +15,7 @@ mod input;
 mod ipc;
 mod irq;
 mod mm;
+mod negtest;
 mod proc;
 mod sched;
 mod semihosting;
@@ -79,7 +80,9 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     irq::enable();
     irq_selftest();
     sched_selftest();
+    mm::kstack::selftest();
     user_selftest();
+    negtest::run();
     virtio_blk::selftest();
 
     #[cfg(feature = "fault-test")]
