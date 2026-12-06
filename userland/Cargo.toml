@@ -10,6 +10,8 @@ members = ["vfsd", "sh"]
 
 [dependencies]
 fsproto = { path = "../libs/fsproto", version = "0.1.0" }
+spawnargs = { path = "../libs/spawnargs", version = "0.1.0" }
+lineedit = { path = "../libs/lineedit", version = "0.1.0" }
 
 [profile.dev]
 panic = "abort"

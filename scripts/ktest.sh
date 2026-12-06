@@ -58,6 +58,15 @@ echo "$out" | grep -q "vfsd: serving"
 echo "$out" | grep -q "vfs-client: file API OK"
 echo "$out" | grep -q "vfs-client2: isolated session OK"
 echo "$out" | grep -q "vfs-demo: file service OK"
+# console read: argument checks and timeouts (no input is fed at this point)
+echo "$out" | grep -q "contest: console read argument and timeout checks OK"
+# spawn arguments reach the program exactly as sent; hostile ones are refused (the exit status of
+# argcheck is the real check, the lines show the console side)
+echo "$out" | grep -q "args-demo: spawn arguments OK"
+echo "$out" | tr -d '\r' | grep -qxF "argcheck: [empty-arg] [] [x] []"
+echo "$out" | tr -d '\r' | grep -qxF "argcheck: [utf8] [héllo] [日本]"
+echo "$out" | tr -d '\r' | grep -qxF "argcheck: [one]"
+echo "$out" | tr -d '\r' | grep -qxF "argcheck:"
 # scripted shell session (sh-demo stores userland/sh/session.sh as /test.sh, sh runs it): every line is an
 # exact, whole-line match; the pids and tick counts in the ps lines are matched as numbers
 # the serial console ends lines with CR LF; printf (not echo) keeps backslashes in the output intact

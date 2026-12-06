@@ -79,6 +79,7 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     mm::mmu::selftest();
     irq::init();
     sched::init();
+    console::init_rx();
     irq::enable();
     irq_selftest();
     sched_selftest();
@@ -285,17 +286,25 @@ fn wait_gone(id: u32) {
 fn ipc_selftest() {
     use core::sync::atomic::Ordering::Relaxed;
     let ok0 = syscall::EXITS_OK.load(Relaxed);
-    for p in ["capfill", "stress", "timeouts", "vfs-demo"] {
+    for p in [
+        "capfill",
+        "stress",
+        "timeouts",
+        "vfs-demo",
+        "contest",
+        "args-demo",
+    ] {
         proc::spawn_demo(p).unwrap_or_else(|e| panic!("spawn {p}: {e}"));
     }
     let t0 = desktop::uptime_ms();
     // capfill (1) + timeouts (1) + stress parent (1) + 4 workers + vfs-demo (1) + 2 vfs clients
-    while desktop::uptime_ms() < t0 + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + 10 {
+    // + contest (1) + args-demo (1) + its 7 argcheck children
+    while desktop::uptime_ms() < t0 + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + 19 {
         irq::wait();
     }
     assert_eq!(
         syscall::EXITS_OK.load(Relaxed),
-        ok0 + 10,
+        ok0 + 19,
         "capfill/stress did not all succeed"
     );
     // the shell runs a script from the file service: sh-demo + sh exit with status 0 (vfsd is killed)
@@ -311,7 +320,11 @@ fn ipc_selftest() {
         "the shell session did not finish"
     );
     // kill a receiver and a sender (carrying a shared-memory capability) while they are blocked
-    for (name, what) in [("blocker-recv", "receiver"), ("blocker-send", "sender")] {
+    for (name, what) in [
+        ("blocker-recv", "receiver"),
+        ("blocker-send", "sender"),
+        ("blocker-console", "console reader"),
+    ] {
         let pid = proc::spawn_demo(name).unwrap_or_else(|e| panic!("spawn {name}: {e}"));
         let id = wait_state(name, sched::State::Blocked);
         assert_eq!(id, pid, "wrong thread for {what}");
