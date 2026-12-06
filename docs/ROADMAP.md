@@ -237,15 +237,15 @@ Design: the virtio-net driver (`kernel/src/virtio_net.rs`, polled, one RX and on
 | ASLR, PAC/BTI | P |
 
 ### M23 Sandboxing — design: [SANDBOXING.md](SANDBOXING.md); Saltzer-Schroeder, seL4/Capsicum/pledge lineage
-Only the manifest crate exists. T below means a host test in `libs/manifest/tests/manifest.rs` (named) fails when the behaviour breaks; everything about enforcement in the kernel, `vfsd` or `appd` is P because none of it exists.
+The manifest crate and the first kernel enforcement step (`libs/sandbox`: class, uid, spawn policy, limits) exist. T below means a host test (named) or a boot test in `scripts/ktest.sh` fails when the behaviour breaks; everything else about enforcement in the kernel, `vfsd` or `appd` is P because it does not exist.
 
 | # | Task | Done when |
 |---|---|---|
 | M23.0 | `libs/manifest`: strict manifest parser, validator, capability attenuation | host tests below (done) |
 | M23.1 | `libs/sysfilter` class tables with ratchet lattice test | no syscall allowed to a class that its parent class lacks |
-| M23.2 | kernel process class, job, usage counters; filter in `dispatch` | app calling `PS`/`NET_*`/`CONSOLE_READ`/unknown is killed with 137 and logged |
-| M23.3 | job limits charged in the kernel (memory, processes, handles, shm, spawn depth) and a system reserve | memory bomb and spawn bomb end in errors, the system still works |
-| M23.4 | Spawner capability replaces name-based `SYS_SPAWN` | an app cannot start `authd`/`vfsd`/`init`; child never exceeds parent |
+| M23.2 | kernel process class, job, usage counters; filter in `dispatch` | app calling `PS`/`NET_*`/`CONSOLE_READ`/unknown is killed with 137 and logged. **Partly done**: class, uid (inherited; nothing can change it yet), spawn depth and job id are recorded per process in `Thread` and readable with `SYS_SANDBOX_INFO` (T: boot test `sandbox-probe`); usage counters and the syscall filter are P |
+| M23.3 | job limits charged in the kernel (memory, processes, handles, shm, spawn depth) and a system reserve | memory bomb and spawn bomb end in errors, the system still works. **Partly done**: 32 processes per job, spawn depth 4, and a reserve of 16 of the 128 threads that unprivileged spawns cannot take; a spawn bomb and a spawn chain stop with EAGAIN (T: `libs/sandbox/tests/policy.rs` boundaries, boot test `sandbox-probe`); memory, handles and shm limits are P |
+| M23.4 | Spawner capability replaces name-based `SYS_SPAWN` | an app cannot start `authd`/`vfsd`/`init`; child never exceeds parent. **Partly done** with a name list instead of a capability: `authd`, `vfsd`, `init`, `installer`, `login` can be started only by a system process (T: `system_programs_only_from_system`, boot test `sandbox-probe`: EPERM, logged, counted); a child's class is never above its parent's (T: `unprivileged_children_inherit_and_never_gain`); the Spawner capability itself is P |
 | M23.5 | IPC rate limit, no `R_GRANT` on service-issued caps, revocation, generation-tagged handles | flood and forwarded-cap tests |
 | M23.6 | `resolve_beneath`, per-session root, confined sessions refuse absolute paths | model-based traversal test |
 | M23.7 | `SYS_SHM_UNMAP`, dynamic sessions, per-app session cap, per-uid storage quota | no permanent slot retirement |
@@ -262,6 +262,7 @@ Only the manifest crate exists. T below means a host test in `libs/manifest/test
 | Every limit is mandatory and range-checked at its exact boundaries; zero memory/threads/handles/CPU/IPC rate is refused (no quota-free app) | T (`numbers_are_strict`) |
 | Every truncation of a valid manifest is rejected; any single-byte edit is either rejected or already canonical; random and mutated input never panics and accepted text re-encodes byte-identically | T (`every_truncation_and_single_byte_edit_is_handled`, `property_mutated_text_never_panics_and_accepts_only_canonical`, `property_text_round_trip`) |
 | Host patterns have no spelling for "any host", IP literals or loopback names; a wildcard covers subdomains only, on a label boundary, and a narrower wildcard never covers a wider one | T (`hosts_have_no_spelling_for_any`, `host_coverage_table`) |
+| A kill takes effect by the next timer tick however many processes are runnable (killed processes are scheduled first) and the boot test waits for teardown as a condition (`sched::pending_teardown`), not for a number of ticks | T (boot test `selftest: kill OK`; fails if the killed-first rule is removed) |
 | Reserved services (`authd`, `vfsd`, `init`, ...) cannot be requested; app ids and service names are strictly validated | T (`reserved_services_cannot_be_requested`, `ids_and_names`) |
 | spawn caps and spawn depth must agree; helper has no window; an app cannot spawn itself | T (`cross_field_rules`) |
 | `covers` is reflexive and transitive; unrelated capabilities never cover each other | T (`property_covers_is_a_preorder`, `property_unrelated_caps_do_not_cover`) |

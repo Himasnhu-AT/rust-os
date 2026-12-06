@@ -85,6 +85,11 @@ pub struct Thread {
     pub parent: Option<u32>,
     pub exit_code: u64,
     pub mailbox: Option<crate::ipc::Msg>,
+    /// Class, uid and spawn depth, fixed when the process is created (see the sandbox crate).
+    pub ident: sandbox::Identity,
+    /// Id of the process that started this job (a system process starts one per unprivileged child);
+    /// system processes and kernel threads are their own job.
+    pub job: u32,
 }
 
 struct Sched {
@@ -178,6 +183,8 @@ pub fn init() {
             parent: None,
             exit_code: 0,
             mailbox: None,
+            ident: sandbox::Identity::KERNEL,
+            job: 0,
         }));
         s.ready = true;
     });
@@ -185,10 +192,39 @@ pub fn init() {
     without_irq(|| SCHED.lock().idle = idle);
 }
 
+/// Who asks for a new process.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Origin {
+    /// The kernel itself (boot code, self-tests): the child is a system process.
+    Kernel,
+    /// The calling process, through SYS_SPAWN: the sandbox policy decides class, uid and limits.
+    Process,
+}
+
+/// Why a process could not be created.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SpawnFail {
+    /// MAX_THREADS threads exist.
+    Full,
+    /// No frame for the kernel stack.
+    NoMemory,
+    /// The sandbox policy refused the spawn.
+    Denied(sandbox::Deny),
+}
+
 /// Creates a kernel thread running entry(arg). Returns its id.
 /// Fails when MAX_THREADS threads exist.
 pub fn spawn(name: &str, entry: extern "C" fn(usize), arg: usize) -> Option<u32> {
-    spawn_inner(name, entry, arg, None, UserInit::default(), None)
+    spawn_inner(
+        name,
+        entry,
+        arg,
+        None,
+        UserInit::default(),
+        None,
+        Origin::Kernel,
+    )
+    .ok()
 }
 
 /// Creates a user process: a kernel thread that switches to the address space and drops to EL0.
@@ -199,7 +235,8 @@ pub fn spawn_user(
     user_sp: usize,
     boot_cap: Option<Cap>,
     user_args: (usize, usize),
-) -> Option<u32> {
+    origin: Origin,
+) -> Result<u32, SpawnFail> {
     spawn_inner(
         name,
         crate::proc::user_main,
@@ -211,6 +248,7 @@ pub fn spawn_user(
             args: user_args,
         },
         boot_cap,
+        origin,
     )
 }
 
@@ -230,13 +268,14 @@ fn spawn_inner(
     space: Option<Box<AddrSpace>>,
     user: UserInit,
     boot_cap: Option<Cap>,
-) -> Option<u32> {
+    origin: Origin,
+) -> Result<u32, SpawnFail> {
     let UserInit {
         entry: user_entry,
         sp: user_sp,
         args: user_args,
     } = user;
-    let stack = KStack::alloc()?; // guard-paged slot; released when the thread is reaped
+    let stack = KStack::alloc().ok_or(SpawnFail::NoMemory)?; // guard-paged slot; released when the thread is reaped
     let top = stack.top();
     let sp = top - 96;
     // SAFETY: sp..sp+96 lies inside the freshly allocated, 16-byte aligned stack; the frame layout
@@ -251,9 +290,34 @@ fn spawn_inner(
     without_irq(|| {
         let mut s = SCHED.lock();
         if s.threads.len() >= MAX_THREADS {
-            return None; // stack, address space and capabilities drop here
+            return Err(SpawnFail::Full); // stack, address space and capabilities drop here
         }
         let id = s.next_id;
+        let (ident, job, parent) = match origin {
+            Origin::Kernel => (sandbox::Identity::KERNEL, id, None),
+            Origin::Process => {
+                let p = &s.threads[s.current];
+                let load = sandbox::Load {
+                    total: s.threads.len(),
+                    max_total: MAX_THREADS,
+                    job_live: s
+                        .threads
+                        .iter()
+                        .filter(|t| t.job == p.job && t.state != State::Dead)
+                        .count(),
+                };
+                let ident =
+                    sandbox::spawn_check(&p.ident, name, &load).map_err(SpawnFail::Denied)?;
+                // a system process starts a fresh job for each unprivileged child; an unprivileged
+                // process's children stay in its job
+                let job = if p.ident.class == sandbox::Class::System {
+                    id
+                } else {
+                    p.job
+                };
+                (ident, job, Some(p.id))
+            }
+        };
         s.next_id += 1;
         s.threads.push(Box::new(Thread {
             id,
@@ -281,11 +345,13 @@ fn spawn_inner(
                 .unwrap_or_default(),
             killed: false,
             deadline: None,
-            parent: None,
+            parent,
             exit_code: 0,
             mailbox: None,
+            ident,
+            job,
         }));
-        Some(id)
+        Ok(id)
     })
 }
 
@@ -318,9 +384,15 @@ fn schedule() {
         let cur = s.current;
         let idle = s.idle;
         // round-robin over real threads; the idle thread is the last resort
-        let next = (1..=n)
-            .map(|k| (cur + k) % n)
-            .find(|&i| s.threads[i].state == State::Ready && s.threads[i].id != idle)
+        // A killed process goes first: it only has to unwind and exit, which frees its memory, so a
+        // kill takes effect within a tick per victim however many other threads are runnable.
+        let next = (0..n)
+            .find(|&i| s.threads[i].state == State::Ready && s.threads[i].killed)
+            .or_else(|| {
+                (1..=n)
+                    .map(|k| (cur + k) % n)
+                    .find(|&i| s.threads[i].state == State::Ready && s.threads[i].id != idle)
+            })
             .or_else(|| (s.threads[cur].state == State::Running).then_some(cur))
             .or_else(|| {
                 s.threads
@@ -382,6 +454,21 @@ pub fn killed_user() -> bool {
     })
 }
 
+/// Number of user processes that were killed (or are dead) and still hold their address space.
+/// A process releases its memory and capabilities itself when it exits (see thread_exit), so zero
+/// means every kill and exit so far has returned its frames, endpoints and shared memory; only the
+/// bookkeeping record of a dead thread may remain until the scheduler reaps it.
+pub fn pending_teardown() -> usize {
+    without_irq(|| {
+        SCHED
+            .lock()
+            .threads
+            .iter()
+            .filter(|t| t.space.is_some() && (t.killed || t.state == State::Dead))
+            .count()
+    })
+}
+
 /// Gives up the rest of the time slice.
 pub fn yield_now() {
     without_irq(schedule);
@@ -400,13 +487,26 @@ pub fn sleep_ms(ms: u64) {
     irq_restore(d);
 }
 
+/// Tick at which a thread last finished (exited or was torn down after a kill); lets the boot test
+/// measure how long a kill takes without depending on when it gets the CPU back itself.
+pub static LAST_EXIT_TICK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 #[unsafe(no_mangle)]
 extern "C" fn thread_exit() -> ! {
     irq_save();
-    {
+    LAST_EXIT_TICK.store(crate::irq::ticks(), core::sync::atomic::Ordering::Relaxed);
+    // The process's memory and capabilities are released here, on its own exit, and not when the
+    // scheduler later reaps the thread: a finished process holds no frames, endpoints or shared
+    // memory from the moment it is Dead, whenever the next schedule() call happens.
+    let (space, caps) = {
         let mut s = SCHED.lock();
         let c = s.current;
         s.threads[c].state = State::Dead;
+        s.threads[c].ttbr = mmu::empty_root();
+        let released = (
+            s.threads[c].space.take(),
+            core::mem::take(&mut s.threads[c].caps),
+        );
         let (me, code, parent) = (s.threads[c].id, s.threads[c].exit_code, s.threads[c].parent);
         // children of a dead process can no longer be collected
         s.exits.retain(|e| e.parent != me);
@@ -437,7 +537,12 @@ extern "C" fn thread_exit() -> ! {
                 code,
             });
         }
-    }
+        released
+    };
+    // leave the address space before its frames are freed
+    mmu::switch_root(mmu::empty_root());
+    drop(space);
+    drop(caps);
     schedule();
     loop {
         crate::irq::wait();
@@ -529,15 +634,6 @@ pub fn kill_child(parent: u32, child: u32) -> bool {
             .any(|t| t.id == child && t.parent == Some(parent))
     });
     is_child && kill(child)
-}
-
-/// Records who spawned a process. Call right after spawn, before the child can run.
-pub fn set_parent(child: u32, parent: u32) {
-    without_irq(|| {
-        if let Some(t) = SCHED.lock().threads.iter_mut().find(|t| t.id == child) {
-            t.parent = Some(parent);
-        }
-    })
 }
 
 #[derive(Debug, PartialEq, Eq)]

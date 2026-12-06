@@ -125,6 +125,8 @@ pub enum SpawnError {
     Map(crate::mm::uspace::MapError),
     NoMemory,
     TooManyProcesses,
+    /// The sandbox policy refused the spawn.
+    Denied(sandbox::Deny),
 }
 
 impl core::fmt::Display for SpawnError {
@@ -136,6 +138,7 @@ impl core::fmt::Display for SpawnError {
             SpawnError::Map(e) => write!(f, "cannot map memory: {e:?}"),
             SpawnError::NoMemory => write!(f, "out of memory"),
             SpawnError::TooManyProcesses => write!(f, "too many processes"),
+            SpawnError::Denied(d) => write!(f, "refused by the sandbox policy: {d}"),
         }
     }
 }
@@ -154,8 +157,24 @@ pub fn spawn_code(name: &str, code: &[u8]) -> Result<u32, SpawnError> {
             &[],
         )
         .map_err(SpawnError::Map)?;
-    sched::spawn_user(name, space, USER_BASE, STACK_TOP, None, (0, 0))
-        .ok_or(SpawnError::TooManyProcesses)
+    sched::spawn_user(
+        name,
+        space,
+        USER_BASE,
+        STACK_TOP,
+        None,
+        (0, 0),
+        sched::Origin::Kernel,
+    )
+    .map_err(spawn_fail)
+}
+
+fn spawn_fail(e: sched::SpawnFail) -> SpawnError {
+    match e {
+        sched::SpawnFail::Full => SpawnError::TooManyProcesses,
+        sched::SpawnFail::NoMemory => SpawnError::NoMemory,
+        sched::SpawnFail::Denied(d) => SpawnError::Denied(d),
+    }
 }
 
 /// Cleans the data cache and invalidates the instruction cache over freshly written code.
@@ -180,6 +199,7 @@ pub fn spawn_elf(
     data: &[u8],
     boot_cap: Option<crate::ipc::Cap>,
     args: &[u8],
+    origin: sched::Origin,
 ) -> Result<u32, SpawnError> {
     let stack_bottom = STACK_TOP - STACK_PAGES * 4096;
     let elf = elf::parse(data, USER_BASE as u64, stack_bottom as u64).map_err(SpawnError::Elf)?;
@@ -224,8 +244,9 @@ pub fn spawn_elf(
         user_sp,
         boot_cap,
         user_args,
+        origin,
     )
-    .ok_or(SpawnError::TooManyProcesses)
+    .map_err(spawn_fail)
 }
 
 /// ELF programs built from userland/ and embedded in the kernel image.
@@ -367,6 +388,10 @@ pub static PROGRAMS: &[(&str, &[u8])] = &[
         "echo-client",
         include_bytes!(concat!(env!("OUT_DIR"), "/echo-client.elf")),
     ),
+    (
+        "sandbox-probe",
+        include_bytes!(concat!(env!("OUT_DIR"), "/sandbox-probe.elf")),
+    ),
 ];
 
 fn blob(start: *const u8, end: *const u8) -> &'static [u8] {
@@ -382,13 +407,13 @@ pub fn spawn_program_args(which: &str, args: &[&str]) -> Result<u32, SpawnError>
         .ok_or(SpawnError::UnknownProgram)?;
     let mut blob = [0u8; spawnargs::MAX_BYTES];
     let n = spawnargs::encode(args, &mut blob).map_err(|_| SpawnError::BadArguments)?;
-    spawn_elf(which, data, None, &blob[..n])
+    spawn_elf(which, data, None, &blob[..n], sched::Origin::Kernel)
 }
 
 /// Starts a built-in program by name: an embedded ELF, or one of the raw assembly demos.
 pub fn spawn_demo(which: &str) -> Result<u32, SpawnError> {
     if let Some((_, data)) = PROGRAMS.iter().find(|(n, _)| *n == which) {
-        return spawn_elf(which, data, None, &[]);
+        return spawn_elf(which, data, None, &[], sched::Origin::Kernel);
     }
     let code = match which {
         "asm-hello" => blob(&raw const user_hello_start, &raw const user_hello_end),
