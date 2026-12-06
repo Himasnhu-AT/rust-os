@@ -1,5 +1,6 @@
-//! Software 2D renderer on an xrgb8888 pixel buffer: rects, rounded rects, gradients, alpha
-//! blending, an 8x8 bitmap font and the mouse cursor. Pure code with no hardware access, so it is
+//! Software 2D renderer on an xrgb8888 pixel buffer: rects, anti-aliased rounded rects, strokes and
+//! soft shadows, gradients, alpha blending, anti-aliased proportional and monospace fonts (`font`),
+//! the arrow pointer, and a legacy 8x8 bitmap font and cursor used by the compositor demo scene. Pure code with no hardware access, so it is
 //! unit-tested on the host; the kernel only owns the framebuffer pointer and presents the result.
 //!
 //! Every drawing call clips against the canvas and the clip rectangle, so out-of-bounds,
@@ -12,6 +13,12 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::fmt;
 use font8x8::legacy::BASIC_LEGACY;
+
+mod font;
+mod shapes;
+
+pub use font::{Ellipsized, Font, FontError, Fonts, GlyphBitmap, Q6, q6_ceil};
+pub use shapes::{Corners, Pointer, isqrt};
 
 /// Packs 8-bit channels into xrgb8888.
 pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
@@ -141,6 +148,56 @@ impl<S: AsRef<[u32]> + AsMut<[u32]>> Canvas<S> {
 
     pub fn reset_clip(&mut self) {
         self.clip = (0, 0, self.w, self.h);
+    }
+
+    /// The current clip rectangle as (x0, y0, x1, y1), x1 and y1 exclusive.
+    pub fn clip_rect(&self) -> (i32, i32, i32, i32) {
+        self.clip
+    }
+
+    /// Narrows the clip to its intersection with (x, y, w, h) and returns the previous clip, to be
+    /// handed back to [`Canvas::restore_clip`]. An empty intersection clips everything.
+    pub fn push_clip(&mut self, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+        let old = self.clip;
+        let x0 = x.max(old.0);
+        let y0 = y.max(old.1);
+        let x1 = x.saturating_add(w).min(old.2);
+        let y1 = y.saturating_add(h).min(old.3);
+        self.clip = (x0, y0, x1.max(x0), y1.max(y0));
+        old
+    }
+
+    /// Restores a clip returned by [`Canvas::push_clip`].
+    pub fn restore_clip(&mut self, old: (i32, i32, i32, i32)) {
+        self.clip = old;
+    }
+
+    /// Vertical gradient from `c0` to `c1` with a 4x4 ordered dither, so a shallow gradient over
+    /// many rows shows no visible bands.
+    pub fn vgrad_dither(&mut self, x: i32, y: i32, w: i32, h: i32, c0: u32, c1: u32) {
+        const BAYER: [[i64; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+        let (cx0, _, cx1, _) = self.clip;
+        let (x0, x1) = (x.max(cx0), x.saturating_add(w).min(cx1));
+        if x0 >= x1 {
+            return;
+        }
+        for yy in self.visible_rows(y, h) {
+            let t = (yy as i64 - y as i64) * 65535 / (h as i64 - 1).max(1);
+            // each channel in 1/16 levels: value = (c0*(65535-t) + c1*t) / 65535, scaled by 16
+            let ch = |s: u32| {
+                let (a, b) = (((c0 >> s) & 255) as i64, ((c1 >> s) & 255) as i64);
+                (a * (65535 - t) + b * t) * 16 / 65535
+            };
+            let (r, g, b) = (ch(16), ch(8), ch(0));
+            let base = yy as usize * self.stride;
+            let by = (yy & 3) as usize;
+            let row = &mut self.px.as_mut()[base + x0 as usize..base + x1 as usize];
+            for (i, p) in row.iter_mut().enumerate() {
+                let th = BAYER[by][(x0 as usize + i) & 3];
+                let q = |v: i64| ((v + th) >> 4).clamp(0, 255) as u32;
+                *p = (q(r) << 16) | (q(g) << 8) | q(b);
+            }
+        }
     }
 
     /// Plots one pixel (alpha 255 = opaque), clipped.

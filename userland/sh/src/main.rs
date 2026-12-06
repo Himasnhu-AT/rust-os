@@ -14,12 +14,12 @@
 extern crate alloc;
 
 use alloc::{string::String, vec::Vec};
+use lineedit::{Done, IoError, LineReader, Reject};
 use linked_list_allocator::LockedHeap;
 use psinfo::{PsEntry, RECORD_SIZE};
 use userland::console::SysConsole;
 use userland::fs::{File, Fs};
 use userland::*;
-use lineedit::{Done, IoError, LineReader, Reject};
 use ush::{E, EFAULT, Res, Shell, Sys};
 
 /// Path of the script the shell runs.
@@ -134,10 +134,12 @@ fn parse_args(ptr: usize, len: usize) -> Option<Mode> {
     let mut it = a.iter();
     match (it.next(), it.next(), it.next()) {
         (None, ..) => Some(Mode::Script),
-        (Some("-i"), None, _) => Some(Mode::Interactive { home: String::from("/") }),
-        (Some("-i"), Some(home), None) if home.starts_with('/') => {
-            Some(Mode::Interactive { home: String::from(home) })
-        }
+        (Some("-i"), None, _) => Some(Mode::Interactive {
+            home: String::from("/"),
+        }),
+        (Some("-i"), Some(home), None) if home.starts_with('/') => Some(Mode::Interactive {
+            home: String::from(home),
+        }),
         _ => None,
     }
 }

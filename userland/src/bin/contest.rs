@@ -21,9 +21,21 @@ pub extern "C" fn _start() -> ! {
             bad += 1;
         }
     };
-    check("empty buffer", syscall(SYS_CONSOLE_READ, buf.as_mut_ptr() as u64, 0, 0), EINVAL);
-    check("buffer over the limit", syscall(SYS_CONSOLE_READ, buf.as_mut_ptr() as u64, 4097, 0), EINVAL);
-    check("timeout over the limit", syscall(SYS_CONSOLE_READ, buf.as_mut_ptr() as u64, 8, 60_001), EINVAL);
+    check(
+        "empty buffer",
+        syscall(SYS_CONSOLE_READ, buf.as_mut_ptr() as u64, 0, 0),
+        EINVAL,
+    );
+    check(
+        "buffer over the limit",
+        syscall(SYS_CONSOLE_READ, buf.as_mut_ptr() as u64, 4097, 0),
+        EINVAL,
+    );
+    check(
+        "timeout over the limit",
+        syscall(SYS_CONSOLE_READ, buf.as_mut_ptr() as u64, 8, 60_001),
+        EINVAL,
+    );
     let hostile: [u64; 8] = [
         0x4000_0000,
         0xFFFF_FF80_4008_0000,
@@ -35,7 +47,11 @@ pub extern "C" fn _start() -> ! {
         0x1_0000_0000 - 8,
     ];
     for p in hostile {
-        check("hostile pointer", syscall(SYS_CONSOLE_READ, p, 16, 0), EFAULT);
+        check(
+            "hostile pointer",
+            syscall(SYS_CONSOLE_READ, p, 16, 0),
+            EFAULT,
+        );
     }
     // a buffer that starts in mapped memory but runs off the end of the stack is refused as a whole
     check(

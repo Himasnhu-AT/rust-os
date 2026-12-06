@@ -32,7 +32,10 @@ impl Fs {
         if reply < 0 {
             return Err(FsError(reply as i32));
         }
-        let fs = Fs { ep, reply: reply as u64 };
+        let fs = Fs {
+            ep,
+            reply: reply as u64,
+        };
         // 1. give the server a send-only endpoint to answer on
         let tx = cap_derive(fs.reply, R_SEND | R_GRANT);
         if tx < 0 {
@@ -54,7 +57,12 @@ impl Fs {
         if tx < 0 {
             return Err(FsError(tx as i32));
         }
-        let r = fs.call_with(Request::AttachShm { pages: BUF_PAGES as u32 }, tx as u64);
+        let r = fs.call_with(
+            Request::AttachShm {
+                pages: BUF_PAGES as u32,
+            },
+            tx as u64,
+        );
         cap_close(tx as u64);
         cap_close(shm as u64);
         r?;
@@ -71,7 +79,10 @@ impl Fs {
 
     pub fn open(&self, path: &str, flags: u32) -> Res<File<'_>> {
         let r = self.call(Request::Open { flags, path })?;
-        Ok(File { fs: self, h: r.a as u32 })
+        Ok(File {
+            fs: self,
+            h: r.a as u32,
+        })
     }
     pub fn mkdir(&self, path: &str) -> Res<()> {
         self.call(Request::Mkdir { path }).map(|_| ())
@@ -201,10 +212,17 @@ impl File<'_> {
     }
 
     pub fn truncate(&self, len: u64) -> Res<()> {
-        self.fs.call(Request::Truncate { handle: self.h, len }).map(|_| ())
+        self.fs
+            .call(Request::Truncate {
+                handle: self.h,
+                len,
+            })
+            .map(|_| ())
     }
     pub fn stat(&self) -> Res<StatInfo> {
-        Ok(StatInfo::from_reply(&self.fs.call(Request::Fstat { handle: self.h })?))
+        Ok(StatInfo::from_reply(
+            &self.fs.call(Request::Fstat { handle: self.h })?,
+        ))
     }
     pub fn close(self) -> Res<()> {
         let r = self.fs.call(Request::Close { handle: self.h }).map(|_| ());
@@ -233,7 +251,10 @@ impl Control {
         if reply < 0 {
             return Err(FsError(reply as i32));
         }
-        let c = Control { ep, reply: reply as u64 };
+        let c = Control {
+            ep,
+            reply: reply as u64,
+        };
         let tx = cap_derive(c.reply, R_SEND | R_GRANT);
         if tx < 0 {
             return Err(FsError(tx as i32));
@@ -254,7 +275,13 @@ impl Control {
             return Err(FsError(EINVAL));
         }
         g[..groups.len()].copy_from_slice(groups);
-        let r = Request::Bind { badge, uid, gid, groups: g, ngroups: groups.len() as u8 };
+        let r = Request::Bind {
+            badge,
+            uid,
+            gid,
+            groups: g,
+            ngroups: groups.len() as u8,
+        };
         self.call(r, NO_CAP).map(|_| ())
     }
 

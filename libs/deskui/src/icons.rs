@@ -1,0 +1,128 @@
+//! Vector dock icons drawn from anti-aliased primitives (no bitmaps).
+use crate::theme::*;
+use gfx::{Canvas, Corners, rgb};
+
+/// Pixels to 1/16 pixel units.
+const fn f(v: i32) -> i32 {
+    v * 16
+}
+
+/// Same, from tenths of a pixel.
+const fn t(v: i32) -> i32 {
+    v * 16 / 10
+}
+
+fn tile<S: AsRef<[u32]> + AsMut<[u32]>>(
+    c: &mut Canvas<S>,
+    x: i32,
+    y: i32,
+    top: u32,
+    bottom: u32,
+    a: u32,
+) {
+    c.rrect_grad_aa(x, y, DOCK_ICON, DOCK_ICON, 14, top, bottom, a, Corners::ALL);
+    c.rrect_stroke(
+        x,
+        y,
+        DOCK_ICON,
+        DOCK_ICON,
+        14,
+        1,
+        rgb(255, 255, 255),
+        a * 40 / 255,
+        Corners::ALL,
+    );
+}
+
+/// Draws dock icon `i` (see `DOCK`) with its tile's top-left corner at (x, y). `a` is the opacity.
+pub fn dock_icon<S: AsRef<[u32]> + AsMut<[u32]>>(
+    c: &mut Canvas<S>,
+    i: usize,
+    x: i32,
+    y: i32,
+    a: u32,
+) {
+    let w = rgb(255, 255, 255);
+    match i {
+        0 => {
+            // Terminal: a prompt chevron and a cursor bar
+            tile(c, x, y, rgb(52, 58, 78), rgb(24, 26, 36), a);
+            c.capsule16(f(x + 17), f(y + 19), f(x + 27), f(y + 28), t(36), w, a);
+            c.capsule16(f(x + 27), f(y + 28), f(x + 17), f(y + 37), t(36), w, a);
+            c.capsule16(
+                f(x + 31),
+                f(y + 38),
+                f(x + 40),
+                f(y + 38),
+                t(36),
+                rgb(118, 206, 156),
+                a,
+            );
+        }
+        1 => {
+            // Monitor: a heartbeat trace
+            tile(c, x, y, rgb(70, 206, 150), rgb(28, 136, 98), a);
+            let pts = [(11, 30), (19, 30), (24, 16), (31, 42), (37, 27), (45, 27)];
+            for p in pts.windows(2) {
+                c.capsule16(
+                    f(x + p[0].0),
+                    f(y + p[0].1),
+                    f(x + p[1].0),
+                    f(y + p[1].1),
+                    t(34),
+                    w,
+                    a,
+                );
+            }
+        }
+        2 => {
+            // About: an "i" in a ring
+            tile(c, x, y, ACCENT, ACCENT_DEEP, a);
+            c.ring16(f(x + 28), f(y + 28), f(14), t(30), w, a);
+            c.disc16(f(x + 28), f(y + 20), t(24), w, a);
+            c.capsule16(f(x + 28), f(y + 27), f(x + 28), f(y + 36), t(40), w, a);
+        }
+        3 => {
+            // Files: a folder
+            tile(c, x, y, rgb(246, 188, 76), rgb(214, 134, 40), a);
+            c.rrect_aa(x + 14, y + 16, 14, 8, 3, w, a * 200 / 255, Corners::TOP);
+            c.rrect_aa(x + 14, y + 21, 28, 20, 4, w, a, Corners::ALL);
+        }
+        4 => {
+            // Editor: a pencil
+            tile(c, x, y, rgb(232, 108, 152), rgb(176, 62, 108), a);
+            c.capsule16(f(x + 19), f(y + 37), f(x + 36), f(y + 20), t(70), w, a);
+            c.capsule16(
+                f(x + 15),
+                f(y + 42),
+                f(x + 24),
+                f(y + 42),
+                t(26),
+                w,
+                a * 200 / 255,
+            );
+        }
+        _ => {
+            // Settings: a gear
+            tile(c, x, y, rgb(150, 156, 176), rgb(96, 102, 124), a);
+            const DIR: [(i32, i32); 8] = [
+                (1000, 0),
+                (707, 707),
+                (0, 1000),
+                (-707, 707),
+                (-1000, 0),
+                (-707, -707),
+                (0, -1000),
+                (707, -707),
+            ];
+            let (cx, cy) = (f(x + 28), f(y + 28));
+            for (dx, dy) in DIR {
+                let at = |r: i32| (cx + dx * r / 1000, cy + dy * r / 1000);
+                let (x0, y0) = at(f(11));
+                let (x1, y1) = at(f(15));
+                c.capsule16(x0, y0, x1, y1, t(46), w, a);
+            }
+            c.ring16(cx, cy, f(10), t(50), w, a);
+        }
+    }
+}

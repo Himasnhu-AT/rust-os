@@ -3,13 +3,16 @@
 
 use userland::*;
 
-use userland::fs::*;
 use fsproto::wire::*;
+use userland::fs::*;
 
 fn check(cond: bool, code: u64) {
     if !cond {
         print("vfs-client2: check failed #");
-        print(core::str::from_utf8(&[b'0' + (code / 10) as u8, b'0' + (code % 10) as u8]).unwrap_or("?"));
+        print(
+            core::str::from_utf8(&[b'0' + (code / 10) as u8, b'0' + (code % 10) as u8])
+                .unwrap_or("?"),
+        );
         print("\n");
         exit(code);
     }
@@ -36,12 +39,17 @@ pub extern "C" fn _start() -> ! {
         }
     };
     let mut b = [0u8; 64];
-    check(shared.read(0, &mut b) == Ok(13) && &b[..13] == b"from client 1", 12);
+    check(
+        shared.read(0, &mut b) == Ok(13) && &b[..13] == b"from client 1",
+        12,
+    );
 
     // handle numbers are per client: client 1 had many open, this client only has one
     let other = fs.open("/data/shared", O_READ).unwrap_or_else(|_| exit(13));
     check(other.handle() == 1, 14);
-    let mine = fs.open("/c2", O_READ | O_WRITE | O_CREATE).unwrap_or_else(|_| exit(15));
+    let mine = fs
+        .open("/c2", O_READ | O_WRITE | O_CREATE)
+        .unwrap_or_else(|_| exit(15));
     check(mine.write(0, b"private to client 2") == Ok(19), 16);
     check(mine.read(0, &mut b) == Ok(19) && &b[..7] == b"private", 17);
     // reading a handle this client never opened fails, even though client 1 has that number open

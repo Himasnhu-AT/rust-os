@@ -16,7 +16,7 @@ kernel tests; nothing else is needed.
 | Full headless boot test | `sh scripts/ktest.sh` | boots the kernel in QEMU and checks 100+ output lines: MMU audit, scheduler, IPC, file service, shell session, **scripted login**, virtio-blk, virtio-net (DHCP + ping), compositor checksum |
 | Same, without devices | `KTEST_NO_DISK=1 sh scripts/ktest.sh`, `KTEST_NO_NET=1 sh scripts/ktest.sh` | the explicit "device missing" paths |
 | Kernel fault tests | `sh scripts/fault-tests.sh` | W^X violation, kernel stack overflow (thread and boot stack), heap exhaustion each end in the expected diagnostic |
-| Desktop in a window | `cargo krun` | virtio-gpu desktop with mouse and keyboard, dock, Terminal running `fsh` |
+| Desktop in a window | `cargo krun` | virtio-gpu desktop with anti-aliased fonts, mouse and keyboard, dock, damage-region repaint, Terminal running `fsh` |
 | Build only | `cargo kbuild` | |
 
 Heavy commands are best run one at a time; the boot test takes about a minute after the first build.
@@ -47,8 +47,8 @@ Working and tested:
 - **Users:** `authd` (Argon2id verified against RFC 9106 vectors), lockout, `login`, `sh`, uid/gid permission checks.
 - **Storage:** `ffs` (checksummed, journaled, fsck-checked; crash-tested at every write) and a virtio-blk driver, as libraries; not yet mounted by `vfsd`.
 - **Network:** virtio-net, ARP, IPv4, ICMP, UDP, DHCP, DNS (host-tested, boot-tested against QEMU user networking). No TCP or sockets yet.
-- **GUI:** the compositor and widget toolkit exist as host-tested libraries and render a checksummed scene headlessly; the on-screen desktop still runs
-  the older in-kernel Terminal. They are not connected yet.
+- **GUI:** the compositor and widget toolkit exist as host-tested libraries and render a checksummed scene headlessly; the on-screen desktop (`libs/deskui`, host-tested, with anti-aliased fonts) still runs
+  the older in-kernel Terminal. The compositor and the desktop are not connected yet.
 
 Not done (see the roadmap for the plan): persistent root filesystem, TCP/sockets/TLS, SMP, graphical session on the new compositor and apps, memory
 quotas, KASLR/PAC/BTI, CI matrix with fuzzing and Miri. Known weak spot: the kernel scheduler is a single-CPU round-robin without priorities.

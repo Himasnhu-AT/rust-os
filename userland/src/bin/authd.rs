@@ -24,7 +24,9 @@ use authd::argon2::{Block, ZERO_BLOCK};
 use authd::auth::{AuthError, Authenticator};
 use authd::defaults::{DEV_PARAMS, DEV_POLICY};
 use authd::userdb::UserDb;
-use authproto::{AUTHD_BADGE, BOOT_MSG, MAX_HOME, MAX_MSG, Reply, Request, SESSION_BADGE_BASE, Status};
+use authproto::{
+    AUTHD_BADGE, BOOT_MSG, MAX_HOME, MAX_MSG, Reply, Request, SESSION_BADGE_BASE, Status,
+};
 use linked_list_allocator::LockedHeap;
 use userland::fs::{Control, Fs};
 use userland::*;
@@ -59,15 +61,21 @@ fn wipe(b: &mut [u8]) {
 }
 
 fn read_text(fs: &Fs, path: &str) -> String {
-    let f = fs
-        .open(path, fsproto::wire::O_READ)
-        .unwrap_or_else(|e| die(2, &alloc::format!("cannot open {path}: {}", fsproto::wire::status_msg(e.0))));
+    let f = fs.open(path, fsproto::wire::O_READ).unwrap_or_else(|e| {
+        die(
+            2,
+            &alloc::format!("cannot open {path}: {}", fsproto::wire::status_msg(e.0)),
+        )
+    });
     let mut data = Vec::new();
     let mut chunk = [0u8; 2048];
     loop {
-        let n = f
-            .read(data.len() as u64, &mut chunk)
-            .unwrap_or_else(|e| die(2, &alloc::format!("cannot read {path}: {}", fsproto::wire::status_msg(e.0))));
+        let n = f.read(data.len() as u64, &mut chunk).unwrap_or_else(|e| {
+            die(
+                2,
+                &alloc::format!("cannot read {path}: {}", fsproto::wire::status_msg(e.0)),
+            )
+        });
         if n == 0 {
             break;
         }
@@ -102,7 +110,10 @@ struct Service {
 impl Service {
     fn login(&mut self, ep: u64, user: &str, password: &[u8]) {
         let now = uptime_ms();
-        match self.auth.authenticate(user, password, now, &mut self.scratch) {
+        match self
+            .auth
+            .authenticate(user, password, now, &mut self.scratch)
+        {
             Ok(cred) => self.accept(ep, user, &cred),
             Err(AuthError::Denied) | Err(AuthError::PasswordTooLong) => {
                 reply(ep, Status::Denied, 0, "", NO_CAP);
@@ -115,7 +126,9 @@ impl Service {
                 reply(ep, Status::Busy, 0, "", NO_CAP);
             }
             Err(e) => {
-                print(&alloc::format!("authd: login of a correct password failed: {e:?}\n"));
+                print(&alloc::format!(
+                    "authd: login of a correct password failed: {e:?}\n"
+                ));
                 reply(ep, Status::Failed, 0, "", NO_CAP);
             }
         }
@@ -136,8 +149,14 @@ impl Service {
         let Some(next) = badge.checked_add(1) else {
             die(5, "session badges exhausted");
         };
-        if let Err(e) = self.control.bind(badge, cred.uid(), cred.gid(), cred.supplementary()) {
-            print(&alloc::format!("authd: file service refused the binding: {}\n", fsproto::wire::status_msg(e.0)));
+        if let Err(e) = self
+            .control
+            .bind(badge, cred.uid(), cred.gid(), cred.supplementary())
+        {
+            print(&alloc::format!(
+                "authd: file service refused the binding: {}\n",
+                fsproto::wire::status_msg(e.0)
+            ));
             reply(ep, Status::Failed, 0, "", NO_CAP);
             return;
         }
@@ -170,7 +189,10 @@ impl Service {
                 reply(ep, Status::LoggedOut, 0, "", NO_CAP);
             }
             Err(e) => {
-                print(&alloc::format!("authd: unbind failed: {}\n", fsproto::wire::status_msg(e.0)));
+                print(&alloc::format!(
+                    "authd: unbind failed: {}\n",
+                    fsproto::wire::status_msg(e.0)
+                ));
                 reply(ep, Status::Failed, 0, "", NO_CAP);
             }
         }
@@ -198,15 +220,25 @@ pub extern "C" fn _start() -> ! {
     if own < 0 {
         die(2, "cannot derive the service session capability");
     }
-    let fs = Fs::connect(own as u64)
-        .unwrap_or_else(|e| die(2, &alloc::format!("cannot open a file service session: {}", fsproto::wire::status_msg(e.0))));
+    let fs = Fs::connect(own as u64).unwrap_or_else(|e| {
+        die(
+            2,
+            &alloc::format!(
+                "cannot open a file service session: {}",
+                fsproto::wire::status_msg(e.0)
+            ),
+        )
+    });
     let (passwd, group, shadow) = (
         read_text(&fs, "/etc/passwd"),
         read_text(&fs, "/etc/group"),
         read_text(&fs, "/etc/shadow"),
     );
     let db = UserDb::parse(&passwd, &group, &shadow).unwrap_or_else(|e| {
-        die(3, &alloc::format!("{:?}:{}: {:?}", e.file, e.line, e.reason))
+        die(
+            3,
+            &alloc::format!("{:?}:{}: {:?}", e.file, e.line, e.reason),
+        )
     });
     drop((passwd, group, shadow));
     let auth = Authenticator::new(db, DEV_POLICY, DEV_PARAMS)
@@ -215,11 +247,19 @@ pub extern "C" fn _start() -> ! {
     if blocks > SCRATCH_LIMIT_BLOCKS {
         die(
             4,
-            &alloc::format!("a stored hash needs {blocks} KiB of scratch memory, more than the {SCRATCH_LIMIT_BLOCKS} this service has"),
+            &alloc::format!(
+                "a stored hash needs {blocks} KiB of scratch memory, more than the {SCRATCH_LIMIT_BLOCKS} this service has"
+            ),
         );
     }
     let control = Control::connect(root).unwrap_or_else(|e| {
-        die(2, &alloc::format!("cannot open the control channel: {}", fsproto::wire::status_msg(e.0)))
+        die(
+            2,
+            &alloc::format!(
+                "cannot open the control channel: {}",
+                fsproto::wire::status_msg(e.0)
+            ),
+        )
     });
     let mut svc = Service {
         auth,

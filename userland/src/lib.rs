@@ -287,7 +287,12 @@ pub fn args<'a>(ptr: usize, len: usize) -> Result<spawnargs::Args<'a>, spawnargs
 /// timeout_ms passes (-ETIMEDOUT; FOREVER waits without limit, 0 only looks), or input was lost
 /// since the last call (-EOVERFLOW, nothing consumed), or the process is killed.
 pub fn console_read(buf: &mut [u8], timeout_ms: u64) -> i64 {
-    syscall(SYS_CONSOLE_READ, buf.as_mut_ptr() as u64, buf.len() as u64, timeout_ms)
+    syscall(
+        SYS_CONSOLE_READ,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+        timeout_ms,
+    )
 }
 
 #[panic_handler]

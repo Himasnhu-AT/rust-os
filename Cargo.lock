@@ -25,6 +25,14 @@ name = "conin"
 version = "0.1.0"
 
 [[package]]
+name = "deskui"
+version = "0.1.0"
+dependencies = [
+ "gfx",
+ "wm",
+]
+
+[[package]]
 name = "elf"
 version = "0.1.0"
 
@@ -75,6 +83,7 @@ version = "0.0.3"
 dependencies = [
  "blkdev",
  "conin",
+ "deskui",
  "elf",
  "fdt",
  "fsh",

@@ -69,7 +69,9 @@ struct Link {
 
 fn send_reply(reply: i64, r: &Reply) -> bool {
     let mut m = [0u8; MAX_MSG];
-    let Ok(n) = r.encode(&mut m) else { return false };
+    let Ok(n) = r.encode(&mut m) else {
+        return false;
+    };
     send_timeout(reply as u64, &m[..n], NO_CAP, REPLY_TIMEOUT_MS) == 0
 }
 
@@ -79,7 +81,11 @@ pub extern "C" fn _start() -> ! {
     // SAFETY: HEAP is a private static handed to the allocator exactly once, before any allocation.
     unsafe { ALLOC.lock().init((&raw mut HEAP).cast::<u8>(), HEAP_SIZE) };
     let mut server = Server::new(FS_CAPACITY);
-    let mut links = [Link { reply: -1, base: None, mapped: false }; MAX_SESSIONS];
+    let mut links = [Link {
+        reply: -1,
+        base: None,
+        mapped: false,
+    }; MAX_SESSIONS];
     print("vfsd: serving\n");
     // the control channel's reply endpoint (-1 = not attached)
     let mut ctl_reply: i64 = -1;

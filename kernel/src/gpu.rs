@@ -141,14 +141,22 @@ impl Gpu {
         true
     }
 
-    /// Pushes the whole framebuffer to the host display.
-    pub fn flush(&mut self, w: u32, h: u32) {
+    /// Pushes the rectangle (x, y, w, h) of the framebuffer, whose rows are `pitch` pixels long, to
+    /// the host display. The caller keeps the rectangle inside the scanout.
+    pub fn flush_rect(&mut self, x: u32, y: u32, w: u32, h: u32, pitch: u32) {
         self.header(56, 0x105);
+        self.put32(24, x);
+        self.put32(28, y);
         self.put32(32, w);
         self.put32(36, h);
+        let off = (y as u64 * pitch as u64 + x as u64) * 4;
+        self.put32(40, off as u32);
+        self.put32(44, (off >> 32) as u32);
         self.put32(48, self.res);
         self.submit(56, 24);
         self.header(48, 0x104);
+        self.put32(24, x);
+        self.put32(28, y);
         self.put32(32, w);
         self.put32(36, h);
         self.put32(40, self.res);

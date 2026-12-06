@@ -10,15 +10,15 @@ pub extern "C" fn _start() -> ! {
     const EFAULT: i64 = -14;
     const EINVAL: i64 = -22;
     let tests: [(u64, u64); 9] = [
-        (0x4000_0000, 16),            // physical RAM base (no identity map any more)
-        (0xFFFF_FF80_4008_0000, 16),  // kernel text at its higher-half address
-        (0xFFFF_FF80_0900_0000, 16),  // UART through the kernel's device mapping
-        (0xFFFF_FF80_6000_0000, 16),  // just past the end of RAM in the linear map
-        (0x0900_0000, 16),            // device memory (UART)
-        (0, 16),                      // null
-        (0x1_3000_0000, 16),          // inside the user window but unmapped
-        (u64::MAX - 4, 16),           // wraps around the address space
-        (0x1_0000_0000 - 8, 16),      // straddles the end of kernel memory / start of user memory
+        (0x4000_0000, 16),           // physical RAM base (no identity map any more)
+        (0xFFFF_FF80_4008_0000, 16), // kernel text at its higher-half address
+        (0xFFFF_FF80_0900_0000, 16), // UART through the kernel's device mapping
+        (0xFFFF_FF80_6000_0000, 16), // just past the end of RAM in the linear map
+        (0x0900_0000, 16),           // device memory (UART)
+        (0, 16),                     // null
+        (0x1_3000_0000, 16),         // inside the user window but unmapped
+        (u64::MAX - 4, 16),          // wraps around the address space
+        (0x1_0000_0000 - 8, 16),     // straddles the end of kernel memory / start of user memory
     ];
     let mut bad = 0;
     for (ptr, len) in tests {

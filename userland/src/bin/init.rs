@@ -119,7 +119,13 @@ pub extern "C" fn _start() -> ! {
         if let Some(d) = svc[i].needs
             && !svc[d].ready
         {
-            say(&["init: skipping ", svc[i].name, ": ", svc[d].name, " is not ready\n"]);
+            say(&[
+                "init: skipping ",
+                svc[i].name,
+                ": ",
+                svc[d].name,
+                " is not ready\n",
+            ]);
             svc[i].state = State::Skipped;
             continue;
         }
@@ -132,7 +138,13 @@ pub extern "C" fn _start() -> ! {
                 svc[i].ready = true;
                 say(&["init: ", svc[i].name, " ready\n"]);
             } else {
-                say(&["init: ", svc[i].name, " not ready after ", num(svc[i].ready_ms, &mut nbuf), " ms, killing\n"]);
+                say(&[
+                    "init: ",
+                    svc[i].name,
+                    " not ready after ",
+                    num(svc[i].ready_ms, &mut nbuf),
+                    " ms, killing\n",
+                ]);
                 kill(svc[i].pid);
             }
         }
@@ -147,13 +159,20 @@ pub extern "C" fn _start() -> ! {
         for s in svc.iter_mut() {
             if let State::Backoff(at) = s.state {
                 if at <= now {
-                    say(&["init: restarting ", s.name, " (", num(s.restarts as u64, &mut nbuf), ")\n"]);
+                    say(&[
+                        "init: restarting ",
+                        s.name,
+                        " (",
+                        num(s.restarts as u64, &mut nbuf),
+                        ")\n",
+                    ]);
                     spawn_service(s, ready_ep);
                 } else {
                     next = Some(next.map_or(at, |n: u64| n.min(at)));
                 }
             }
-            if s.state == State::Running && s.kill_after_ms > 0 && now >= started + s.kill_after_ms {
+            if s.state == State::Running && s.kill_after_ms > 0 && now >= started + s.kill_after_ms
+            {
                 say(&["init: killing ", s.name, "\n"]);
                 kill(s.pid);
                 s.kill_after_ms = 0;
@@ -179,7 +198,10 @@ pub extern "C" fn _start() -> ! {
         if pid < 0 {
             exit(3);
         }
-        let Some(s) = svc.iter_mut().find(|s| s.pid == pid && s.state == State::Running) else {
+        let Some(s) = svc
+            .iter_mut()
+            .find(|s| s.pid == pid && s.state == State::Running)
+        else {
             continue;
         };
         let mut cbuf = [0u8; 20];
@@ -189,13 +211,33 @@ pub extern "C" fn _start() -> ! {
         } else if s.policy == Restart::OnFailure && s.restarts < s.max_restarts {
             let delay = BACKOFF_BASE_MS << s.restarts;
             s.restarts += 1;
-            say(&["init: ", s.name, " failed with status ", num(code as u64, &mut cbuf), ", restart in ", num(delay, &mut nbuf), " ms\n"]);
+            say(&[
+                "init: ",
+                s.name,
+                " failed with status ",
+                num(code as u64, &mut cbuf),
+                ", restart in ",
+                num(delay, &mut nbuf),
+                " ms\n",
+            ]);
             s.state = State::Backoff(uptime_ms() + delay);
         } else if s.policy == Restart::OnFailure {
-            say(&["init: ", s.name, " failed permanently after ", num(s.restarts as u64, &mut nbuf), " restarts\n"]);
+            say(&[
+                "init: ",
+                s.name,
+                " failed permanently after ",
+                num(s.restarts as u64, &mut nbuf),
+                " restarts\n",
+            ]);
             s.state = State::Failed;
         } else {
-            say(&["init: ", s.name, " exited with status ", num(code as u64, &mut cbuf), "\n"]);
+            say(&[
+                "init: ",
+                s.name,
+                " exited with status ",
+                num(code as u64, &mut cbuf),
+                "\n",
+            ]);
             s.state = State::Failed;
         }
     }
@@ -212,6 +254,17 @@ impl Service {
         needs: Option<usize>,
         kill_after_ms: u64,
     ) -> Service {
-        Service { name, policy, max_restarts, ready_ms, needs, kill_after_ms, restarts: 0, pid: -1, state: State::Pending, ready: false }
+        Service {
+            name,
+            policy,
+            max_restarts,
+            ready_ms,
+            needs,
+            kill_after_ms,
+            restarts: 0,
+            pid: -1,
+            state: State::Pending,
+            ready: false,
+        }
     }
 }
