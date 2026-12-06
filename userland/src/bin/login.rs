@@ -1,0 +1,213 @@
+//! The text login. Prompts on the console, asks authd to check the name and password, and starts
+//! `sh` as that user: the shell is given the file-service session capability authd made for this
+//! login (its identity is bound at the file service; the shell cannot claim another).
+//!
+//! Handle 0 is a send capability for authd's request endpoint. Options: `--sessions N` leaves
+//! after N completed sessions (used by the boot test); without it login runs forever.
+//!
+//! Every failure to authenticate prints the same line, whether the name exists or not.
+#![no_std]
+#![no_main]
+
+use authproto::{MAX_HOME, MAX_MSG, MAX_PASSWORD, MAX_USER, Reply, Request, Status, wait_seconds};
+use lineedit::{Done, IoError, LineReader};
+use userland::console::SysConsole;
+use userland::*;
+
+/// How long a prompt waits for the next key before it gives up (the kernel allows at most 60 s).
+const IDLE_MS: u64 = 60_000;
+/// How long to wait for authd to take a request, and for its answer (one Argon2 hash and more).
+const SEND_MS: u64 = 10_000;
+const ANSWER_MS: u64 = 60_000;
+
+enum Answer {
+    Granted { session: u64, cap: u64, home: [u8; MAX_HOME], home_len: usize },
+    Denied,
+    LoggedOut,
+    Locked(u64),
+    Busy,
+    Failed,
+    /// The service did not take the request or did not answer (a negative system call status).
+    Unavailable(i64),
+    /// An answer that does not decode or make sense.
+    Garbled,
+}
+
+fn ask(req: &Request) -> Answer {
+    let reply_ep = ep_create();
+    if reply_ep < 0 {
+        return Answer::Unavailable(reply_ep);
+    }
+    let reply_ep = reply_ep as u64;
+    let tx = cap_derive(reply_ep, R_SEND | R_GRANT);
+    if tx < 0 {
+        cap_close(reply_ep);
+        return Answer::Unavailable(tx);
+    }
+    let mut m = [0u8; MAX_MSG];
+    let Ok(n) = req.encode(&mut m) else {
+        cap_close(tx as u64);
+        cap_close(reply_ep);
+        return Answer::Garbled;
+    };
+    let s = send_timeout(0, &m[..n], tx as u64, SEND_MS);
+    m.fill(0);
+    core::hint::black_box(&m);
+    cap_close(tx as u64);
+    if s < 0 {
+        cap_close(reply_ep);
+        return Answer::Unavailable(s);
+    }
+    let mut b = [0u8; 256];
+    let (n, cap, _) = recv_full(reply_ep, &mut b, ANSWER_MS);
+    cap_close(reply_ep);
+    if n < 0 {
+        return Answer::Unavailable(n);
+    }
+    let a = match Reply::decode(&b[..n as usize]) {
+        Ok(r) => match r.status {
+            Status::Ok if cap >= 0 => {
+                let mut home = [0u8; MAX_HOME];
+                home[..r.home.len()].copy_from_slice(r.home.as_bytes());
+                return Answer::Granted { session: r.value, cap: cap as u64, home, home_len: r.home.len() };
+            }
+            Status::Ok => Answer::Garbled, // a granted login without its capability
+            Status::Denied => Answer::Denied,
+            Status::Locked => Answer::Locked(r.value),
+            Status::Busy => Answer::Busy,
+            Status::Failed | Status::BadRequest => Answer::Failed,
+            Status::LoggedOut => Answer::LoggedOut,
+        },
+        Err(_) => Answer::Garbled,
+    };
+    if cap >= 0 {
+        cap_close(cap as u64); // a capability that came with a refusal is not wanted
+    }
+    a
+}
+
+fn usage() -> ! {
+    print("usage: login [--sessions N]\n");
+    exit(2)
+}
+
+fn parse_args(ptr: usize, len: usize) -> u64 {
+    let Ok(a) = args(ptr, len) else { usage() };
+    let mut it = a.iter();
+    match (it.next(), it.next(), it.next()) {
+        (None, ..) => 0,
+        (Some("--sessions"), Some(n), None) => match n.parse::<u64>() {
+            Ok(v) if v >= 1 && n.bytes().all(|b| b.is_ascii_digit()) && !n.starts_with('0') => v,
+            _ => usage(),
+        },
+        _ => usage(),
+    }
+}
+
+fn run_session(user: &str, session: u64, cap: u64, home: &str) -> bool {
+    uprintln!("login: starting a session for {user}");
+    let pid = spawn_args("sh", &["-i", home], cap, R_SEND);
+    cap_close(cap);
+    if pid < 0 {
+        uprintln!("login: cannot start the shell (error {pid})");
+    } else {
+        loop {
+            let (p, code) = wait();
+            if p == pid {
+                uprintln!("login: session ended (status {code})");
+                break;
+            }
+            if p < 0 {
+                uprintln!("login: lost track of the shell (error {p})");
+                break;
+            }
+        }
+    }
+    // the identity is revoked at the file service whether or not the shell ran
+    match ask(&Request::Logout { session }) {
+        Answer::LoggedOut => true,
+        _ => {
+            uprintln!("login: the login service did not confirm the logout");
+            false
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".text._start")]
+pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
+    let limit = parse_args(ptr, len);
+    let mut con = SysConsole;
+    let mut rd = LineReader::new(MAX_PASSWORD);
+    let mut done = 0u64;
+    loop {
+        print("login: ");
+        let mut user = [0u8; MAX_USER];
+        let user_len = match rd.read_line(&mut con, true, IDLE_MS) {
+            Ok(Done::Line) if rd.line().is_empty() => continue,
+            Ok(Done::Line) if rd.line().len() <= MAX_USER => {
+                user[..rd.line().len()].copy_from_slice(rd.line().as_bytes());
+                Some(rd.line().len())
+            }
+            Ok(Done::Line) | Ok(Done::Rejected(_)) => None, // cannot be a user name
+            Ok(Done::Interrupted) | Ok(Done::Eof) => continue,
+            Err(IoError::Timeout) => continue,
+            Err(IoError::Lost) => {
+                print("\nlogin: console input was lost; start again\n");
+                continue;
+            }
+            Err(IoError::Other(e)) => {
+                uprintln!("login: console read failed ({e})");
+                exit(1)
+            }
+        };
+        print("Password: ");
+        let pw_ok = match rd.read_line(&mut con, false, IDLE_MS) {
+            Ok(Done::Line) => true,
+            Ok(Done::Rejected(_)) => false,
+            Ok(Done::Interrupted) | Ok(Done::Eof) => continue,
+            Err(IoError::Timeout) => {
+                print("\nlogin: timed out\n");
+                continue;
+            }
+            Err(IoError::Lost) => {
+                print("\nlogin: console input was lost; start again\n");
+                continue;
+            }
+            Err(IoError::Other(e)) => {
+                uprintln!("login: console read failed ({e})");
+                exit(1)
+            }
+        };
+        let answer = match (user_len, pw_ok) {
+            (Some(n), true) => {
+                let user = core::str::from_utf8(&user[..n]).unwrap_or("");
+                ask(&Request::Login { user, password: rd.line().as_bytes() })
+            }
+            // a name or password that cannot be real is refused here, with the same answer
+            _ => Answer::Denied,
+        };
+        match answer {
+            Answer::Granted { session, cap, home, home_len } => {
+                let user = core::str::from_utf8(&user[..user_len.unwrap_or(0)]).unwrap_or("");
+                let home = core::str::from_utf8(&home[..home_len]).unwrap_or("/");
+                run_session(user, session, cap, home);
+                done += 1;
+                if limit != 0 && done >= limit {
+                    print("login: done\n");
+                    exit(0)
+                }
+            }
+            Answer::Denied => print("Login incorrect\n"),
+            Answer::Locked(ms) => {
+                uprintln!("Login locked: too many failed attempts, try again in {} seconds", wait_seconds(ms))
+            }
+            Answer::Busy => print("Login unavailable: too many failed attempts, try again later\n"),
+            Answer::Failed => print("login: the login service could not start the session\n"),
+            Answer::Unavailable(e) => uprintln!("login: the login service did not answer (error {e})"),
+            Answer::Garbled | Answer::LoggedOut => {
+                print("login: unintelligible answer from the login service\n")
+            }
+        }
+    }
+}

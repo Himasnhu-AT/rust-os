@@ -1,0 +1,519 @@
+//! The login service's wire protocol, between the login program and authd, plus the identities and
+//! limits both sides and the installer must agree on.
+//!
+//! A request carries the reply endpoint as its capability; an accepted login's reply carries the
+//! new file-service session capability. Decoding is strict (unknown opcodes, truncated or trailing
+//! bytes, over-long or non-UTF-8 fields are errors). Every failure the caller can observe about a
+//! name or password is the same status, [Status::Denied].
+#![no_std]
+#![forbid(unsafe_code)]
+
+pub const MAX_MSG: usize = 256;
+/// Longest user name (the same limit as /etc/passwd names).
+pub const MAX_USER: usize = 32;
+/// Longest password accepted from the console.
+pub const MAX_PASSWORD: usize = 128;
+/// Longest home directory a reply carries.
+pub const MAX_HOME: usize = 120;
+
+/// The first message authd receives: it carries (as its capability) the file service's root
+/// capability. Anything else first is a startup error.
+pub const BOOT_MSG: &[u8] = b"ferrite-authd-boot-v1";
+/// The service account authd runs as: owner of /etc/shadow.
+pub const AUTHD_UID: u32 = 50;
+pub const AUTHD_GID: u32 = 50;
+/// The file-service badge authd's own session uses.
+pub const AUTHD_BADGE: u64 = 0x4155_5448_4400_0001;
+/// Badges for login sessions are allocated upwards from here, never reused.
+pub const SESSION_BADGE_BASE: u64 = 0x4c4f_4749_4e00_0000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireError {
+    BadOp,
+    Truncated,
+    Trailing,
+    /// A field longer than its limit.
+    TooLong,
+    /// A user name or home that is not valid UTF-8 or contains NUL or control characters.
+    BadString,
+    NoSpace,
+    /// A reply whose status and value do not go together.
+    BadReply,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Request<'a> {
+    /// Check a name and password. The capability sent with the message is the reply endpoint.
+    Login { user: &'a str, password: &'a [u8] },
+    /// End a login session created by this service.
+    Logout { session: u64 },
+}
+
+const OP_LOGIN: u8 = 1;
+const OP_LOGOUT: u8 = 2;
+
+fn put(out: &mut [u8], n: &mut usize, b: &[u8]) -> Result<(), WireError> {
+    let end = n.checked_add(b.len()).ok_or(WireError::NoSpace)?;
+    out.get_mut(*n..end)
+        .ok_or(WireError::NoSpace)?
+        .copy_from_slice(b);
+    *n = end;
+    Ok(())
+}
+
+fn text_ok(s: &str, max: usize) -> Result<(), WireError> {
+    if s.len() > max {
+        return Err(WireError::TooLong);
+    }
+    if s.chars().any(|c| c.is_control()) {
+        return Err(WireError::BadString);
+    }
+    Ok(())
+}
+
+struct In<'a> {
+    b: &'a [u8],
+    n: usize,
+}
+
+impl<'a> In<'a> {
+    fn take(&mut self, k: usize) -> Result<&'a [u8], WireError> {
+        let end = self.n.checked_add(k).ok_or(WireError::Truncated)?;
+        let s = self.b.get(self.n..end).ok_or(WireError::Truncated)?;
+        self.n = end;
+        Ok(s)
+    }
+    fn u8(&mut self) -> Result<u8, WireError> {
+        Ok(self.take(1)?[0])
+    }
+    fn u64(&mut self) -> Result<u64, WireError> {
+        let mut a = [0u8; 8];
+        a.copy_from_slice(self.take(8)?);
+        Ok(u64::from_le_bytes(a))
+    }
+    fn done(&self) -> Result<(), WireError> {
+        if self.n == self.b.len() {
+            Ok(())
+        } else {
+            Err(WireError::Trailing)
+        }
+    }
+}
+
+impl<'a> Request<'a> {
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, WireError> {
+        let mut n = 0;
+        match *self {
+            Request::Login { user, password } => {
+                text_ok(user, MAX_USER)?;
+                if password.len() > MAX_PASSWORD {
+                    return Err(WireError::TooLong);
+                }
+                put(out, &mut n, &[OP_LOGIN, user.len() as u8])?;
+                put(out, &mut n, user.as_bytes())?;
+                put(out, &mut n, &[password.len() as u8])?;
+                put(out, &mut n, password)?;
+            }
+            Request::Logout { session } => {
+                put(out, &mut n, &[OP_LOGOUT])?;
+                put(out, &mut n, &session.to_le_bytes())?;
+            }
+        }
+        Ok(n)
+    }
+
+    pub fn decode(b: &'a [u8]) -> Result<Request<'a>, WireError> {
+        let mut i = In { b, n: 0 };
+        let r = match i.u8()? {
+            OP_LOGIN => {
+                let ul = i.u8()? as usize;
+                if ul > MAX_USER {
+                    return Err(WireError::TooLong);
+                }
+                let user = core::str::from_utf8(i.take(ul)?).map_err(|_| WireError::BadString)?;
+                text_ok(user, MAX_USER)?;
+                let pl = i.u8()? as usize;
+                if pl > MAX_PASSWORD {
+                    return Err(WireError::TooLong);
+                }
+                Request::Login {
+                    user,
+                    password: i.take(pl)?,
+                }
+            }
+            OP_LOGOUT => Request::Logout { session: i.u64()? },
+            _ => return Err(WireError::BadOp),
+        };
+        i.done()?;
+        Ok(r)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// Login accepted: the reply carries the session capability, the session id and the home.
+    Ok = 0,
+    /// Wrong name or password, or an account that cannot log in. Always the same answer.
+    Denied = 1,
+    /// Too many recent failures: retry after the given milliseconds.
+    Locked = 2,
+    /// The failure table is full of locked names: try again later.
+    Busy = 3,
+    /// The service could not complete a correct login (file service refused the binding, ...).
+    Failed = 4,
+    /// The request was not valid (or named a session that is not this service's).
+    BadRequest = 5,
+    /// A logout that worked.
+    LoggedOut = 6,
+}
+
+impl Status {
+    fn from_u8(v: u8) -> Option<Status> {
+        Some(match v {
+            0 => Status::Ok,
+            1 => Status::Denied,
+            2 => Status::Locked,
+            3 => Status::Busy,
+            4 => Status::Failed,
+            5 => Status::BadRequest,
+            6 => Status::LoggedOut,
+            _ => return None,
+        })
+    }
+}
+
+/// A reply. [value] is the session id for Ok, the wait in milliseconds for Locked and zero for
+/// every other status; [home] is only present for Ok.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reply<'a> {
+    pub status: Status,
+    pub value: u64,
+    pub home: &'a str,
+}
+
+impl<'a> Reply<'a> {
+    pub fn new(status: Status, value: u64, home: &'a str) -> Result<Reply<'a>, WireError> {
+        let r = Reply {
+            status,
+            value,
+            home,
+        };
+        r.check()?;
+        Ok(r)
+    }
+
+    fn check(&self) -> Result<(), WireError> {
+        text_ok(self.home, MAX_HOME)?;
+        let ok = match self.status {
+            Status::Ok => self.value != 0 && self.home.starts_with('/'),
+            Status::Locked => self.value != 0 && self.home.is_empty(),
+            _ => self.value == 0 && self.home.is_empty(),
+        };
+        if ok { Ok(()) } else { Err(WireError::BadReply) }
+    }
+
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, WireError> {
+        self.check()?;
+        let mut n = 0;
+        put(out, &mut n, &[self.status as u8])?;
+        put(out, &mut n, &self.value.to_le_bytes())?;
+        put(out, &mut n, &[self.home.len() as u8])?;
+        put(out, &mut n, self.home.as_bytes())?;
+        Ok(n)
+    }
+
+    pub fn decode(b: &'a [u8]) -> Result<Reply<'a>, WireError> {
+        let mut i = In { b, n: 0 };
+        let status = Status::from_u8(i.u8()?).ok_or(WireError::BadOp)?;
+        let value = i.u64()?;
+        let hl = i.u8()? as usize;
+        if hl > MAX_HOME {
+            return Err(WireError::TooLong);
+        }
+        let home = core::str::from_utf8(i.take(hl)?).map_err(|_| WireError::BadString)?;
+        i.done()?;
+        Reply::new(status, value, home)
+    }
+}
+
+/// Seconds to show for a wait in milliseconds, rounded up (a wait of 1 ms is "1 second", never 0).
+pub fn wait_seconds(ms: u64) -> u64 {
+    ms.div_ceil(1000)
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::{boxed::Box, string::String, vec, vec::Vec};
+
+    fn rt(r: Request) -> Request {
+        let b = Box::leak(vec![0u8; MAX_MSG].into_boxed_slice());
+        let n = r.encode(b).unwrap();
+        Request::decode(&b[..n]).unwrap()
+    }
+
+    #[test]
+    fn requests_round_trip() {
+        let l = Request::Login {
+            user: "alice",
+            password: b"pass word",
+        };
+        assert_eq!(rt(l), l);
+        let l = Request::Login {
+            user: "",
+            password: b"",
+        };
+        assert_eq!(rt(l), l);
+        let max_user = "u".repeat(MAX_USER);
+        let pw = [b'p'; MAX_PASSWORD];
+        let l = Request::Login {
+            user: &max_user,
+            password: &pw,
+        };
+        assert_eq!(rt(l), l);
+        assert_eq!(
+            rt(Request::Logout { session: u64::MAX }),
+            Request::Logout { session: u64::MAX }
+        );
+    }
+
+    #[test]
+    fn a_password_may_be_any_bytes() {
+        // the console only produces ASCII, but nothing here depends on that
+        let pw = [0u8, 255, 10, 13, 0];
+        let l = Request::Login {
+            user: "a",
+            password: &pw,
+        };
+        assert_eq!(rt(l), l);
+    }
+
+    #[test]
+    fn limits_are_enforced_both_ways() {
+        let mut b = [0u8; MAX_MSG];
+        let long_user = "u".repeat(MAX_USER + 1);
+        assert_eq!(
+            Request::Login {
+                user: &long_user,
+                password: b""
+            }
+            .encode(&mut b),
+            Err(WireError::TooLong)
+        );
+        assert_eq!(
+            Request::Login {
+                user: "a",
+                password: &[0u8; MAX_PASSWORD + 1]
+            }
+            .encode(&mut b),
+            Err(WireError::TooLong)
+        );
+        // hand-built overlong fields
+        let mut raw = vec![OP_LOGIN, (MAX_USER + 1) as u8];
+        raw.extend(vec![b'a'; MAX_USER + 1]);
+        raw.push(0);
+        assert_eq!(Request::decode(&raw), Err(WireError::TooLong));
+        let mut raw = vec![OP_LOGIN, 1, b'a', (MAX_PASSWORD + 1) as u8];
+        raw.extend(vec![b'p'; MAX_PASSWORD + 1]);
+        assert_eq!(Request::decode(&raw), Err(WireError::TooLong));
+        // the largest request fits in one message
+        let pw = [b'p'; MAX_PASSWORD];
+        let max_user = "u".repeat(MAX_USER);
+        let n = Request::Login {
+            user: &max_user,
+            password: &pw,
+        }
+        .encode(&mut b)
+        .unwrap();
+        assert!(n <= MAX_MSG);
+    }
+
+    #[test]
+    fn strings_are_validated() {
+        let mut b = [0u8; MAX_MSG];
+        for bad in ["a\0b", "a\nb", "tab\t", "del\u{7f}"] {
+            assert_eq!(
+                Request::Login {
+                    user: bad,
+                    password: b""
+                }
+                .encode(&mut b),
+                Err(WireError::BadString),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            Request::decode(&[OP_LOGIN, 1, 0xff, 0]),
+            Err(WireError::BadString)
+        );
+        assert_eq!(
+            Request::decode(&[OP_LOGIN, 1, 0, 0]),
+            Err(WireError::BadString)
+        );
+        assert_eq!(
+            Request::decode(&[OP_LOGIN, 1, b'\n', 0]),
+            Err(WireError::BadString)
+        );
+    }
+
+    #[test]
+    fn decoder_is_strict() {
+        assert_eq!(Request::decode(&[]), Err(WireError::Truncated));
+        assert_eq!(Request::decode(&[0]), Err(WireError::BadOp));
+        assert_eq!(Request::decode(&[3]), Err(WireError::BadOp));
+        let mut b = [0u8; MAX_MSG];
+        let n = Request::Login {
+            user: "bob",
+            password: b"pw",
+        }
+        .encode(&mut b)
+        .unwrap();
+        for cut in 0..n {
+            assert!(Request::decode(&b[..cut]).is_err(), "cut at {cut}");
+        }
+        b[n] = 0;
+        assert_eq!(Request::decode(&b[..n + 1]), Err(WireError::Trailing));
+        let n = Request::Logout { session: 7 }.encode(&mut b).unwrap();
+        for cut in 0..n {
+            assert!(Request::decode(&b[..cut]).is_err());
+        }
+        assert_eq!(Request::decode(&b[..n + 1]), Err(WireError::Trailing));
+    }
+
+    #[test]
+    fn encode_into_a_small_buffer_fails() {
+        let mut b = [0u8; 4];
+        assert_eq!(
+            Request::Login {
+                user: "alice",
+                password: b"x"
+            }
+            .encode(&mut b),
+            Err(WireError::NoSpace)
+        );
+    }
+
+    #[test]
+    fn replies_round_trip() {
+        let mut b = [0u8; MAX_MSG];
+        let ok = Reply::new(Status::Ok, 99, "/home/alice").unwrap();
+        let n = ok.encode(&mut b).unwrap();
+        assert_eq!(Reply::decode(&b[..n]).unwrap(), ok);
+        for s in [
+            Status::Denied,
+            Status::Busy,
+            Status::Failed,
+            Status::BadRequest,
+            Status::LoggedOut,
+        ] {
+            let r = Reply::new(s, 0, "").unwrap();
+            let n = r.encode(&mut b).unwrap();
+            assert_eq!(Reply::decode(&b[..n]).unwrap(), r);
+        }
+        let l = Reply::new(Status::Locked, 1500, "").unwrap();
+        let n = l.encode(&mut b).unwrap();
+        assert_eq!(Reply::decode(&b[..n]).unwrap(), l);
+    }
+
+    #[test]
+    fn status_and_value_must_agree() {
+        assert_eq!(Reply::new(Status::Ok, 0, "/h"), Err(WireError::BadReply));
+        assert_eq!(Reply::new(Status::Ok, 1, ""), Err(WireError::BadReply));
+        assert_eq!(Reply::new(Status::Ok, 1, "rel"), Err(WireError::BadReply));
+        assert_eq!(Reply::new(Status::Locked, 0, ""), Err(WireError::BadReply));
+        assert_eq!(
+            Reply::new(Status::Locked, 5, "/h"),
+            Err(WireError::BadReply)
+        );
+        // a denial leaks nothing: no value, no home
+        assert_eq!(Reply::new(Status::Denied, 3, ""), Err(WireError::BadReply));
+        assert_eq!(
+            Reply::new(Status::Denied, 0, "/home/alice"),
+            Err(WireError::BadReply)
+        );
+        // the same rules hold for what arrives from the wire
+        let mut raw = vec![Status::Denied as u8];
+        raw.extend_from_slice(&5u64.to_le_bytes());
+        raw.push(0);
+        assert_eq!(Reply::decode(&raw), Err(WireError::BadReply));
+    }
+
+    #[test]
+    fn reply_decoder_is_strict() {
+        assert_eq!(Reply::decode(&[]), Err(WireError::Truncated));
+        assert_eq!(
+            Reply::decode(&[9, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            Err(WireError::BadOp)
+        );
+        let mut b = [0u8; MAX_MSG];
+        let n = Reply::new(Status::Ok, 4, "/home/a")
+            .unwrap()
+            .encode(&mut b)
+            .unwrap();
+        for cut in 0..n {
+            assert!(Reply::decode(&b[..cut]).is_err(), "cut {cut}");
+        }
+        assert_eq!(Reply::decode(&b[..n + 1]), Err(WireError::Trailing));
+        let long = String::from("/") + &"h".repeat(MAX_HOME);
+        assert_eq!(Reply::new(Status::Ok, 1, &long), Err(WireError::TooLong));
+        let mut raw = vec![Status::Ok as u8];
+        raw.extend_from_slice(&1u64.to_le_bytes());
+        raw.push((MAX_HOME + 1) as u8);
+        raw.extend(vec![b'x'; MAX_HOME + 1]);
+        assert_eq!(Reply::decode(&raw), Err(WireError::TooLong));
+    }
+
+    #[test]
+    fn every_single_byte_mutation_is_handled() {
+        let mut b = [0u8; MAX_MSG];
+        let n = Request::Login {
+            user: "alice",
+            password: b"secret",
+        }
+        .encode(&mut b)
+        .unwrap();
+        let m = Reply::new(Status::Ok, 3, "/home/alice")
+            .unwrap()
+            .encode(&mut [0u8; MAX_MSG])
+            .unwrap();
+        let mut rb = [0u8; MAX_MSG];
+        Reply::new(Status::Ok, 3, "/home/alice")
+            .unwrap()
+            .encode(&mut rb)
+            .unwrap();
+        for i in 0..n {
+            for v in [0u8, 1, 0x7f, 0x80, 0xff] {
+                let mut x = b;
+                x[i] = v;
+                let _ = Request::decode(&x[..n]);
+            }
+        }
+        for i in 0..m {
+            for v in [0u8, 1, 0x7f, 0x80, 0xff] {
+                let mut x = rb;
+                x[i] = v;
+                let _ = Reply::decode(&x[..m]);
+            }
+        }
+    }
+
+    #[test]
+    fn wait_is_rounded_up() {
+        assert_eq!(wait_seconds(0), 0);
+        assert_eq!(wait_seconds(1), 1);
+        assert_eq!(wait_seconds(1000), 1);
+        assert_eq!(wait_seconds(1001), 2);
+        assert_eq!(wait_seconds(u64::MAX), u64::MAX / 1000 + 1);
+    }
+
+    #[test]
+    fn identities_do_not_collide() {
+        const {
+            assert!(
+                AUTHD_BADGE < SESSION_BADGE_BASE || AUTHD_BADGE > SESSION_BADGE_BASE + (1 << 32)
+            )
+        };
+        let _: Vec<u8> = Vec::new();
+    }
+}

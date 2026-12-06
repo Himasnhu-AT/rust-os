@@ -3,6 +3,18 @@
 version = 4
 
 [[package]]
+name = "authd"
+version = "0.1.0"
+dependencies = [
+ "authproto",
+ "perm",
+]
+
+[[package]]
+name = "authproto"
+version = "0.1.0"
+
+[[package]]
 name = "fsh"
 version = "0.1.0"
 dependencies = [
@@ -63,6 +75,7 @@ name = "sh"
 version = "0.1.0"
 dependencies = [
  "fsproto",
+ "lineedit",
  "linked_list_allocator",
  "psinfo",
  "userland",
@@ -86,8 +99,12 @@ dependencies = [
 name = "userland"
 version = "0.1.0"
 dependencies = [
+ "authd",
+ "authproto",
  "fsproto",
  "lineedit",
+ "linked_list_allocator",
+ "perm",
  "spawnargs",
 ]
 
@@ -98,6 +115,7 @@ dependencies = [
  "fsh",
  "fsproto",
  "psinfo",
+ "spawnargs",
 ]
 
 [[package]]

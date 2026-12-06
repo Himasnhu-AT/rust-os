@@ -51,6 +51,32 @@ pub fn print(s: &str) {
     write(1, s.as_bytes());
 }
 
+/// Console output for core::fmt (no allocation): `uprint!("{} {}", a, b)`.
+pub struct ConsoleWriter;
+
+impl core::fmt::Write for ConsoleWriter {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        print(s);
+        Ok(())
+    }
+}
+
+#[macro_export]
+macro_rules! uprint {
+    ($($a:tt)*) => {{
+        use core::fmt::Write as _;
+        let _ = write!($crate::ConsoleWriter, $($a)*);
+    }};
+}
+
+#[macro_export]
+macro_rules! uprintln {
+    ($($a:tt)*) => {{
+        $crate::uprint!($($a)*);
+        $crate::print("\n");
+    }};
+}
+
 pub fn exit(code: u64) -> ! {
     syscall(SYS_EXIT, code, 0, 0);
     loop {}

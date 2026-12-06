@@ -120,6 +120,7 @@ pub extern "C" fn user_main(_arg: usize) {
 #[derive(Debug)]
 pub enum SpawnError {
     UnknownProgram,
+    BadArguments,
     Elf(elf::Error),
     Map(crate::mm::uspace::MapError),
     NoMemory,
@@ -130,6 +131,7 @@ impl core::fmt::Display for SpawnError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             SpawnError::UnknownProgram => write!(f, "no such program"),
+            SpawnError::BadArguments => write!(f, "invalid program arguments"),
             SpawnError::Elf(e) => write!(f, "invalid ELF: {e:?}"),
             SpawnError::Map(e) => write!(f, "cannot map memory: {e:?}"),
             SpawnError::NoMemory => write!(f, "out of memory"),
@@ -334,6 +336,22 @@ pub static PROGRAMS: &[(&str, &[u8])] = &[
         include_bytes!(concat!(env!("OUT_DIR"), "/args-demo.elf")),
     ),
     (
+        "installer",
+        include_bytes!(concat!(env!("OUT_DIR"), "/installer.elf")),
+    ),
+    (
+        "authd",
+        include_bytes!(concat!(env!("OUT_DIR"), "/authd.elf")),
+    ),
+    (
+        "login",
+        include_bytes!(concat!(env!("OUT_DIR"), "/login.elf")),
+    ),
+    (
+        "login-demo",
+        include_bytes!(concat!(env!("OUT_DIR"), "/login-demo.elf")),
+    ),
+    (
         "echo-server",
         include_bytes!(concat!(env!("OUT_DIR"), "/echo-server.elf")),
     ),
@@ -346,6 +364,17 @@ pub static PROGRAMS: &[(&str, &[u8])] = &[
 fn blob(start: *const u8, end: *const u8) -> &'static [u8] {
     // SAFETY: start/end delimit a block of code placed in .rodata by the assembler above.
     unsafe { core::slice::from_raw_parts(start, end as usize - start as usize) }
+}
+
+/// Starts an embedded ELF program with arguments.
+pub fn spawn_program_args(which: &str, args: &[&str]) -> Result<u32, SpawnError> {
+    let (_, data) = PROGRAMS
+        .iter()
+        .find(|(n, _)| *n == which)
+        .ok_or(SpawnError::UnknownProgram)?;
+    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    let n = spawnargs::encode(args, &mut blob).map_err(|_| SpawnError::BadArguments)?;
+    spawn_elf(which, data, None, &blob[..n])
 }
 
 /// Starts a built-in program by name: an embedded ELF, or one of the raw assembly demos.

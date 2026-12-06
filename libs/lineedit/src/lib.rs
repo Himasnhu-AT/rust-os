@@ -36,6 +36,19 @@ pub enum Reject {
     Control,
 }
 
+/// How a finished line ended (what [LineReader::read_line] returns).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Done {
+    /// A complete line is available from [LineReader::line].
+    Line,
+    /// Enter was pressed on a line that must not be used.
+    Rejected(Reject),
+    /// ^C: the line was abandoned.
+    Interrupted,
+    /// ^D on an empty line.
+    Eof,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     /// Keep feeding bytes.
@@ -324,7 +337,7 @@ impl LineReader {
         con: &mut C,
         echo: bool,
         idle_timeout_ms: u64,
-    ) -> Result<Outcome, IoError> {
+    ) -> Result<Done, IoError> {
         if !self.ed.finished {
             self.ed.reset(); // an earlier read ended mid-line (Err): start clean
         }
@@ -336,8 +349,12 @@ impl LineReader {
                 self.pos += 1;
                 let step = self.ed.feed(b);
                 step.echo.emit(|s| con.write(s));
-                if step.outcome != Outcome::Pending {
-                    return Ok(step.outcome);
+                match step.outcome {
+                    Outcome::Pending => {}
+                    Outcome::Line => return Ok(Done::Line),
+                    Outcome::Rejected(r) => return Ok(Done::Rejected(r)),
+                    Outcome::Interrupted => return Ok(Done::Interrupted),
+                    Outcome::Eof => return Ok(Done::Eof),
                 }
             }
             self.pos = 0;
@@ -661,7 +678,7 @@ mod tests {
             Ok(b"e\n".to_vec())
         ]);
         let mut r = LineReader::new(32);
-        assert_eq!(r.read_line(&mut con, true, 1000), Ok(Outcome::Line));
+        assert_eq!(r.read_line(&mut con, true, 1000), Ok(Done::Line));
         assert_eq!(r.line(), "alice");
         assert_eq!(con.reads, 3);
         assert_eq!(con.out, b"alice\n");
@@ -672,11 +689,11 @@ mod tests {
     fn typed_ahead_bytes_are_kept_for_the_next_line() {
         let mut con = Script::new(std::vec![Ok(b"alice\nsecret\nexit\r\nrest".to_vec())]);
         let mut r = LineReader::new(32);
-        assert_eq!(r.read_line(&mut con, true, 10), Ok(Outcome::Line));
+        assert_eq!(r.read_line(&mut con, true, 10), Ok(Done::Line));
         assert_eq!(r.line(), "alice");
-        assert_eq!(r.read_line(&mut con, false, 10), Ok(Outcome::Line));
+        assert_eq!(r.read_line(&mut con, false, 10), Ok(Done::Line));
         assert_eq!(r.line(), "secret");
-        assert_eq!(r.read_line(&mut con, true, 10), Ok(Outcome::Line));
+        assert_eq!(r.read_line(&mut con, true, 10), Ok(Done::Line));
         assert_eq!(r.line(), "exit");
         assert_eq!(con.reads, 1, "one read served three lines");
         // the password was not echoed; the user name was
@@ -688,7 +705,7 @@ mod tests {
         );
         // the unfinished "rest" is completed by the next chunk
         con.chunks.push_back(Ok(b"!\n".to_vec()));
-        assert_eq!(r.read_line(&mut con, true, 10), Ok(Outcome::Line));
+        assert_eq!(r.read_line(&mut con, true, 10), Ok(Done::Line));
         assert_eq!(r.line(), "rest!");
     }
 
@@ -698,7 +715,7 @@ mod tests {
         data.push(b'\n');
         let mut con = Script::new(std::vec![Ok(data)]);
         let mut r = LineReader::new(250);
-        assert_eq!(r.read_line(&mut con, false, 10), Ok(Outcome::Line));
+        assert_eq!(r.read_line(&mut con, false, 10), Ok(Done::Line));
         assert_eq!(r.line().len(), 200);
     }
 
@@ -712,7 +729,7 @@ mod tests {
         let mut r = LineReader::new(32);
         assert_eq!(r.read_line(&mut con, false, 10), Err(IoError::Timeout));
         assert_eq!(r.buffered(), 0);
-        assert_eq!(r.read_line(&mut con, false, 10), Ok(Outcome::Line));
+        assert_eq!(r.read_line(&mut con, false, 10), Ok(Done::Line));
         assert_eq!(r.line(), "new", "the half-typed text did not survive");
     }
 
@@ -724,11 +741,11 @@ mod tests {
             Ok(b"ghi\n".to_vec()),
         ]);
         let mut r = LineReader::new(32);
-        assert_eq!(r.read_line(&mut con, true, 10), Ok(Outcome::Line));
+        assert_eq!(r.read_line(&mut con, true, 10), Ok(Done::Line));
         assert_eq!(r.line(), "abc");
         assert_eq!(r.read_line(&mut con, true, 10), Err(IoError::Lost));
         assert_eq!(r.buffered(), 0);
-        assert_eq!(r.read_line(&mut con, true, 10), Ok(Outcome::Line));
+        assert_eq!(r.read_line(&mut con, true, 10), Ok(Done::Line));
         assert_eq!(r.line(), "ghi");
     }
 
@@ -743,8 +760,8 @@ mod tests {
     fn interrupt_and_eof_come_through_the_reader() {
         let mut con = Script::new(std::vec![Ok(b"zz\x03\x04".to_vec())]);
         let mut r = LineReader::new(32);
-        assert_eq!(r.read_line(&mut con, true, 10), Ok(Outcome::Interrupted));
-        assert_eq!(r.read_line(&mut con, true, 10), Ok(Outcome::Eof));
+        assert_eq!(r.read_line(&mut con, true, 10), Ok(Done::Interrupted));
+        assert_eq!(r.read_line(&mut con, true, 10), Ok(Done::Eof));
     }
 
     #[test]
@@ -753,9 +770,9 @@ mod tests {
         let mut r = LineReader::new(4);
         assert_eq!(
             r.read_line(&mut con, true, 10),
-            Ok(Outcome::Rejected(Reject::TooLong))
+            Ok(Done::Rejected(Reject::TooLong))
         );
-        assert_eq!(r.read_line(&mut con, true, 10), Ok(Outcome::Line));
+        assert_eq!(r.read_line(&mut con, true, 10), Ok(Done::Line));
         assert_eq!(r.line(), "ok");
     }
 
@@ -763,9 +780,9 @@ mod tests {
     fn crlf_split_across_reads_is_one_line_end() {
         let mut con = Script::new(std::vec![Ok(b"a\r".to_vec()), Ok(b"\nb\r\n".to_vec())]);
         let mut r = LineReader::new(8);
-        assert_eq!(r.read_line(&mut con, true, 10), Ok(Outcome::Line));
+        assert_eq!(r.read_line(&mut con, true, 10), Ok(Done::Line));
         assert_eq!(r.line(), "a");
-        assert_eq!(r.read_line(&mut con, true, 10), Ok(Outcome::Line));
+        assert_eq!(r.read_line(&mut con, true, 10), Ok(Done::Line));
         assert_eq!(r.line(), "b");
     }
 }

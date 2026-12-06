@@ -66,22 +66,7 @@ impl Fs {
     }
 
     fn call_with(&self, req: Request, xfer: u64) -> Res<Reply> {
-        let mut m = [0u8; MAX_MSG];
-        let n = req.encode(&mut m).map_err(wire)?;
-        let s = send_timeout(self.ep, &m[..n], xfer, CALL_TIMEOUT_MS);
-        if s < 0 {
-            return Err(FsError(s as i32));
-        }
-        let mut b = [0u8; 256];
-        let (n, _) = recv_timeout(self.reply, &mut b, CALL_TIMEOUT_MS);
-        if n < 0 {
-            return Err(FsError(n as i32));
-        }
-        let r = Reply::decode(&b[..n as usize]).map_err(|_| FsError(EPROTO))?;
-        if r.status < 0 {
-            return Err(FsError(r.status));
-        }
-        Ok(r)
+        rpc(self.ep, self.reply, req, xfer)
     }
 
     pub fn open(&self, path: &str, flags: u32) -> Res<File<'_>> {
@@ -99,6 +84,28 @@ impl Fs {
     }
     pub fn rename(&self, from: &str, to: &str) -> Res<()> {
         self.call(Request::Rename { from, to }).map(|_| ())
+    }
+    pub fn chmod(&self, path: &str, mode: u16) -> Res<()> {
+        self.call(Request::Chmod { path, mode }).map(|_| ())
+    }
+    /// Changes owner and/or group; None leaves it as it is.
+    pub fn chown(&self, path: &str, uid: Option<u32>, gid: Option<u32>) -> Res<()> {
+        let r = Request::Chown {
+            path,
+            uid: uid.unwrap_or(NO_ID),
+            gid: gid.unwrap_or(NO_ID),
+        };
+        self.call(r).map(|_| ())
+    }
+    /// (uid, gid) this session acts as, as the file service sees it.
+    pub fn whoami(&self) -> Res<(u32, u32)> {
+        let r = self.call(Request::Whoami)?;
+        Ok((r.a as u32, r.b as u32))
+    }
+    /// (uid, gid) owning a file.
+    pub fn owner(&self, path: &str) -> Res<(u32, u32)> {
+        let r = self.call(Request::Owner { path })?;
+        Ok((r.a as u32, r.b as u32))
     }
     pub fn stat(&self, path: &str) -> Res<StatInfo> {
         Ok(StatInfo::from_reply(&self.call(Request::Stat { path })?))
@@ -210,4 +217,74 @@ impl Drop for File<'_> {
     fn drop(&mut self) {
         let _ = self.fs.call(Request::Close { handle: self.h });
     }
+}
+
+/// The control channel of the file service: the unbadged capability. Whoever holds it decides which
+/// user each badge acts as.
+pub struct Control {
+    ep: u64,
+    reply: u64,
+}
+
+impl Control {
+    /// Connects through `ep`, a send capability without a badge.
+    pub fn connect(ep: u64) -> Res<Control> {
+        let reply = ep_create();
+        if reply < 0 {
+            return Err(FsError(reply as i32));
+        }
+        let c = Control { ep, reply: reply as u64 };
+        let tx = cap_derive(c.reply, R_SEND | R_GRANT);
+        if tx < 0 {
+            return Err(FsError(tx as i32));
+        }
+        let r = c.call(Request::AttachReply, tx as u64);
+        cap_close(tx as u64);
+        r.map(|_| c)
+    }
+
+    fn call(&self, req: Request, xfer: u64) -> Res<Reply> {
+        rpc(self.ep, self.reply, req, xfer)
+    }
+
+    /// Makes sessions arriving with `badge` act as this user.
+    pub fn bind(&self, badge: u64, uid: u32, gid: u32, groups: &[u32]) -> Res<()> {
+        let mut g = [0u32; MAX_GROUPS];
+        if groups.len() > MAX_GROUPS {
+            return Err(FsError(EINVAL));
+        }
+        g[..groups.len()].copy_from_slice(groups);
+        let r = Request::Bind { badge, uid, gid, groups: g, ngroups: groups.len() as u8 };
+        self.call(r, NO_CAP).map(|_| ())
+    }
+
+    pub fn unbind(&self, badge: u64) -> Res<()> {
+        self.call(Request::Unbind { badge }, NO_CAP).map(|_| ())
+    }
+}
+
+impl Drop for Control {
+    fn drop(&mut self) {
+        cap_close(self.reply);
+    }
+}
+
+/// One request and its reply, with timeouts on both halves.
+fn rpc(ep: u64, reply: u64, req: Request, xfer: u64) -> Res<Reply> {
+    let mut m = [0u8; MAX_MSG];
+    let n = req.encode(&mut m).map_err(wire)?;
+    let s = send_timeout(ep, &m[..n], xfer, CALL_TIMEOUT_MS);
+    if s < 0 {
+        return Err(FsError(s as i32));
+    }
+    let mut b = [0u8; 256];
+    let (n, _) = recv_timeout(reply, &mut b, CALL_TIMEOUT_MS);
+    if n < 0 {
+        return Err(FsError(n as i32));
+    }
+    let r = Reply::decode(&b[..n as usize]).map_err(|_| FsError(EPROTO))?;
+    if r.status < 0 {
+        return Err(FsError(r.status));
+    }
+    Ok(r)
 }

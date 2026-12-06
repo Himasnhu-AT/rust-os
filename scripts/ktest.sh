@@ -14,11 +14,89 @@ dd if=/dev/zero of="$disk" bs=1048576 count=8 2>/dev/null
 disk_args="-drive if=none,id=d0,file=$disk,format=raw -device virtio-blk-device,drive=d0"
 if [ "${KTEST_NO_DISK:-0}" = 1 ]; then disk_args=""; fi
 status=0
+# The login scenario reads the console: ferrite.login-test=1 enables it, and the serial input is a fifo
+# that a feeder fills, step by step, after it has seen each prompt in the log. Nothing is timed by
+# sleeping except the wait for a lockout to expire; every other step waits for the text it needs and
+# fails with a message naming it.
+fifo=$dir/in
+mkfifo "$fifo"
+exec 3<>"$fifo" # keeps the write end open for the whole run, so QEMU never sees end of input
 # shellcheck disable=SC2086
-timeout 120 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -nographic -semihosting $disk_args \
-  -kernel target/aarch64-unknown-none-softfloat/debug/kernel >"$log" 2>&1 || status=$?
+timeout 240 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -nographic -semihosting $disk_args \
+  -append "ferrite.login-test=1" -kernel target/aarch64-unknown-none-softfloat/debug/kernel <"$fifo" >"$log" 2>&1 &
+qpid=$!
+
+# await TEXT SECONDS: waits for the next occurrence of TEXT in the log after the previous one
+pos=0
+await() {
+  text=$1 secs=${2:-30} i=0
+  while :; do
+    off=$(tail -c +$((pos + 1)) "$log" | grep -a -b -o -F -m1 -- "$text" | head -n 1 | cut -d: -f1)
+    if [ -n "$off" ]; then
+      pos=$((pos + off + ${#text}))
+      return 0
+    fi
+    i=$((i + 1))
+    if [ "$i" -gt $((secs * 10)) ]; then
+      echo "feeder: timed out after ${secs}s waiting for: $text" >"$dir/feeder.err"
+      kill "$qpid" 2>/dev/null
+      exit 1
+    fi
+    sleep 0.1
+  done
+}
+feed() { printf "$1" >&3; }
+
+feeder() {
+  # an unknown user, then four wrong passwords for a real one: the fourth failure locks the account
+  await "login: " && feed 'ghost\n'
+  await "Password: " && feed 'nosuchpassword\n'
+  await "Login incorrect" 90
+  for pw in wrongone wrongtwo wrongthree wrongfour; do
+    await "login: " && feed 'alice\n'
+    await "Password: " && feed "$pw\n"
+    await "Login incorrect" 90
+  done
+  # the right password is refused while the account is locked, and says so
+  await "login: " && feed 'alice\n'
+  await "Password: " && feed 'wonderland\n'
+  await "Login locked: too many failed attempts, try again in " 30
+  sleep 4 # the first lock is 3 s
+  await "login: " && feed 'alice\n'
+  await "Password: " && feed 'wonderland\n'
+  await "login: starting a session for alice" 90
+  # the shell: one command per prompt
+  await '$ ' && feed 'id\n'
+  for c in 'pwd' 'echo written by alice > session-note' 'cat /etc/shadow' 'cat /etc/passwd | head -n 1' \
+    'echo x > /etc/evil' 'echo x > /home/bob/intruder'; do
+    await '$ ' && feed "$c\n"
+  done
+  # console editing through the real serial line: backspace (DEL), ^U, a line split across reads,
+  # CR LF, two commands typed ahead, a line that is too long
+  await '$ ' && feed 'echo hexx\177\177llo\n'
+  await '$ ' && feed 'echo discarded\025echo killed\n'
+  await '$ ' && feed 'echo par'
+  sleep 1
+  feed 'tial\n'
+  await '$ ' && feed 'echo crlf\r\n'
+  await '$ ' && feed 'echo one\necho two\n'
+  await '$ '
+  await '$ ' && feed "$(printf 'echo %0250d' 0)\n"
+  await '$ ' && feed 'exit 0\n'
+  await "login: done" 30
+}
+feeder &
+fpid=$!
+wait "$qpid" || status=$?
+kill "$fpid" 2>/dev/null || true
+exec 3>&-
 out=$(cat "$log")
 echo "$out"
+if [ -s "$dir/feeder.err" ]; then
+  cat "$dir/feeder.err"
+  echo "boot test FAILED: the scripted console session stopped"
+  exit 1
+fi
 if [ "$status" -ne 0 ]; then
   echo "boot test FAILED: qemu exited with status $status (124 = timeout/hang)"
   exit 1
@@ -101,6 +179,26 @@ a=$(printf '%s\n' "$clean" | grep -nxF "sh: session start" | head -1 | cut -d: -
 b=$(printf '%s\n' "$clean" | grep -nxF "killed-status=137" | head -1 | cut -d: -f1)
 c=$(printf '%s\n' "$clean" | grep -nxF "sh: session end" | head -1 | cut -d: -f1)
 [ "$a" -lt "$b" ] && [ "$b" -lt "$c" ]
+# text login (scripted over the serial console by the feeder above): failures, lockout, then a session
+# (the prompts have no newline, so other output can share their line: match text, not whole lines)
+login_text() { printf '%s\n' "$clean" | grep -qF -- "$1" || { echo "boot test FAILED: missing login output: $1"; exit 1; }; }
+login_text "authd: serving"
+login_text "installer: created /etc/passwd, /etc/group and /etc/shadow for 4 accounts"
+login_text "Login locked: too many failed attempts, try again in "
+login_text "login: starting a session for alice"
+login_text "uid=1000 gid=100"
+login_text "cat: /etc/shadow: permission denied"
+login_text "sh: /etc/evil: permission denied"
+login_text "sh: line too long (at most 200 characters); not run"
+login_text "login: session ended (status 0)"
+login_text "login-demo: login session OK"
+login_text "selftest: login OK"
+# unknown user and wrong password answer identically (5 refusals: ghost + four wrong passwords)
+[ "$(printf '%s\n' "$clean" | grep -c '^Login incorrect$')" -ge 5 ] || { echo "boot test FAILED: expected 5 refusals"; exit 1; }
+# the development passwords are never echoed or logged
+for pw in wonderland nosuchpassword wrongone wrongtwo wrongthree wrongfour; do
+  ! printf '%s\n' "$clean" | grep -qF -- "$pw" || { echo "boot test FAILED: a password appeared in the console output"; exit 1; }
+done
 echo "$out" | grep -q "selftest: ipc OK"
 if [ "${KTEST_NO_DISK:-0}" = 1 ]; then
   echo "$out" | grep -q "selftest: virtio-blk SKIPPED: no virtio-blk device attached"

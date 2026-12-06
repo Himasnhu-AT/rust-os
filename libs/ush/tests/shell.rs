@@ -3,6 +3,7 @@ use fsproto::wire::*;
 use fsserver::Server;
 use psinfo::PsEntry;
 use ush::{ECHILD, ESRCH, Res, Shell, Sys};
+const EACCES_: i32 = -13;
 
 struct TestSys {
     server: Server,
@@ -15,6 +16,10 @@ struct TestSys {
     slept: Vec<u64>,
     /// read errors injected after this many successful reads (None = never)
     fail_write_after: Option<usize>,
+    /// what whoami reports (None = the call fails)
+    ident: Option<(u32, u32)>,
+    /// every spawn: program and arguments
+    spawned: Vec<(String, Vec<String>)>,
 }
 
 impl TestSys {
@@ -31,6 +36,8 @@ impl TestSys {
             exited: Default::default(),
             slept: Vec::new(),
             fail_write_after: None,
+            ident: Some((1000, 100)),
+            spawned: Vec::new(),
         }
     }
 
@@ -112,8 +119,12 @@ impl Sys for TestSys {
     fn console(&mut self, bytes: &[u8]) {
         self.console.extend_from_slice(bytes);
     }
-    fn spawn(&mut self, name: &str) -> Res<u64> {
+    fn whoami(&mut self) -> Res<(u32, u32)> {
+        self.ident.ok_or(EACCES_)
+    }
+    fn spawn(&mut self, name: &str, args: &[String]) -> Res<u64> {
         let pid = self.next_pid;
+        self.spawned.push((name.to_string(), args.to_vec()));
         match name {
             "hello" => self.exited.push_back((pid, 0)),
             "fail" => self.exited.push_back((pid, 3)),
@@ -580,6 +591,17 @@ fn text_utilities() {
 }
 
 #[test]
+fn id_reports_what_the_file_service_says() {
+    let mut t = T::new();
+    assert_eq!(t.out("id"), "uid=1000 gid=100\n");
+    assert_eq!(t.out("id | cat"), "uid=1000 gid=100\n");
+    t.fails("id extra", 2, "usage");
+    t.sys.ident = None;
+    t.fails("id", 1, "permission denied");
+    assert_eq!(t.out("echo still works"), "still works\n");
+}
+
+#[test]
 fn processes() {
     let mut t = T::new();
     assert_eq!(t.run("run hello").0, 0);
@@ -587,7 +609,46 @@ fn processes() {
     assert_eq!(t.out("echo $?"), "3\n");
     t.fails("run nosuch", 2, "nosuch: no such program");
     t.fails("run", 2, "usage");
-    t.fails("run hello hello", 2, "usage");
+    // arguments reach the program exactly as written, empty ones and quoted ones included
+    assert_eq!(t.run("run hello a 'b c' \"\" d").0, 0);
+    assert_eq!(
+        t.sys.spawned.last().unwrap(),
+        &(
+            "hello".to_string(),
+            vec![
+                "a".to_string(),
+                "b c".to_string(),
+                String::new(),
+                "d".to_string()
+            ]
+        )
+    );
+    assert_eq!(t.run("run hello").0, 0);
+    assert!(t.sys.spawned.last().unwrap().1.is_empty());
+    // the limits of the spawn call are checked before anything starts
+    let n = t.sys.spawned.len();
+    let many = vec!["x"; 17].join(" ");
+    t.fails(
+        &format!("run hello {many}"),
+        2,
+        "too many arguments (at most 16)",
+    );
+    let long = "y".repeat(256);
+    t.fails(&format!("run hello {long}"), 2, "arguments too long");
+    assert_eq!(
+        t.run(&format!("run hello {}", "y".repeat(255))).0,
+        0,
+        "255 bytes plus the terminator fit"
+    );
+    assert_eq!(
+        t.run(&format!("run hello {}", vec!["x"; 16].join(" "))).0,
+        0
+    );
+    assert_eq!(
+        t.sys.spawned.len(),
+        n + 2,
+        "the refused ones started nothing"
+    );
     t.fails("bg", 2, "usage");
     // a background process: visible in ps, killable, status 137 from wait
     let o = t.out("bg spin");

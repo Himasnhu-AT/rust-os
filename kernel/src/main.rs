@@ -96,6 +96,12 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
         println!("fault-test: NOT PROTECTED");
     }
 
+    if sys::login() {
+        // the interactive login owns the serial console until the machine is stopped
+        proc::spawn_program_args("login-demo", &["--interactive"])
+            .unwrap_or_else(|e| panic!("spawn login-demo: {e}"));
+        println!("login: started on the console");
+    }
     let Some(mut disp) = display::Display::init() else {
         println!("no display device: headless mode");
         println!("Hello Ferrite");
@@ -282,6 +288,37 @@ fn wait_gone(id: u32) {
     panic!("thread {id} was not torn down after kill");
 }
 
+/// The text login, driven through the console by whoever started QEMU (scripts/ktest.sh feeds the
+/// serial input). It reads the console, so it only runs when asked to with `ferrite.login-test=1`.
+fn login_selftest() {
+    use core::sync::atomic::Ordering::Relaxed;
+    if !sys::login_test() {
+        println!("selftest: login SKIPPED: boot argument ferrite.login-test=1 not given");
+        return;
+    }
+    let ok0 = syscall::EXITS_OK.load(Relaxed);
+    proc::spawn_demo("login-demo").unwrap_or_else(|e| panic!("spawn login-demo: {e}"));
+    let t0 = desktop::uptime_ms();
+    // installer + login + sh + login-demo exit 0 (authd and vfsd are killed)
+    while desktop::uptime_ms() < t0 + 90_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + 4 {
+        irq::wait();
+    }
+    assert_eq!(
+        syscall::EXITS_OK.load(Relaxed),
+        ok0 + 4,
+        "the login scenario did not finish"
+    );
+    // killed services are reaped by the scheduler a few ticks later: let that finish before the
+    // frame accounting at the end of the user-mode selftest
+    for _ in 0..20 {
+        sched::yield_now();
+        irq::wait();
+    }
+    println!(
+        "selftest: login OK (installer, authd, login, sh, console input, credentials at the file service)"
+    );
+}
+
 /// Stress, capability-table limits, and kills of processes blocked inside IPC.
 fn ipc_selftest() {
     use core::sync::atomic::Ordering::Relaxed;
@@ -319,6 +356,7 @@ fn ipc_selftest() {
         ok_sh + 2,
         "the shell session did not finish"
     );
+    login_selftest();
     // kill a receiver and a sender (carrying a shared-memory capability) while they are blocked
     for (name, what) in [
         ("blocker-recv", "receiver"),
