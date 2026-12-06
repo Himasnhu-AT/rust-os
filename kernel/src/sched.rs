@@ -1,0 +1,272 @@
+//! Kernel threads and a round-robin preemptive scheduler (one tick = one time slice).
+//!
+//! Context switch saves only callee-saved registers (x19-x30 + sp). Preemption happens inside the
+//! timer IRQ handler after the interrupt is acknowledged, so a preempted thread simply resumes
+//! inside its own handler and returns through the IRQ exit path.
+use alloc::{boxed::Box, string::String, vec::Vec};
+use core::arch::{asm, global_asm};
+use spin::Mutex;
+
+global_asm!(
+    r#"
+    .section .text
+    .global switch_to
+switch_to:
+    sub     sp, sp, #96
+    stp     x19, x20, [sp, #0]
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x25, x26, [sp, #48]
+    stp     x27, x28, [sp, #64]
+    stp     x29, x30, [sp, #80]
+    mov     x9, sp
+    str     x9, [x0]
+    mov     sp, x1
+    ldp     x19, x20, [sp, #0]
+    ldp     x21, x22, [sp, #16]
+    ldp     x23, x24, [sp, #32]
+    ldp     x25, x26, [sp, #48]
+    ldp     x27, x28, [sp, #64]
+    ldp     x29, x30, [sp, #80]
+    add     sp, sp, #96
+    ret
+
+    .global thread_trampoline
+thread_trampoline:
+    msr     daifclr, #2
+    mov     x0, x20
+    blr     x19
+    bl      thread_exit
+1:  wfe
+    b       1b
+"#
+);
+
+unsafe extern "C" {
+    fn switch_to(prev_sp_slot: *mut usize, next_sp: usize);
+    fn thread_trampoline();
+}
+
+const STACK_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum State {
+    Ready,
+    Running,
+    Sleeping(u64),
+    Dead,
+}
+
+pub struct Thread {
+    pub id: u32,
+    pub name: String,
+    pub state: State,
+    pub ticks: u64,
+    sp: usize,
+    _stack: Option<Box<[u128]>>,
+}
+
+struct Sched {
+    // boxed so each thread's saved-sp slot keeps a stable address across Vec growth
+    #[allow(clippy::vec_box)]
+    threads: Vec<Box<Thread>>,
+    current: usize,
+    next_id: u32,
+    ready: bool,
+}
+
+static SCHED: Mutex<Sched> = Mutex::new(Sched {
+    threads: Vec::new(),
+    current: 0,
+    next_id: 1,
+    ready: false,
+});
+
+/// Masks IRQs and returns the previous DAIF value.
+pub fn irq_save() -> u64 {
+    let d: u64;
+    // SAFETY: reads DAIF and sets the IRQ mask bit; no memory is touched.
+    unsafe { asm!("mrs {}, daif", "msr daifset, #2", out(reg) d, options(nomem, nostack)) };
+    d
+}
+
+/// Restores a DAIF value saved by [irq_save].
+pub fn irq_restore(d: u64) {
+    // SAFETY: writes DAIF back to a value it previously held.
+    unsafe { asm!("msr daif, {}", in(reg) d, options(nomem, nostack)) };
+}
+
+/// Runs f with IRQs masked (so it cannot be preempted while holding scheduler or heap locks).
+pub fn without_irq<R>(f: impl FnOnce() -> R) -> R {
+    let d = irq_save();
+    let r = f();
+    irq_restore(d);
+    r
+}
+
+/// Turns the boot flow into thread 0 ("kmain").
+pub fn init() {
+    without_irq(|| {
+        let mut s = SCHED.lock();
+        s.threads.push(Box::new(Thread {
+            id: 0,
+            name: "kmain".into(),
+            state: State::Running,
+            ticks: 0,
+            sp: 0,
+            _stack: None,
+        }));
+        s.ready = true;
+    });
+}
+
+/// Creates a kernel thread running entry(arg). Returns its id.
+pub fn spawn(name: &str, entry: extern "C" fn(usize), arg: usize) -> u32 {
+    let mut stack: Box<[u128]> = alloc::vec![0u128; STACK_BYTES / 16].into_boxed_slice();
+    let top = stack.as_mut_ptr() as usize + STACK_BYTES;
+    let sp = top - 96;
+    // SAFETY: sp..sp+96 lies inside the freshly allocated, 16-byte aligned stack; the frame layout
+    // matches what switch_to pops (x19=entry, x20=arg, x29=0, x30=trampoline).
+    unsafe {
+        let f = sp as *mut usize;
+        f.write(entry as usize);
+        f.add(1).write(arg);
+        f.add(10).write(0);
+        f.add(11).write(thread_trampoline as *const () as usize);
+    }
+    without_irq(|| {
+        let mut s = SCHED.lock();
+        let id = s.next_id;
+        s.next_id += 1;
+        s.threads.push(Box::new(Thread {
+            id,
+            name: name.into(),
+            state: State::Ready,
+            ticks: 0,
+            sp,
+            _stack: Some(stack),
+        }));
+        id
+    })
+}
+
+/// Picks the next runnable thread and switches to it. Must be called with IRQs masked.
+fn schedule() {
+    let (prev_slot, next_sp) = {
+        let mut s = SCHED.lock();
+        if !s.ready {
+            return;
+        }
+        let now = crate::irq::ticks();
+        for t in s.threads.iter_mut() {
+            if let State::Sleeping(until) = t.state
+                && until <= now
+            {
+                t.state = State::Ready;
+            }
+        }
+        // reap finished threads (never the current one: we are running on its stack)
+        let mut i = 0;
+        while i < s.threads.len() {
+            if s.threads[i].state == State::Dead && i != s.current {
+                s.threads.remove(i);
+                if i < s.current {
+                    s.current -= 1;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        let n = s.threads.len();
+        let cur = s.current;
+        let Some(next) = (1..=n)
+            .map(|k| (cur + k) % n)
+            .find(|&i| s.threads[i].state == State::Ready)
+        else {
+            return; // only the current thread can run
+        };
+        if next == cur {
+            return;
+        }
+        if s.threads[cur].state == State::Running {
+            s.threads[cur].state = State::Ready;
+        }
+        s.threads[next].state = State::Running;
+        s.current = next;
+        let slot = &mut s.threads[cur].sp as *mut usize;
+        (slot, s.threads[next].sp)
+    };
+    // SAFETY: both stacks stay allocated (a dead thread is only reaped after another thread ran);
+    // the lock is released and IRQs are masked, so nothing else touches the saved sp slots.
+    unsafe { switch_to(prev_slot, next_sp) };
+}
+
+/// Called from the timer IRQ after acknowledging it.
+pub fn tick() {
+    if let Some(mut s) = SCHED.try_lock() {
+        let c = s.current;
+        if let Some(t) = s.threads.get_mut(c) {
+            t.ticks += 1;
+        }
+    }
+    schedule();
+}
+
+/// Gives up the rest of the time slice.
+pub fn yield_now() {
+    without_irq(schedule);
+}
+
+/// Sleeps for at least ms milliseconds (rounded up to ticks).
+pub fn sleep_ms(ms: u64) {
+    let until = crate::irq::ticks() + ms.div_ceil(1000 / crate::irq::HZ) + 1;
+    let d = irq_save();
+    {
+        let mut s = SCHED.lock();
+        let c = s.current;
+        s.threads[c].state = State::Sleeping(until);
+    }
+    schedule();
+    irq_restore(d);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn thread_exit() -> ! {
+    irq_save();
+    {
+        let mut s = SCHED.lock();
+        let c = s.current;
+        s.threads[c].state = State::Dead;
+    }
+    schedule();
+    loop {
+        crate::irq::wait();
+    }
+}
+
+/// Snapshot for ps/top: (id, name, state, cpu ticks).
+pub fn snapshot() -> Vec<(u32, String, State, u64)> {
+    without_irq(|| {
+        SCHED
+            .lock()
+            .threads
+            .iter()
+            .map(|t| (t.id, t.name.clone(), t.state, t.ticks))
+            .collect()
+    })
+}
+
+/// Marks a thread dead (kill). Thread 0 cannot be killed.
+pub fn kill(id: u32) -> bool {
+    without_irq(|| {
+        let mut s = SCHED.lock();
+        let cur = s.current;
+        match s.threads.iter().position(|t| t.id == id) {
+            Some(i) if id != 0 && i != cur => {
+                s.threads[i].state = State::Dead;
+                true
+            }
+            _ => false,
+        }
+    })
+}

@@ -421,6 +421,21 @@ impl Desktop {
                 state: 'S',
                 mem_kib: 256,
             })
+            .chain(
+                crate::sched::snapshot()
+                    .into_iter()
+                    .map(|(id, name, st, ticks)| Proc {
+                        pid: 500 + id,
+                        name,
+                        state: match st {
+                            crate::sched::State::Running => 'R',
+                            crate::sched::State::Ready => 'R',
+                            crate::sched::State::Sleeping(_) => 'S',
+                            crate::sched::State::Dead => 'Z',
+                        },
+                        mem_kib: 64 + ticks / 1000,
+                    }),
+            )
             .chain(core::iter::once(Proc {
                 pid: 1,
                 name: "kernel".into(),
@@ -448,6 +463,9 @@ impl Desktop {
             self.push_text(e.strip_suffix('\n').unwrap_or(&e), true);
         }
         for pid in host.killed {
+            if pid >= 500 {
+                crate::sched::kill(pid - 500);
+            }
             self.wins.retain(|w| w.pid != pid);
         }
         if out.exit.is_some() {
@@ -603,7 +621,7 @@ impl Desktop {
             Kind::Monitor => {
                 let (free, total) = (frame::free_count(), frame::total());
                 let used = total - free;
-                let heap = crate::ALLOC.lock().used();
+                let heap = crate::ALLOC.used();
                 let heap_total = mm::HEAP_FRAMES * mm::PAGE;
                 let rows = [
                     format!("Uptime   {}s", uptime_ms() / 1000),

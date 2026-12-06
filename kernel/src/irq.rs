@@ -104,4 +104,8 @@ extern "C" fn irq_handler() {
         // SAFETY: signals end-of-interrupt for the INTID we acknowledged.
         unsafe { asm!("msr icc_eoir1_el1, {}", in(reg) intid, options(nomem, nostack)) };
     }
+    // EOI first: the scheduler may switch away and not return here for a while.
+    if id == TIMER_PPI {
+        crate::sched::tick();
+    }
 }

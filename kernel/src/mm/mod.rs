@@ -21,11 +21,7 @@ pub fn init() {
     frame::init(kernel_end());
     let base = frame::alloc_contig(HEAP_FRAMES).expect("heap frames");
     // SAFETY: the range was just reserved exclusively for the heap and is mapped RW.
-    unsafe {
-        crate::ALLOC
-            .lock()
-            .init(base as *mut u8, HEAP_FRAMES * PAGE)
-    };
+    unsafe { crate::ALLOC.init(base as *mut u8, HEAP_FRAMES * PAGE) };
     crate::println!(
         "mm: MMU on (W^X), {} MiB RAM, {} frames free, heap {} MiB at {:#x}",
         RAM_SIZE >> 20,
