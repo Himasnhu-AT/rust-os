@@ -92,6 +92,16 @@ pub struct Stat {
 }
 
 pub struct Vfs {
+    /// The identity operations are performed as. `None` (the default) is trusted code: nothing is
+    /// checked, and new nodes belong to root, which is what services that check permissions
+    /// themselves (the file service uses `resolve_as` and `check_access` per session) rely on. With
+    /// `Some(cred)` every operation of this type checks permissions: search (execute) on each
+    /// directory of a path, read for reading files and listing directories, write for changing
+    /// files, write and search on the parent directory for creating, removing and renaming, the
+    /// sticky bit on directories (only the owner of the entry or of the directory, or root, may
+    /// remove it), and owner/root rules for chmod and chown. New nodes belong to the credential's
+    /// user and primary group.
+    pub cred: Option<Cred>,
     nodes: Vec<Option<Node>>,
     free: Vec<Ino>,
     /// Current time (seconds), set by the caller; stamped on changes.
@@ -188,6 +198,7 @@ impl Vfs {
             nlink: 2,
         };
         Vfs {
+            cred: None,
             nodes: vec![Some(root)],
             free: Vec::new(),
             now: 0,
@@ -334,10 +345,11 @@ impl Vfs {
         }
     }
 
-    /// Resolves a path to an inode. follow_last=false is lstat semantics. No permission checks: for
-    /// trusted in-kernel callers; services acting for a user use resolve_as.
+    /// Resolves a path to an inode. follow_last=false is lstat semantics. Permission checks (search
+    /// on every directory) are made as [`Vfs::cred`]; none when it is `None`. Services acting for
+    /// a user can also use resolve_as.
     pub fn resolve(&self, cwd: &str, path: &str, follow_last: bool) -> Res<Ino> {
-        self.resolve_with(None, cwd, path, follow_last)
+        self.resolve_with(self.cred.as_ref(), cwd, path, follow_last)
     }
 
     /// Like resolve, but cred needs search (execute) permission on every directory a component is
@@ -417,7 +429,7 @@ impl Vfs {
 
     /// Splits a path into (parent directory inode, final name) for creation/removal.
     pub fn split_parent(&self, cwd: &str, path: &str) -> Res<(Ino, String)> {
-        self.split_parent_with(None, cwd, path)
+        self.split_parent_with(self.cred.as_ref(), cwd, path)
     }
 
     /// split_parent with search permission checked on the way to the parent (see resolve_as).
@@ -484,6 +496,8 @@ impl Vfs {
     }
 
     pub fn readdir(&self, ino: Ino) -> Res<Vec<(String, Ino)>> {
+        self.entries(ino)?;
+        self.need(ino, Access::R)?;
         Ok(self
             .entries(ino)?
             .iter()
@@ -491,10 +505,42 @@ impl Vfs {
             .collect())
     }
 
+    /// Checks `want` on an inode as [`Vfs::cred`] (always allowed without one).
+    fn need(&self, ino: Ino, want: Access) -> Res<()> {
+        match &self.cred {
+            Some(c) => self.check_access(c, ino, want),
+            None => Ok(()),
+        }
+    }
+
+    /// Creating, removing or renaming an entry needs write and search on the directory.
+    fn need_dir_write(&self, dir: Ino) -> Res<()> {
+        self.need(dir, Access::WX)
+    }
+
+    /// The sticky-bit rule for removing `child` from `dir`: in a directory with the bit set only
+    /// the owner of the entry, the owner of the directory or root may remove it.
+    fn need_may_remove(&self, dir: Ino, child: Ino) -> Res<()> {
+        let Some(c) = &self.cred else {
+            return Ok(());
+        };
+        self.need_dir_write(dir)?;
+        let d = self.node(dir)?;
+        if d.mode & 0o1000 != 0
+            && !c.is_root()
+            && c.uid() != d.uid
+            && c.uid() != self.node(child)?.uid
+        {
+            return Err(Errno::Access);
+        }
+        Ok(())
+    }
+
     fn insert(&mut self, parent: Ino, name: &str, kind: Kind, mode: u16) -> Res<Ino> {
         if self.entries(parent)?.contains_key(name) {
             return Err(Errno::Exist);
         }
+        self.need_dir_write(parent)?;
         let is_dir = matches!(kind, Kind::Dir { .. });
         let size = match &kind {
             Kind::File(d) => d.len(),
@@ -511,6 +557,12 @@ impl Vfs {
             kind
         };
         let ino = self.alloc(kind, mode);
+        if let Some(c) = &self.cred {
+            let (u, g) = (c.uid(), c.gid());
+            let n = self.node_mut(ino)?;
+            n.uid = u;
+            n.gid = g;
+        }
         self.entries_mut(parent)?.insert(name.to_string(), ino);
         let now = self.now;
         let p = self.node_mut(parent)?;
@@ -579,6 +631,7 @@ impl Vfs {
             Err(e) => return Err(e),
         };
         let now = self.now;
+        self.need(ino, Access::W)?;
         let (old, new_len) = match &self.node(ino)?.kind {
             Kind::File(d) => (
                 d.len(),
@@ -608,7 +661,9 @@ impl Vfs {
     }
 
     pub fn read_file(&self, cwd: &str, path: &str) -> Res<Vec<u8>> {
-        match &self.node(self.resolve(cwd, path, true)?)?.kind {
+        let ino = self.resolve(cwd, path, true)?;
+        self.need(ino, Access::R)?;
+        match &self.node(ino)?.kind {
             Kind::File(d) => Ok(d.clone()),
             Kind::Dir { .. } => Err(Errno::IsDir),
             Kind::Symlink(_) => Err(Errno::Inval),
@@ -617,6 +672,7 @@ impl Vfs {
 
     pub fn truncate(&mut self, cwd: &str, path: &str, len: usize) -> Res<()> {
         let ino = self.resolve(cwd, path, true)?;
+        self.need(ino, Access::W)?;
         let old = match &self.node(ino)?.kind {
             Kind::File(d) => d.len(),
             Kind::Dir { .. } => return Err(Errno::IsDir),
@@ -641,6 +697,7 @@ impl Vfs {
         let now = self.now;
         match self.resolve(cwd, path, true) {
             Ok(i) => {
+                self.need(i, Access::W)?;
                 self.node_mut(i)?.mtime = now;
                 Ok(())
             }
@@ -673,6 +730,7 @@ impl Vfs {
         if self.entries(p)?.contains_key(&name) {
             return Err(Errno::Exist);
         }
+        self.need_dir_write(p)?;
         self.entries_mut(p)?.insert(name, src);
         self.node_mut(src)?.nlink += 1;
         Ok(())
@@ -730,6 +788,7 @@ impl Vfs {
 
     /// Sets the length of an open file (zero-filling when it grows); capacity is checked first.
     pub fn set_len(&mut self, ino: Ino, len: usize) -> Res<()> {
+        self.need(ino, Access::W)?;
         let old = match &self.node(ino)?.kind {
             Kind::File(d) => d.len(),
             Kind::Dir { .. } => return Err(Errno::IsDir),
@@ -751,6 +810,7 @@ impl Vfs {
 
     /// Reads up to buf.len() bytes of a file starting at off; returns the count (0 at or past EOF).
     pub fn read_at(&self, ino: Ino, off: usize, buf: &mut [u8]) -> Res<usize> {
+        self.need(ino, Access::R)?;
         match &self.node(ino)?.kind {
             Kind::File(d) => {
                 let Some(rest) = d.get(off..) else {
@@ -769,6 +829,7 @@ impl Vfs {
     /// if the capacity would be exceeded or the end offset overflows.
     pub fn write_at(&mut self, ino: Ino, off: usize, data: &[u8]) -> Res<usize> {
         let end = off.checked_add(data.len()).ok_or(Errno::NoSpace)?;
+        self.need(ino, Access::W)?;
         let old = match &self.node(ino)?.kind {
             Kind::File(d) => d.len(),
             Kind::Dir { .. } => return Err(Errno::IsDir),
@@ -796,6 +857,7 @@ impl Vfs {
         if matches!(self.node(ino)?.kind, Kind::Dir { .. }) {
             return Err(Errno::IsDir);
         }
+        self.need_may_remove(p, ino)?;
         self.entries_mut(p)?.remove(&name);
         let now = self.now;
         self.node_mut(p)?.mtime = now;
@@ -810,6 +872,7 @@ impl Vfs {
         if !self.entries(ino)?.is_empty() {
             return Err(Errno::NotEmpty);
         }
+        self.need_may_remove(p, ino)?;
         self.entries_mut(p)?.remove(&name);
         let now = self.now;
         let pn = self.node_mut(p)?;
@@ -825,6 +888,11 @@ impl Vfs {
         let (fp, fname) = self.split_parent(cwd, from)?;
         let ino = *self.entries(fp)?.get(&fname).ok_or(Errno::NoEnt)?;
         let (tp, tname) = self.split_parent(cwd, to)?;
+        self.need_may_remove(fp, ino)?;
+        self.need_dir_write(tp)?;
+        if let Some(&existing) = self.entries(tp)?.get(&tname) {
+            self.need_may_remove(tp, existing)?;
+        }
         let is_dir = matches!(self.node(ino)?.kind, Kind::Dir { .. });
         if is_dir {
             // refuse to move a directory into itself
@@ -875,6 +943,9 @@ impl Vfs {
 
     pub fn chmod(&mut self, cwd: &str, path: &str, mode: u16) -> Res<()> {
         let ino = self.resolve(cwd, path, true)?;
+        if let Some(c) = self.cred {
+            return self.chmod_as(&c, ino, mode);
+        }
         let now = self.now;
         let n = self.node_mut(ino)?;
         n.mode = mode & 0o7777;
@@ -884,6 +955,9 @@ impl Vfs {
 
     pub fn chown(&mut self, cwd: &str, path: &str, uid: Option<u32>, gid: Option<u32>) -> Res<()> {
         let ino = self.resolve(cwd, path, true)?;
+        if let Some(c) = self.cred {
+            return self.chown_as(&c, ino, uid, gid);
+        }
         let now = self.now;
         let n = self.node_mut(ino)?;
         if let Some(u) = uid {
@@ -1041,5 +1115,154 @@ mod tests {
         assert_eq!(v.check_access(&c(5, 100), f, Access::W), Err(Errno::Access));
         assert_eq!(v.check_access(&c(7, 7), f, Access::R), Err(Errno::Access));
         assert!(v.check_access(&Cred::ROOT, f, Access::RW).is_ok());
+    }
+
+    fn as_user(v: &mut Vfs, uid: u32, gid: u32) {
+        v.cred = Some(Cred::new(uid, gid, &[]).unwrap());
+    }
+
+    fn session_fs() -> Vfs {
+        let mut v = Vfs::new();
+        v.mkdir_p("/", "/home/alice", 0o755).unwrap();
+        v.mkdir_p("/", "/home/bob", 0o700).unwrap();
+        v.mkdir_p("/", "/tmp", 0o777).unwrap();
+        v.chmod("/", "/tmp", 0o1777).unwrap();
+        v.mkdir_p("/", "/root", 0o700).unwrap();
+        v.mkdir_p("/", "/etc", 0o755).unwrap();
+        v.write_file("/", "/etc/shadow", b"secret", false).unwrap();
+        v.chmod("/", "/etc/shadow", 0o600).unwrap();
+        v.write_file("/", "/etc/passwd", b"x", false).unwrap();
+        v.chmod("/", "/etc/passwd", 0o644).unwrap();
+        v.mkdir("/", "/etc/sub", 0o755).unwrap();
+        v.write_file("/", "/etc/data", b"d", false).unwrap();
+        v.chown("/", "/home/alice", Some(1000), Some(100)).unwrap();
+        v.chown("/", "/home/bob", Some(1001), Some(100)).unwrap();
+        v
+    }
+
+    #[test]
+    fn without_a_credential_nothing_is_checked() {
+        let mut v = session_fs();
+        assert!(v.cred.is_none());
+        assert_eq!(v.read_file("/", "/etc/shadow").unwrap(), b"secret");
+        v.write_file("/", "/root/x", b"1", false).unwrap();
+        assert_eq!(v.stat("/", "/root/x", true).unwrap().uid, 0);
+    }
+
+    #[test]
+    fn a_user_reads_and_writes_only_what_the_mode_bits_allow() {
+        let mut v = session_fs();
+        as_user(&mut v, 1000, 100);
+        assert_eq!(v.read_file("/", "/etc/shadow"), Err(Errno::Access));
+        assert_eq!(v.read_file("/", "/etc/passwd").unwrap(), b"x");
+        assert_eq!(
+            v.write_file("/", "/etc/passwd", b"y", false),
+            Err(Errno::Access)
+        );
+        assert_eq!(v.truncate("/", "/etc/passwd", 0), Err(Errno::Access));
+        assert_eq!(v.touch("/", "/etc/passwd"), Err(Errno::Access));
+        // search is denied on a 0700 directory of another user, also for stat and nested paths
+        assert_eq!(v.resolve("/", "/root/x", true), Err(Errno::Access));
+        assert_eq!(v.resolve("/", "/home/bob/file", true), Err(Errno::Access));
+        assert_eq!(
+            v.write_file("/", "/home/bob/f", b"1", false),
+            Err(Errno::Access)
+        );
+        let root_dir = v.resolve("/", "/root", true).unwrap();
+        assert_eq!(v.readdir(root_dir), Err(Errno::Access));
+    }
+
+    #[test]
+    fn creating_needs_write_on_the_parent_and_the_new_node_belongs_to_the_user() {
+        let mut v = session_fs();
+        as_user(&mut v, 1000, 100);
+        assert_eq!(
+            v.write_file("/", "/etc/new", b"1", false),
+            Err(Errno::Access)
+        );
+        assert_eq!(v.mkdir("/", "/new", 0o755), Err(Errno::Access));
+        assert_eq!(v.symlink("/x", "/", "/etc/ln"), Err(Errno::Access));
+        v.write_file("/", "/home/alice/a.txt", b"hi", false)
+            .unwrap();
+        v.mkdir("/", "/home/alice/d", 0o755).unwrap();
+        for p in ["/home/alice/a.txt", "/home/alice/d"] {
+            let s = v.stat("/", p, true).unwrap();
+            assert_eq!((s.uid, s.gid), (1000, 100), "{p}");
+        }
+        // the owner can read back what they wrote (mode 0644 and owner rw)
+        assert_eq!(v.read_file("/", "/home/alice/a.txt").unwrap(), b"hi");
+        v.write_file("/", "/home/alice/a.txt", b" there", true)
+            .unwrap();
+    }
+
+    #[test]
+    fn removing_and_renaming_need_write_on_the_directory() {
+        let mut v = session_fs();
+        as_user(&mut v, 1000, 100);
+        assert_eq!(v.unlink("/", "/etc/data"), Err(Errno::Access));
+        assert_eq!(
+            v.rename("/", "/etc/data", "/home/alice/p"),
+            Err(Errno::Access)
+        );
+        v.write_file("/", "/home/alice/a", b"1", false).unwrap();
+        assert_eq!(v.rename("/", "/home/alice/a", "/etc/a"), Err(Errno::Access));
+        v.rename("/", "/home/alice/a", "/home/alice/b").unwrap();
+        v.unlink("/", "/home/alice/b").unwrap();
+        v.mkdir("/", "/home/alice/d", 0o755).unwrap();
+        v.rmdir("/", "/home/alice/d").unwrap();
+        assert_eq!(v.rmdir("/", "/etc/sub"), Err(Errno::Access));
+    }
+
+    #[test]
+    fn the_sticky_bit_protects_other_users_files_in_tmp() {
+        let mut v = session_fs();
+        as_user(&mut v, 1000, 100);
+        v.write_file("/", "/tmp/alice", b"a", false).unwrap();
+        as_user(&mut v, 1001, 100);
+        v.write_file("/", "/tmp/bob", b"b", false).unwrap();
+        assert_eq!(v.unlink("/", "/tmp/alice"), Err(Errno::Access));
+        assert_eq!(
+            v.rename("/", "/tmp/alice", "/tmp/stolen"),
+            Err(Errno::Access)
+        );
+        assert_eq!(v.rename("/", "/tmp/bob", "/tmp/alice"), Err(Errno::Access));
+        v.unlink("/", "/tmp/bob").unwrap();
+        // root may remove anything
+        v.cred = Some(Cred::ROOT);
+        v.unlink("/", "/tmp/alice").unwrap();
+    }
+
+    #[test]
+    fn chmod_and_chown_follow_the_owner_and_root_rules() {
+        let mut v = session_fs();
+        as_user(&mut v, 1000, 100);
+        v.write_file("/", "/home/alice/a", b"1", false).unwrap();
+        v.chmod("/", "/home/alice/a", 0o600).unwrap();
+        assert_eq!(v.chmod("/", "/etc/passwd", 0o666), Err(Errno::Perm));
+        assert_eq!(
+            v.chown("/", "/home/alice/a", Some(1001), None),
+            Err(Errno::Perm)
+        );
+        assert_eq!(
+            v.chown("/", "/etc/passwd", None, Some(100)),
+            Err(Errno::Perm)
+        );
+        v.cred = Some(Cred::ROOT);
+        v.chown("/", "/home/alice/a", Some(1001), None).unwrap();
+        v.chmod("/", "/etc/passwd", 0o640).unwrap();
+        assert_eq!(v.read_file("/", "/etc/shadow").unwrap(), b"secret");
+        assert_eq!(v.read_file("/", "/home/bob/x"), Err(Errno::NoEnt));
+    }
+
+    #[test]
+    fn group_membership_grants_group_bits() {
+        let mut v = session_fs();
+        v.write_file("/", "/etc/wheel", b"w", false).unwrap();
+        v.chown("/", "/etc/wheel", Some(0), Some(10)).unwrap();
+        v.chmod("/", "/etc/wheel", 0o640).unwrap();
+        v.cred = Some(Cred::new(1000, 100, &[10]).unwrap());
+        assert_eq!(v.read_file("/", "/etc/wheel").unwrap(), b"w");
+        v.cred = Some(Cred::new(1001, 100, &[]).unwrap());
+        assert_eq!(v.read_file("/", "/etc/wheel"), Err(Errno::Access));
     }
 }

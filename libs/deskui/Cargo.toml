@@ -7,6 +7,10 @@ license.workspace = true
 [dependencies]
 gfx = { path = "../gfx", version = "0.1.0" }
 wm = { path = "../wm", version = "0.1.0" }
+authd = { path = "../authd", version = "0.1.0" }
+perm = { path = "../perm", version = "0.1.0" }
+power = { path = "../power", version = "0.1.0" }
+audio = { path = "../audio", version = "0.1.0" }
 
 [lints]
 workspace = true

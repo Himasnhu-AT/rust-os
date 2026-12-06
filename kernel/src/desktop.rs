@@ -1,19 +1,29 @@
-//! The desktop in the kernel: input events, the shell behind the Terminal window, and the system
-//! statistics. Layout, window management, damage tracking and all painting live in the host-tested
-//! `deskui` crate; this file only feeds it events, time and numbers.
+//! The desktop in the kernel: input events, the session (login screen, the shell behind the
+//! Terminal as the signed-in user) and the system statistics. Layout, window management, the login
+//! and lock screens, the tray, damage tracking and all painting live in the host-tested `deskui`
+//! crate; the shell session lives in the host-tested `session` crate. This file feeds them events,
+//! time and numbers, and acts on what they report (sign-in, sign-out, power).
 use crate::gfx::Canvas;
 use crate::input::{Event, key_char};
 use crate::mm::{self, frame};
-use alloc::{format, string::String, vec::Vec};
-use deskui::{Desk, Kind, Rect, Stats};
-use fsh::{Proc, Shell};
+use alloc::vec::Vec;
+use authd::auth::Authenticator;
+use authd::defaults::{DEV_PARAMS, DEV_POLICY, dev_db};
+use authd::userdb::UserDb;
+use deskui::{Desk, Key, Kind, Mods, Net, Rect, Stats};
+use fsh::Proc;
+use fsh::vfs::Vfs;
+use session::{Effect, Terminal};
 
 pub struct Desktop {
     desk: Desk,
-    shell: Shell,
-    hist_pos: Option<usize>,
-    ctrl: bool,
-    shift: bool,
+    /// The account database (home directories for new sessions).
+    accounts: UserDb,
+    /// The shell of the signed-in user; `None` at the login screen.
+    terminal: Option<Terminal>,
+    /// The file system while nobody is signed in (a session owns it otherwise).
+    vfs: Option<Vfs>,
+    mods: Mods,
 }
 
 pub fn uptime_ms() -> u64 {
@@ -30,7 +40,17 @@ pub fn uptime_ms() -> u64 {
     cnt * 1000 / frq
 }
 
-/// Reads the numbers the System Monitor shows.
+/// The tray's network state from the network stack.
+fn net_state() -> Net {
+    match crate::netdev::info() {
+        Ok(i) => Net::Up { ip: i.ip },
+        Err(crate::netdev::ENODEV) => Net::NoDevice,
+        Err(crate::netdev::ENETDOWN) => Net::NoLease,
+        Err(e) => panic!("netdev::info returned the unexpected errno {e}"),
+    }
+}
+
+/// Reads the numbers the System Monitor and the tray show.
 fn gather_stats() -> Stats {
     let total = frame::total();
     Stats {
@@ -40,6 +60,9 @@ fn gather_stats() -> Stats {
         heap_used_kib: crate::ALLOC.used() / 1024,
         heap_total_kib: mm::HEAP_FRAMES * mm::PAGE / 1024,
         tasks: crate::sched::snapshot().len() + 1,
+        // PL031 real-time clock; the desktop decides whether the value is plausible
+        unix_time: crate::sys::unix_time(),
+        net: net_state(),
         ..Stats::default()
     }
 }
@@ -47,25 +70,23 @@ fn gather_stats() -> Stats {
 impl Desktop {
     pub fn new(w: i32, h: i32, scale: i32) -> Self {
         crate::sys::klog("desktop started");
-        let mut d = Desktop {
-            desk: Desk::new(w, h, scale, env!("CARGO_PKG_VERSION")),
-            shell: Shell::new(),
-            hist_pos: None,
-            ctrl: false,
-            shift: false,
-        };
-        let cols = d.desk.term_cols();
-        d.desk.term.push_text(
-            &format!(
-                "Ferrite OS {} - fsh with {} commands. Type 'help'.",
-                env!("CARGO_PKG_VERSION"),
-                fsh::command_names().len()
-            ),
-            false,
-            cols,
-        );
-        d.sync_prompt();
-        d
+        let accounts =
+            dev_db().unwrap_or_else(|e| panic!("the default accounts do not parse: {e:?}"));
+        let vfs = session::boot_vfs(&accounts)
+            .unwrap_or_else(|e| panic!("cannot install the accounts in the file system: {e:?}"));
+        let auth = Authenticator::new(accounts.clone(), DEV_POLICY, DEV_PARAMS)
+            .unwrap_or_else(|e| panic!("invalid password hashing parameters: {e:?}"));
+        let mut desk = Desk::new(w, h, scale, env!("CARGO_PKG_VERSION"));
+        desk.set_authenticator(auth);
+        desk.begin_login()
+            .unwrap_or_else(|e| panic!("login screen: {e:?}"));
+        Desktop {
+            desk,
+            accounts,
+            terminal: None,
+            vfs: Some(vfs),
+            mods: Mods::default(),
+        }
     }
 
     /// Re-flows the desktop after the screen size changed.
@@ -76,16 +97,12 @@ impl Desktop {
     /// Advances clocks and statistics; call about once per timer tick.
     pub fn tick(&mut self) {
         self.desk.tick(uptime_ms(), gather_stats);
+        self.react();
     }
 
-    /// Repaints what changed into `c`; returns the rectangles to present.
+    /// Repaints what changed into `c`; returns the rectangles (device pixels) to present.
     pub fn render(&mut self, c: &mut Canvas) -> Vec<Rect> {
         self.desk.render(c)
-    }
-
-    fn sync_prompt(&mut self) {
-        self.desk.term.prompt = self.shell.prompt();
-        self.desk.damage_kind(Kind::Terminal);
     }
 
     pub fn handle(&mut self, e: Event) {
@@ -101,182 +118,137 @@ impl Desktop {
             (2, 0) => self.desk.pointer_by(e.value as i32, 0),
             (2, 1) => self.desk.pointer_by(0, e.value as i32),
             (1, 0x110) => self.desk.button(e.value == 1),
-            (1, 42 | 54) => self.shift = e.value != 0,
-            (1, 29 | 97) => self.ctrl = e.value != 0,
+            (1, 42 | 54) => self.set_mods(|m, down| m.shift = down, e.value != 0),
+            (1, 29 | 97) => self.set_mods(|m, down| m.ctrl = down, e.value != 0),
+            (1, 56 | 100) => self.set_mods(|m, down| m.alt = down, e.value != 0),
             (1, code) if e.value != 0 => self.key(code),
             _ => {}
         }
+        self.react();
+    }
+
+    fn set_mods(&mut self, f: impl FnOnce(&mut Mods, bool), down: bool) {
+        f(&mut self.mods, down);
+        self.desk.mods_changed(self.mods);
+    }
+
+    /// Maps a Linux key code to the desktop's key type.
+    fn map_key(&self, code: u16) -> Option<Key> {
+        Some(match code {
+            28 => Key::Enter,
+            14 => Key::Backspace,
+            15 => Key::Tab,
+            1 => Key::Escape,
+            103 => Key::Up,
+            108 => Key::Down,
+            c => Key::Char(key_char(c, self.mods.shift)?),
+        })
     }
 
     fn key(&mut self, code: u16) {
+        let Some(key) = self.map_key(code) else {
+            return;
+        };
+        if self.desk.key(key, self.mods) {
+            return; // the desktop used it (login and lock screens, Alt-Tab, popups)
+        }
         if self.desk.top_kind() != Some(Kind::Terminal) {
             return;
         }
-        match code {
-            28 => {
-                let cmd = core::mem::take(&mut self.desk.term.input);
-                self.hist_pos = None;
-                let prompt = self.shell.prompt();
-                self.push_text(&format!("{prompt}{cmd}"), false);
-                self.run(&cmd);
-            }
-            14 => {
-                self.desk.term.input.pop();
-            }
-            15 => self.complete(),
-            103 | 108 => self.history(code == 103),
-            38 if self.ctrl => self.desk.term.clear(),
-            46 if self.ctrl => {
-                let line = format!("{}{}^C", self.shell.prompt(), self.desk.term.input);
-                self.push_text(&line, false);
-                self.desk.term.input.clear();
-            }
-            22 if self.ctrl => self.desk.term.input.clear(),
-            _ if self.ctrl => {}
-            c => {
-                if let Some(ch) = key_char(c, self.shift)
-                    && self.desk.term.input.len() < 400
-                {
-                    self.desk.term.input.push(ch);
-                }
-            }
-        }
-        self.sync_prompt();
-    }
-
-    /// Appends text to the scrollback, wrapped at the terminal width.
-    fn push_text(&mut self, text: &str, err: bool) {
         let cols = self.desk.term_cols();
-        self.desk.term.push_text(text, err, cols);
-        self.desk.damage_kind(Kind::Terminal);
-    }
-
-    fn history(&mut self, up: bool) {
-        let n = self.shell.history.len();
-        if n == 0 {
+        let Some(t) = self.terminal.as_mut() else {
             return;
-        }
-        let pos = match (self.hist_pos, up) {
-            (None, true) => Some(n - 1),
-            (Some(p), true) => Some(p.saturating_sub(1)),
-            (Some(p), false) if p + 1 < n => Some(p + 1),
-            _ => None,
         };
-        self.hist_pos = pos;
-        self.desk.term.input = pos
-            .map(|p| self.shell.history[p].clone())
-            .unwrap_or_default();
-    }
-
-    fn complete(&mut self) {
-        let (start, cands) = self.shell.complete(&self.desk.term.input);
-        match cands.len() {
-            0 => {}
-            1 => {
-                let input = &mut self.desk.term.input;
-                input.truncate(start);
-                input.push_str(&cands[0]);
-                if !cands[0].ends_with('/') {
-                    input.push(' ');
-                }
-            }
-            _ => {
-                // extend to the longest common prefix, then list the candidates
-                let first: Vec<char> = cands[0].chars().collect();
-                let mut common = first.len();
-                for c in &cands[1..] {
-                    common = common.min(
-                        first
-                            .iter()
-                            .zip(c.chars())
-                            .take_while(|(a, b)| **a == *b)
-                            .count(),
-                    );
-                }
-                let prefix: String = first[..common].iter().collect();
-                let listing = cands.join("  ");
-                let prompt = self.shell.prompt();
-                let line = format!("{prompt}{}", self.desk.term.input);
-                self.push_text(&line, false);
-                self.push_text(&listing, false);
-                self.desk.term.input.truncate(start);
-                self.desk.term.input.push_str(&prefix);
-            }
-        }
-    }
-
-    fn run(&mut self, cmd: &str) {
-        if cmd.trim().is_empty() {
-            return;
-        }
-        let cols = self.desk.term_cols();
-        self.shell.env.insert("COLUMNS".into(), format!("{cols}"));
-        self.shell.vfs.now = crate::sys::unix_time();
-        let procs: Vec<Proc> = self
-            .desk
-            .windows()
-            .iter()
-            .map(|w| Proc {
-                pid: w.pid,
-                name: w.title.into(),
-                state: 'S',
-                mem_kib: 256,
-            })
-            .chain(
-                crate::sched::snapshot()
-                    .into_iter()
-                    .map(|(id, name, st, ticks)| Proc {
-                        pid: 500 + id,
-                        name,
-                        state: match st {
-                            crate::sched::State::Running => 'R',
-                            crate::sched::State::Ready => 'R',
-                            crate::sched::State::Sleeping(_) | crate::sched::State::Blocked => 'S',
-                            crate::sched::State::Dead => 'Z',
-                        },
-                        mem_kib: 64 + ticks / 1000,
-                    }),
-            )
-            .chain(core::iter::once(Proc {
-                pid: 1,
-                name: "kernel".into(),
-                state: 'R',
-                mem_kib: 1024,
-            }))
-            .collect();
+        // commands need the process list only when a line is run
         let mut host = crate::sys::KernelHost {
             screen: (
                 (self.desk.w * self.desk.scale) as u32,
                 (self.desk.h * self.desk.scale) as u32,
             ),
-            procs,
+            procs: if key == Key::Enter {
+                self.desk
+                    .windows()
+                    .iter()
+                    .map(|w| Proc {
+                        pid: w.pid,
+                        name: w.title.into(),
+                        state: 'S',
+                        mem_kib: 256,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
             killed: Vec::new(),
         };
-        let out = self.shell.exec_line(&mut host, cmd);
-        if out.clear {
-            self.desk.term.clear();
+        if key == Key::Enter {
+            t.shell_mut().vfs.now = crate::sys::unix_time();
         }
-        let (o, e) = (
-            String::from_utf8_lossy(&out.out).into_owned(),
-            String::from_utf8_lossy(&out.err).into_owned(),
-        );
-        if !o.is_empty() {
-            self.push_text(o.strip_suffix('\n').unwrap_or(&o), false);
-        }
-        if !e.is_empty() {
-            self.push_text(e.strip_suffix('\n').unwrap_or(&e), true);
-        }
+        let effect = t.key(&mut self.desk.term, cols, key, self.mods, &mut host);
+        self.desk.damage_kind(Kind::Terminal);
         for pid in host.killed {
             if pid >= 500 {
                 crate::sched::kill(pid - 500);
             }
             self.desk.close_pid(pid);
         }
-        if out.exit.is_some() {
-            self.push_text(
-                "logout (the terminal stays open until login arrives in M8)",
-                false,
-            );
+        if effect == Effect::Logout {
+            self.desk.logout();
         }
+    }
+
+    /// Acts on what the desktop reported: sessions starting and ending, power requests.
+    fn react(&mut self) {
+        for ev in self.desk.take_events() {
+            match ev {
+                deskui::Event::LoggedIn { name, cred } => self.start_session(&name, cred),
+                deskui::Event::LoggedOut => self.end_session(),
+                deskui::Event::Locked | deskui::Event::Unlocked => {}
+                deskui::Event::Shutdown => self.power(false),
+                deskui::Event::Restart => self.power(true),
+            }
+        }
+    }
+
+    fn start_session(&mut self, name: &str, cred: perm::Cred) {
+        let Some(vfs) = self.vfs.take() else {
+            panic!("a session started while another one still owns the file system");
+        };
+        let home = match self.accounts.user(name) {
+            Some(u) => u.home.clone(),
+            None => panic!("{name} signed in but has no passwd entry"),
+        };
+        crate::sys::klog(&alloc::format!("login: {name} (uid {})", cred.uid()));
+        let t = Terminal::open(vfs, name, cred, &home);
+        self.desk.term.clear();
+        let cols = self.desk.term_cols();
+        let greeting = t.greeting(env!("CARGO_PKG_VERSION"));
+        self.desk.term.push_text(&greeting, false, cols);
+        t.sync(&mut self.desk.term);
+        self.desk.term.input.clear();
+        self.terminal = Some(t);
+        self.desk.damage_kind(Kind::Terminal);
+    }
+
+    fn end_session(&mut self) {
+        if let Some(t) = self.terminal.take() {
+            self.vfs = Some(t.close());
+        }
+        crate::sys::klog("logout");
+        self.desk.term.clear();
+        self.desk.term.prompt.clear();
+        self.desk.term.input.clear();
+    }
+
+    /// Powers off or restarts the machine. PSCI does not return on success; on failure the reason
+    /// goes to the kernel log and the serial console, and the desktop stays up.
+    fn power(&mut self, restart: bool) {
+        let e = if restart {
+            crate::power::restart()
+        } else {
+            crate::power::power_off()
+        };
+        crate::println!("desktop: power request failed: {e}");
+        crate::sys::klog(&alloc::format!("power request failed: {e}"));
     }
 }
