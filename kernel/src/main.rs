@@ -12,6 +12,7 @@ mod fwcfg;
 mod gfx;
 mod gpu;
 mod input;
+mod ipc;
 mod irq;
 mod mm;
 mod proc;
@@ -190,7 +191,7 @@ fn user_selftest() {
     use core::sync::atomic::Ordering::Relaxed;
     let frames = mm::frame::free_count();
     for p in ["asm-hello", "badread", "badwrite", "hello", "ptrcheck"] {
-        proc::spawn_demo(p).expect("spawn user process");
+        proc::spawn_demo(p).unwrap_or_else(|e| panic!("spawn {p}: {e}"));
     }
     let t0 = desktop::uptime_ms();
     while desktop::uptime_ms() < t0 + 3000
@@ -213,12 +214,29 @@ fn user_selftest() {
         sched::yield_now();
         irq::wait();
     }
+    // init -> echo-server + echo-client: capabilities, rendezvous IPC and shared memory
+    proc::spawn_demo("init").unwrap_or_else(|e| panic!("spawn init: {e}"));
+    let t1 = desktop::uptime_ms();
+    while desktop::uptime_ms() < t1 + 3000 && syscall::EXITS_OK.load(Relaxed) < 6 {
+        irq::wait();
+    }
+    assert_eq!(
+        syscall::EXITS_OK.load(Relaxed),
+        6,
+        "init/echo-server/echo-client did not all succeed"
+    );
+    for _ in 0..5 {
+        sched::yield_now();
+        irq::wait();
+    }
     assert_eq!(
         mm::frame::free_count(),
         frames,
         "address space frames leaked"
     );
-    println!("selftest: user mode OK (EL0 syscalls, isolation, fault kill, no leaks)");
+    println!(
+        "selftest: user mode OK (EL0 syscalls, isolation, fault kill, IPC, capabilities, shared memory, no leaks)"
+    );
 }
 
 fn selftest() {

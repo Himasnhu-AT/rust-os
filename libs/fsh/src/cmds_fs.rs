@@ -343,10 +343,16 @@ fn mkdir(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32
         io.error("mkdir", "missing operand");
         return 1;
     }
-    let mode = o
-        .val('m')
-        .and_then(|m| u16::from_str_radix(m, 8).ok())
-        .unwrap_or(0o755);
+    let mode = match o.val('m') {
+        None => 0o755,
+        Some(m) => match u16::from_str_radix(m, 8) {
+            Ok(v) => v,
+            Err(_) => {
+                io.error("mkdir", &format!("invalid mode '{m}'"));
+                return 1;
+            }
+        },
+    };
     let cwd = sh.cwd.clone();
     let mut st = 0;
     for p in &o.pos {
@@ -1404,13 +1410,19 @@ fn find(sh: &mut Shell, host: &mut dyn Host, argv: &[String], io: &mut Io) -> i3
             }
             "-a" | "-and" => continue,
             "-maxdepth" => {
-                maxd = arg(&mut i)
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(usize::MAX);
+                let Some(v) = arg(&mut i).and_then(|v| v.parse().ok()) else {
+                    io.error("find", "-maxdepth needs a non-negative number");
+                    return 1;
+                };
+                maxd = v;
                 continue;
             }
             "-mindepth" => {
-                mind = arg(&mut i).and_then(|v| v.parse().ok()).unwrap_or(0);
+                let Some(v) = arg(&mut i).and_then(|v| v.parse().ok()) else {
+                    io.error("find", "-mindepth needs a non-negative number");
+                    return 1;
+                };
+                mind = v;
                 continue;
             }
             "-exec" => {
@@ -1432,11 +1444,13 @@ fn find(sh: &mut Shell, host: &mut dyn Host, argv: &[String], io: &mut Io) -> i3
             },
             "-type" => Pred::Type(arg(&mut i).and_then(|v| v.chars().next()).unwrap_or('f')),
             "-empty" => Pred::Empty,
-            "-perm" => Pred::Perm(
-                arg(&mut i)
-                    .and_then(|v| u16::from_str_radix(&v, 8).ok())
-                    .unwrap_or(0),
-            ),
+            "-perm" => {
+                let Some(m) = arg(&mut i).and_then(|v| u16::from_str_radix(&v, 8).ok()) else {
+                    io.error("find", "-perm needs an octal mode");
+                    return 1;
+                };
+                Pred::Perm(m)
+            }
             "-size" => {
                 let v = arg(&mut i).unwrap_or_default();
                 let (cmp, rest) = match v.chars().next() {
@@ -1450,7 +1464,11 @@ fn find(sh: &mut Shell, host: &mut dyn Host, argv: &[String], io: &mut Io) -> i3
                     Some('G') => (&rest[..rest.len() - 1], 1024 * 1024 * 1024),
                     _ => (rest, 512),
                 };
-                Pred::Size(cmp, num.parse::<u64>().unwrap_or(0) * mult)
+                let Ok(n) = num.parse::<u64>() else {
+                    io.error("find", &format!("invalid -size '{v}'"));
+                    return 1;
+                };
+                Pred::Size(cmp, n.saturating_mul(mult))
             }
             _ => {
                 io.error("find", &format!("unknown predicate '{a}'"));
@@ -1755,10 +1773,16 @@ fn tree_walk(
 
 fn tree(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 {
     let o = opts!(io, "tree", &argv[1..], "L", "ad");
-    let maxd = o
-        .val('L')
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(usize::MAX);
+    let maxd = match o.val('L') {
+        None => usize::MAX,
+        Some(v) => match v.parse() {
+            Ok(n) => n,
+            Err(_) => {
+                io.error("tree", &format!("invalid level '{v}'"));
+                return 1;
+            }
+        },
+    };
     let root = o.pos.first().cloned().unwrap_or_else(|| ".".into());
     let abs = sh.abs(&root);
     if !sh.vfs.is_dir("/", &abs) {

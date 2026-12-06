@@ -71,7 +71,11 @@ pub fn uptime_ms() -> u64 {
         core::arch::asm!("mrs {}, cntpct_el0", out(reg) cnt, options(nomem, nostack));
         core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq, options(nomem, nostack));
     }
-    cnt * 1000 / frq.max(1)
+    assert!(
+        frq != 0,
+        "CNTFRQ_EL0 is zero: the firmware did not program the generic timer"
+    );
+    cnt * 1000 / frq
 }
 
 impl Desktop {
@@ -430,7 +434,7 @@ impl Desktop {
                         state: match st {
                             crate::sched::State::Running => 'R',
                             crate::sched::State::Ready => 'R',
-                            crate::sched::State::Sleeping(_) => 'S',
+                            crate::sched::State::Sleeping(_) | crate::sched::State::Blocked => 'S',
                             crate::sched::State::Dead => 'Z',
                         },
                         mem_kib: 64 + ticks / 1000,

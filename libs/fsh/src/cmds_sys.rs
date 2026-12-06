@@ -155,16 +155,16 @@ fn stub(_sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32
 fn usertest(_sh: &mut Shell, host: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 {
     let name = argv.get(1).map(String::as_str).unwrap_or("hello");
     match host.spawn_demo(name) {
-        Some(pid) => {
+        Ok(pid) => {
             io.line(&format!(
                 "started user process '{name}' (pid {pid}); output goes to the serial console"
             ));
             0
         }
-        None => {
+        Err(e) => {
             io.error(
                 "usertest",
-                "usage: usertest hello|ptrcheck|asm-hello|badread|badwrite (EL0 programs)",
+                &format!("{name}: {e} (programs: hello ptrcheck init asm-hello badread badwrite)"),
             );
             1
         }

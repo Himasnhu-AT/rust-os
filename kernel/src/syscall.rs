@@ -1,5 +1,8 @@
 //! System calls (svc #0 from EL0): number in x8, arguments in x0..x5, result in x0.
+use crate::ipc::{self, Cap, Obj};
+use crate::mm::uspace::Shm;
 use crate::sched;
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 pub const SYS_WRITE: u64 = 1;
@@ -7,6 +10,14 @@ pub const SYS_EXIT: u64 = 2;
 pub const SYS_YIELD: u64 = 3;
 pub const SYS_GETPID: u64 = 4;
 pub const SYS_UPTIME: u64 = 5;
+pub const SYS_EP_CREATE: u64 = 6;
+pub const SYS_SEND: u64 = 7;
+pub const SYS_RECV: u64 = 8;
+pub const SYS_SHM_CREATE: u64 = 9;
+pub const SYS_SHM_MAP: u64 = 10;
+pub const SYS_CAP_CLOSE: u64 = 11;
+pub const SYS_CAP_DERIVE: u64 = 12;
+pub const SYS_SPAWN: u64 = 13;
 
 pub const ENOSYS: u64 = (-38i64) as u64;
 pub const EFAULT: u64 = (-14i64) as u64;
@@ -28,23 +39,53 @@ fn current_id() -> u32 {
     sched::with_current(|t| t.id)
 }
 
-/// Dispatches a syscall; returns the value for x0.
-fn dispatch(f: &Frame) -> u64 {
-    let (a0, a1, a2) = (f.x[0], f.x[1], f.x[2]);
-    match f.x[8] {
+const EPERM: u64 = (-1i64) as u64;
+const ENOENT: u64 = (-2i64) as u64;
+const E2BIG: u64 = (-7i64) as u64;
+const EBADF: u64 = (-9i64) as u64;
+const ENOMEM: u64 = (-12i64) as u64;
+const NONE: u64 = u64::MAX;
+
+/// Looks up a capability of the calling process.
+fn cap_of(h: u64) -> Option<Cap> {
+    sched::with_current(|t| t.caps.get(h).cloned())
+}
+
+fn user_read(ptr: u64, len: u64) -> Option<alloc::vec::Vec<u8>> {
+    sched::with_current(|t| {
+        t.space
+            .as_ref()
+            .and_then(|s| s.read(ptr as usize, len as usize))
+    })
+}
+
+fn user_write(ptr: u64, data: &[u8]) -> bool {
+    sched::with_current(|t| {
+        t.space
+            .as_ref()
+            .is_some_and(|s| s.write(ptr as usize, data))
+    })
+}
+
+fn add_cap(c: Cap) -> u64 {
+    sched::with_current(|t| t.caps.insert(c))
+        .map(|i| i as u64)
+        .unwrap_or(ENOMEM)
+}
+
+/// Dispatches a syscall; sets x0 (and x1 for calls that return two values).
+fn dispatch(f: &mut Frame) {
+    let (a0, a1, a2, a3) = (f.x[0], f.x[1], f.x[2], f.x[3]);
+    f.x[0] = match f.x[8] {
         SYS_WRITE => {
-            let (fd, ptr, len) = (a0, a1 as usize, a2 as usize);
-            if fd != 1 && fd != 2 {
-                return EINVAL;
+            let (fd, ptr, len) = (a0, a1, a2);
+            if fd != 1 && fd != 2 || len > 64 * 1024 {
+                return f.x[0] = EINVAL;
             }
-            if len > 64 * 1024 {
-                return EINVAL;
-            }
-            let data = sched::with_current(|t| t.space.as_ref().and_then(|s| s.read(ptr, len)));
-            match data {
+            match user_read(ptr, len) {
                 Some(d) => {
                     crate::console::write_bytes(&d);
-                    len as u64
+                    len
                 }
                 None => EFAULT,
             }
@@ -59,10 +100,137 @@ fn dispatch(f: &Frame) -> u64 {
             sched::yield_now();
             0
         }
-        SYS_UPTIME => crate::desktop::uptime_ms(),
         SYS_GETPID => 500 + current_id() as u64,
+        SYS_UPTIME => crate::desktop::uptime_ms(),
+        SYS_EP_CREATE => add_cap(Cap::new_endpoint()),
+        SYS_SEND => {
+            // a0 = endpoint, a1/a2 = message, a3 = capability to transfer (or -1)
+            let Some(Cap {
+                obj: Obj::Endpoint(ep),
+                rights,
+            }) = cap_of(a0)
+            else {
+                return f.x[0] = EBADF;
+            };
+            if rights & ipc::R_SEND == 0 {
+                return f.x[0] = EPERM;
+            }
+            if a2 as usize > ipc::MAX_MSG {
+                return f.x[0] = E2BIG;
+            }
+            let Some(data) = user_read(a1, a2) else {
+                return f.x[0] = EFAULT;
+            };
+            let xfer = if a3 == NONE {
+                None
+            } else {
+                match cap_of(a3) {
+                    Some(c) if c.rights & ipc::R_GRANT != 0 => Some(c),
+                    Some(_) => return f.x[0] = EPERM,
+                    None => return f.x[0] = EBADF,
+                }
+            };
+            ipc::send(&ep, current_id(), data, xfer);
+            0
+        }
+        SYS_RECV => {
+            // a0 = endpoint, a1/a2 = buffer; returns length in x0, received capability handle (or -1) in x1
+            let Some(Cap {
+                obj: Obj::Endpoint(ep),
+                rights,
+            }) = cap_of(a0)
+            else {
+                return f.x[0] = EBADF;
+            };
+            if rights & ipc::R_RECV == 0 {
+                return f.x[0] = EPERM;
+            }
+            if a2 as usize > ipc::MAX_MSG {
+                return f.x[0] = E2BIG;
+            }
+            // check the buffer is writable before blocking
+            if !user_write(a1, &alloc::vec![0u8; a2 as usize]) {
+                return f.x[0] = EFAULT;
+            }
+            let (data, cap) = ipc::recv(&ep, current_id());
+            let n = data.len().min(a2 as usize);
+            user_write(a1, &data[..n]);
+            f.x[1] = match cap {
+                Some(c) => add_cap(c),
+                None => NONE,
+            };
+            n as u64
+        }
+        SYS_SHM_CREATE => {
+            if a0 == 0 || a0 > 16 {
+                return f.x[0] = EINVAL;
+            }
+            match Shm::new(a0 as usize) {
+                Some(s) => add_cap(Cap {
+                    obj: Obj::Shm(Arc::new(s)),
+                    rights: ipc::R_MAP | ipc::R_WRITE | ipc::R_GRANT,
+                }),
+                None => ENOMEM,
+            }
+        }
+        SYS_SHM_MAP => {
+            let Some(Cap {
+                obj: Obj::Shm(shm),
+                rights,
+            }) = cap_of(a0)
+            else {
+                return f.x[0] = EBADF;
+            };
+            if rights & ipc::R_MAP == 0 {
+                return f.x[0] = EPERM;
+            }
+            let ok = sched::with_current(|t| match t.space.as_mut() {
+                Some(s) => s
+                    .map_shm(a1 as usize, &shm, rights & ipc::R_WRITE != 0)
+                    .is_ok(),
+                None => false,
+            });
+            if ok { 0 } else { EINVAL }
+        }
+        SYS_CAP_CLOSE => {
+            if sched::with_current(|t| t.caps.remove(a0)) {
+                0
+            } else {
+                EBADF
+            }
+        }
+        SYS_CAP_DERIVE => match cap_of(a0) {
+            Some(c) => add_cap(c.derive(a1 as u8)),
+            None => EBADF,
+        },
+        SYS_SPAWN => {
+            // a0/a1 = program name, a2 = capability to give the child as handle 0 (or -1), a3 = rights mask
+            let Some(raw) = user_read(a0, a1.min(64)) else {
+                return f.x[0] = EFAULT;
+            };
+            let Ok(name) = core::str::from_utf8(&raw) else {
+                return f.x[0] = EINVAL;
+            };
+            let Some((_, image)) = crate::proc::PROGRAMS.iter().find(|(n, _)| *n == name) else {
+                return f.x[0] = ENOENT;
+            };
+            let boot = if a2 == NONE {
+                None
+            } else {
+                match cap_of(a2) {
+                    Some(c) if c.rights & ipc::R_GRANT != 0 => Some(c.derive(a3 as u8)),
+                    Some(_) => return f.x[0] = EPERM,
+                    None => return f.x[0] = EBADF,
+                }
+            };
+            match crate::proc::spawn_elf(name, image, boot) {
+                Ok(id) => 500 + id as u64,
+                Err(crate::proc::SpawnError::NoMemory | crate::proc::SpawnError::Map(_)) => ENOMEM,
+                Err(_) => EINVAL,
+            }
+        }
         _ => ENOSYS,
-    }
+    };
 }
 
 /// Called from the lower-EL synchronous vector with a pointer to the saved registers.
@@ -75,7 +243,7 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
     unsafe { core::arch::asm!("mrs {}, esr_el1", out(reg) esr, options(nomem, nostack)) };
     let ec = esr >> 26;
     if ec == 0x15 {
-        f.x[0] = dispatch(f);
+        dispatch(f);
         return;
     }
     let far: u64;

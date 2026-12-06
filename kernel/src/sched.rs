@@ -3,6 +3,7 @@
 //! Context switch saves only callee-saved registers (x19-x30 + sp). Preemption happens inside the
 //! timer IRQ handler after the interrupt is acknowledged, so a preempted thread simply resumes
 //! inside its own handler and returns through the IRQ exit path.
+use crate::ipc::{Cap, CapTable};
 use crate::mm::{mmu, uspace::AddrSpace};
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::arch::{asm, global_asm};
@@ -55,6 +56,8 @@ pub enum State {
     Ready,
     Running,
     Sleeping(u64),
+    /// Waiting for an IPC partner; only wake()/deliver() make it runnable again.
+    Blocked,
     Dead,
 }
 
@@ -72,6 +75,8 @@ pub struct Thread {
     pub user_entry: usize,
     pub user_sp: usize,
     pub kstack_top: usize,
+    pub caps: CapTable,
+    pub mailbox: Option<(Vec<u8>, Option<Cap>)>,
 }
 
 struct Sched {
@@ -129,6 +134,8 @@ pub fn init() {
             user_entry: 0,
             user_sp: 0,
             kstack_top: 0,
+            caps: CapTable::default(),
+            mailbox: None,
         }));
         s.ready = true;
     });
@@ -136,12 +143,26 @@ pub fn init() {
 
 /// Creates a kernel thread running entry(arg). Returns its id.
 pub fn spawn(name: &str, entry: extern "C" fn(usize), arg: usize) -> u32 {
-    spawn_inner(name, entry, arg, None, 0, 0)
+    spawn_inner(name, entry, arg, None, 0, 0, None)
 }
 
 /// Creates a user process: a kernel thread that switches to the address space and drops to EL0.
-pub fn spawn_user(name: &str, space: Box<AddrSpace>, entry: usize, user_sp: usize) -> u32 {
-    spawn_inner(name, crate::proc::user_main, 0, Some(space), entry, user_sp)
+pub fn spawn_user(
+    name: &str,
+    space: Box<AddrSpace>,
+    entry: usize,
+    user_sp: usize,
+    boot_cap: Option<Cap>,
+) -> u32 {
+    spawn_inner(
+        name,
+        crate::proc::user_main,
+        0,
+        Some(space),
+        entry,
+        user_sp,
+        boot_cap,
+    )
 }
 
 fn spawn_inner(
@@ -151,6 +172,7 @@ fn spawn_inner(
     space: Option<Box<AddrSpace>>,
     user_entry: usize,
     user_sp: usize,
+    boot_cap: Option<Cap>,
 ) -> u32 {
     let mut stack: Box<[u128]> = alloc::vec![0u128; STACK_BYTES / 16].into_boxed_slice();
     let top = stack.as_mut_ptr() as usize + STACK_BYTES;
@@ -184,6 +206,14 @@ fn spawn_inner(
             user_entry,
             user_sp,
             kstack_top: top,
+            caps: boot_cap
+                .map(|c| {
+                    let mut t = CapTable::default();
+                    t.insert(c);
+                    t
+                })
+                .unwrap_or_default(),
+            mailbox: None,
         }));
         id
     })
@@ -193,9 +223,7 @@ fn spawn_inner(
 fn schedule() {
     let (prev_slot, next_sp) = {
         let mut s = SCHED.lock();
-        if !s.ready {
-            return;
-        }
+        assert!(s.ready, "scheduler invoked before sched::init");
         let now = crate::irq::ticks();
         for t in s.threads.iter_mut() {
             if let State::Sleeping(until) = t.state
@@ -332,4 +360,49 @@ pub fn with_current<R>(f: impl FnOnce(&mut Thread) -> R) -> R {
 /// Terminates the calling thread/process.
 pub fn exit_current() -> ! {
     thread_exit()
+}
+
+/// Blocks the calling thread until another thread wakes or delivers to it.
+pub fn block() {
+    let d = irq_save();
+    {
+        let mut s = SCHED.lock();
+        let c = s.current;
+        s.threads[c].state = State::Blocked;
+    }
+    schedule();
+    irq_restore(d);
+}
+
+/// Makes a blocked thread runnable (no effect if it is not blocked).
+pub fn wake(id: u32) {
+    without_irq(|| {
+        let mut s = SCHED.lock();
+        if let Some(t) = s.threads.iter_mut().find(|t| t.id == id)
+            && t.state == State::Blocked
+        {
+            t.state = State::Ready;
+        }
+    })
+}
+
+/// Hands a message to a blocked receiver; gives the message back if the receiver is gone.
+#[allow(clippy::type_complexity)]
+pub fn deliver(id: u32, data: Vec<u8>, cap: Option<Cap>) -> Result<(), (Vec<u8>, Option<Cap>)> {
+    without_irq(|| {
+        let mut s = SCHED.lock();
+        match s.threads.iter_mut().find(|t| t.id == id) {
+            Some(t) if t.state == State::Blocked => {
+                t.mailbox = Some((data, cap));
+                t.state = State::Ready;
+                Ok(())
+            }
+            _ => Err((data, cap)),
+        }
+    })
+}
+
+/// Takes the message delivered to the current thread, if any.
+pub fn take_mailbox() -> Option<(Vec<u8>, Option<Cap>)> {
+    with_current(|t| t.mailbox.take())
 }

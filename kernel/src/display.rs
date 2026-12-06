@@ -31,7 +31,13 @@ impl Display {
         let backing = frame::alloc_contig(frames)?;
         let fb = backing as *mut u32;
         if let Some(mut g) = Gpu::init() {
-            let (w, h) = g.display_size().unwrap_or((1280, 800));
+            let (w, h) = g.display_size().unwrap_or_else(|| {
+                // the host has no enabled scanout yet (e.g. window not shown); we pick the mode ourselves
+                crate::println!(
+                    "display: host reported no usable size, creating a 1280x800 scanout"
+                );
+                (1280, 800)
+            });
             let (w, h) = (w.clamp(MIN_W, MAX_W), h.clamp(MIN_H, MAX_H));
             let scale = scale_for(w, h);
             let (w, h) = (w / scale * scale, h / scale * scale);

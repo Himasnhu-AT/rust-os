@@ -113,12 +113,31 @@ pub extern "C" fn user_main(_arg: usize) {
     unsafe { enter_user(entry, sp, ktop & !15) }
 }
 
+#[derive(Debug)]
+pub enum SpawnError {
+    UnknownProgram,
+    Elf(elf::Error),
+    Map(crate::mm::uspace::MapError),
+    NoMemory,
+}
+
+impl core::fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            SpawnError::UnknownProgram => write!(f, "no such program"),
+            SpawnError::Elf(e) => write!(f, "invalid ELF: {e:?}"),
+            SpawnError::Map(e) => write!(f, "cannot map memory: {e:?}"),
+            SpawnError::NoMemory => write!(f, "out of memory"),
+        }
+    }
+}
+
 /// Builds an address space containing the code (RX at USER_BASE) and a stack, and starts it.
-pub fn spawn_code(name: &str, code: &[u8]) -> Option<u32> {
-    let mut space = Box::new(AddrSpace::new()?);
+pub fn spawn_code(name: &str, code: &[u8]) -> Result<u32, SpawnError> {
+    let mut space = Box::new(AddrSpace::new().ok_or(SpawnError::NoMemory)?);
     space
         .map_new(USER_BASE, code.len().max(1), Perm::ReadExec, code)
-        .ok()?;
+        .map_err(SpawnError::Map)?;
     space
         .map_new(
             STACK_TOP - STACK_PAGES * 4096,
@@ -126,8 +145,8 @@ pub fn spawn_code(name: &str, code: &[u8]) -> Option<u32> {
             Perm::ReadWrite,
             &[],
         )
-        .ok()?;
-    Some(sched::spawn_user(name, space, USER_BASE, STACK_TOP))
+        .map_err(SpawnError::Map)?;
+    Ok(sched::spawn_user(name, space, USER_BASE, STACK_TOP, None))
 }
 
 /// Cleans the data cache and invalidates the instruction cache over freshly written code.
@@ -145,16 +164,14 @@ fn sync_icache(space: &AddrSpace, va: usize, len: usize) {
 }
 
 /// Loads a validated ELF executable into a new address space and starts it.
-pub fn spawn_elf(name: &str, data: &[u8]) -> Result<u32, &'static str> {
+pub fn spawn_elf(
+    name: &str,
+    data: &[u8],
+    boot_cap: Option<crate::ipc::Cap>,
+) -> Result<u32, SpawnError> {
     let stack_bottom = STACK_TOP - STACK_PAGES * 4096;
-    let elf = elf::parse(data, USER_BASE as u64, stack_bottom as u64).map_err(|e| match e {
-        elf::Error::OutOfWindow => "segment outside the user address window",
-        elf::Error::WriteExec => "writable+executable segment rejected",
-        elf::Error::Overlap => "overlapping segments",
-        elf::Error::BadEntry => "entry point not in executable code",
-        _ => "malformed ELF",
-    })?;
-    let mut space = Box::new(AddrSpace::new().ok_or("out of memory")?);
+    let elf = elf::parse(data, USER_BASE as u64, stack_bottom as u64).map_err(SpawnError::Elf)?;
+    let mut space = Box::new(AddrSpace::new().ok_or(SpawnError::NoMemory)?);
     for seg in elf.segments() {
         let va = seg.vaddr as usize & !0xfff;
         let off = seg.vaddr as usize & 0xfff;
@@ -169,19 +186,20 @@ pub fn spawn_elf(name: &str, data: &[u8]) -> Result<u32, &'static str> {
         };
         space
             .map_new(va, off + seg.mem_size as usize, perm, &buf)
-            .map_err(|_| "cannot map segment")?;
+            .map_err(SpawnError::Map)?;
         if seg.executable() {
             sync_icache(&space, va, off + seg.mem_size as usize);
         }
     }
     space
         .map_new(stack_bottom, STACK_PAGES * 4096, Perm::ReadWrite, &[])
-        .map_err(|_| "cannot map stack")?;
+        .map_err(SpawnError::Map)?;
     Ok(sched::spawn_user(
         name,
         space,
         elf.entry as usize,
         STACK_TOP,
+        boot_cap,
     ))
 }
 
@@ -195,6 +213,18 @@ pub static PROGRAMS: &[(&str, &[u8])] = &[
         "ptrcheck",
         include_bytes!(concat!(env!("OUT_DIR"), "/ptrcheck.elf")),
     ),
+    (
+        "init",
+        include_bytes!(concat!(env!("OUT_DIR"), "/init.elf")),
+    ),
+    (
+        "echo-server",
+        include_bytes!(concat!(env!("OUT_DIR"), "/echo-server.elf")),
+    ),
+    (
+        "echo-client",
+        include_bytes!(concat!(env!("OUT_DIR"), "/echo-client.elf")),
+    ),
 ];
 
 fn blob(start: *const u8, end: *const u8) -> &'static [u8] {
@@ -203,15 +233,15 @@ fn blob(start: *const u8, end: *const u8) -> &'static [u8] {
 }
 
 /// Starts a built-in program by name: an embedded ELF, or one of the raw assembly demos.
-pub fn spawn_demo(which: &str) -> Option<u32> {
+pub fn spawn_demo(which: &str) -> Result<u32, SpawnError> {
     if let Some((_, data)) = PROGRAMS.iter().find(|(n, _)| *n == which) {
-        return spawn_elf(which, data).ok();
+        return spawn_elf(which, data, None);
     }
     let code = match which {
         "asm-hello" => blob(&raw const user_hello_start, &raw const user_hello_end),
         "badread" => blob(&raw const user_badread_start, &raw const user_badread_end),
         "badwrite" => blob(&raw const user_badwrite_start, &raw const user_badwrite_end),
-        _ => return None,
+        _ => return Err(SpawnError::UnknownProgram),
     };
     spawn_code(which, code)
 }
