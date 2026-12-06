@@ -111,12 +111,15 @@ fn list_dir(sh: &mut Shell, io: &mut Io, path: &str, display: &str, o: &Opts, he
     let Ok(ino) = sh.vfs.resolve(&cwd, path, true) else {
         return;
     };
-    let Ok(entries) = sh.vfs.readdir(ino) else {
-        io.error(
-            "ls",
-            &format!("cannot open directory '{display}': Not a directory"),
-        );
-        return;
+    let entries = match sh.vfs.readdir(ino) {
+        Ok(e) => e,
+        Err(e) => {
+            io.error(
+                "ls",
+                &format!("cannot open directory '{display}': {}", e.msg()),
+            );
+            return;
+        }
     };
     if header {
         io.line(&format!("{display}:"));
@@ -1148,7 +1151,14 @@ fn chmod(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32
                         return 1;
                     }
                     Some(m) => {
-                        let _ = sh.vfs.chmod(&cwd, &t, m);
+                        if let Err(e) = sh.vfs.chmod(&cwd, &t, m) {
+                            io.error(
+                                "chmod",
+                                &format!("changing permissions of '{t}': {}", e.msg()),
+                            );
+                            st = 1;
+                            continue;
+                        }
                         if o.has('v') {
                             io.line(&format!("mode of '{t}' changed to {m:04o}"));
                         }

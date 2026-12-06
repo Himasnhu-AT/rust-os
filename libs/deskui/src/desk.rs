@@ -1,9 +1,18 @@
-//! Window manager state: windows, focus, pointer, grabs, timers and damage tracking.
+//! Window manager state: windows, focus, pointer, grabs, timers, popups, the session screens and
+//! damage tracking.
+use crate::clock::Wall;
+use crate::gx::Gx;
+use crate::layout::{R, UserItem, contains, grow, union};
+use crate::login::{Field, Login, Notice, Pending};
 use crate::term::TermBuf;
 use crate::theme::*;
-use alloc::{format, string::String, vec::Vec};
-use crate::gx::Gx;
+use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
+use audio::{AudioDevice, Mixer, NoDevice};
+use authd::argon2::ZERO_BLOCK;
+use authd::auth::Authenticator;
 use gfx::{Fonts, Pointer};
+use perm::Cred;
+use power::PowerSupply;
 use wm::{Rect, Region};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -43,14 +52,19 @@ pub struct Win {
     pub title: &'static str,
     pub pid: u32,
     restore: Option<(i32, i32, i32, i32)>, // set while maximised
+    minimized: bool,
 }
 
 impl Win {
     pub fn is_maximized(&self) -> bool {
         self.restore.is_some()
     }
+    /// Hidden in the dock: not painted, not clickable, never focused.
+    pub fn is_minimized(&self) -> bool {
+        self.minimized
+    }
     fn contains(&self, px: i32, py: i32) -> bool {
-        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+        !self.minimized && px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
     }
 }
 
@@ -61,7 +75,79 @@ enum Grab {
     Size(i32, i32),
 }
 
-/// System numbers shown by the System Monitor; gathered by the kernel once a second.
+/// What the screen shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    /// The login screen: nobody is signed in.
+    Login,
+    Desktop,
+    /// The lock screen: a session exists but its windows are hidden until the user authenticates.
+    Locked,
+}
+
+/// The popup open under the top bar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Popup {
+    None,
+    /// Quick settings (network, power, clock, volume).
+    Quick,
+    /// The user menu (lock, log out, shut down, restart).
+    User,
+}
+
+/// Network state for the tray, from the kernel's network stack.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Net {
+    /// No network interface exists.
+    #[default]
+    NoDevice,
+    /// An interface exists but has no lease yet (or lost it).
+    NoLease,
+    Up {
+        ip: [u8; 4],
+    },
+}
+
+/// What the desktop tells its owner (the kernel) happened.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Event {
+    /// Someone signed in: start their session.
+    LoggedIn { name: String, cred: Cred },
+    /// The session ended (its Terminal must be dropped).
+    LoggedOut,
+    Locked,
+    Unlocked,
+    Shutdown,
+    Restart,
+}
+
+/// The signed-in user.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SessionUser {
+    pub name: String,
+    pub cred: Cred,
+}
+
+/// A key as the desktop sees it (the kernel maps scancodes to these).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Key {
+    Char(char),
+    Enter,
+    Backspace,
+    Tab,
+    Escape,
+    Up,
+    Down,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Mods {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+}
+
+/// System numbers shown by the System Monitor and the tray; gathered by the kernel once a second.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     pub uptime_s: u64,
@@ -75,6 +161,9 @@ pub struct Stats {
     pub screen_w: u32,
     pub screen_h: u32,
     pub scale: u32,
+    /// Seconds since 1970 from the real-time clock; 0 when there is none.
+    pub unix_time: u64,
+    pub net: Net,
 }
 
 /// `HH:MM:SS`.
@@ -95,15 +184,26 @@ fn rc(x: i32, y: i32, w: i32, h: i32) -> Rect {
     Rect::new(x, y, w.max(0) as u32, h.max(0) as u32)
 }
 
+fn rr(r: R) -> Rect {
+    rc(r.0, r.1, r.2, r.3)
+}
+
 fn inflate(r: (i32, i32, i32, i32), m: i32) -> Rect {
     rc(r.0 - m, r.1 - m, r.2 + 2 * m, r.3 + 2 * m)
 }
 
+type WSnap = (Kind, (i32, i32, i32, i32), bool);
+
 #[derive(PartialEq)]
 struct Snap {
-    wins: Vec<(Kind, (i32, i32, i32, i32))>,
+    wins: Vec<WSnap>,
     cursor: (i32, i32),
     hover: Option<usize>,
+}
+
+/// The Alt-Tab switcher: `sel` counts windows from the top of the stack (0 = the focused one).
+struct Switcher {
+    sel: usize,
 }
 
 pub struct Desk {
@@ -121,10 +221,22 @@ pub struct Desk {
     pub(crate) stats: Stats,
     pub(crate) caret_on: bool,
     pub(crate) clock_s: u64,
+    pub(crate) wall: Wall,
+    pub(crate) now_ms: u64,
     next_pid: u32,
     damage: Region,
     /// Frames repainted since boot.
     pub frames: u64,
+    mode: Mode,
+    pub(crate) popup: Popup,
+    user: Option<SessionUser>,
+    auth: Option<Authenticator>,
+    pub(crate) login: Login,
+    events: Vec<Event>,
+    switcher: Option<Switcher>,
+    mixer: Mixer<Box<dyn AudioDevice>>,
+    supply: Box<dyn PowerSupply>,
+    pub(crate) power: power::Status,
 }
 
 impl Desk {
@@ -137,8 +249,11 @@ impl Desk {
         Pointer::for_scale(scale).unwrap_or_else(|| panic!("unsupported UI scale {scale} (1 or 2)"))
     }
 
-    /// A desktop of `w` x `h` logical pixels drawn on a canvas `scale` (1 or 2) times larger.
+    /// A desktop of `w` x `h` logical pixels drawn on a canvas `scale` (1 or 2) times larger. It
+    /// starts in desktop mode with no session; call [`Desk::set_authenticator`] and
+    /// [`Desk::begin_login`] to start at the login screen.
     pub fn new(w: i32, h: i32, scale: i32, version: &'static str) -> Self {
+        let supply: Box<dyn PowerSupply> = Box::new(power::QemuVirt);
         let mut d = Desk {
             w,
             h,
@@ -154,22 +269,179 @@ impl Desk {
             stats: Stats::default(),
             caret_on: true,
             clock_s: 0,
+            wall: Wall::Uptime(0),
+            now_ms: 0,
             next_pid: 100,
             damage: Region::new(rc(0, 0, w, h), 8),
             frames: 0,
+            mode: Mode::Desktop,
+            popup: Popup::None,
+            user: None,
+            auth: None,
+            login: Login::new(Vec::new()),
+            events: Vec::new(),
+            switcher: None,
+            mixer: Mixer::new(Box::new(NoDevice)),
+            power: supply.status(),
+            supply,
         };
         d.stats.scale = scale as u32;
         d.stats.screen_w = (w * scale) as u32;
         d.stats.screen_h = (h * scale) as u32;
-        d.open(Kind::About);
-        d.open(Kind::Monitor);
-        d.open(Kind::Terminal);
+        d.open_default_windows();
         d.damage_all();
         d
     }
 
+    fn open_default_windows(&mut self) {
+        self.open(Kind::About);
+        self.open(Kind::Monitor);
+        self.open(Kind::Terminal);
+    }
+
     pub fn fonts(&self) -> &Fonts {
         &self.fonts
+    }
+
+    // ---- session ---------------------------------------------------------------------------
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    pub fn user(&self) -> Option<&SessionUser> {
+        self.user.as_ref()
+    }
+
+    pub fn popup(&self) -> Popup {
+        self.popup
+    }
+
+    /// Installs the account database the login screen checks against. The accounts that can sign
+    /// in (those with a password hash) become the buttons on the login screen.
+    pub fn set_authenticator(&mut self, auth: Authenticator) {
+        let users = auth
+            .db()
+            .users()
+            .iter()
+            .filter(|u| u.hash.is_some())
+            .map(|u| u.name.clone())
+            .collect();
+        self.login = Login::new(users);
+        self.auth = Some(auth);
+    }
+
+    /// Replaces the audio device behind the volume control.
+    pub fn set_audio(&mut self, dev: Box<dyn AudioDevice>) {
+        self.mixer = Mixer::new(dev);
+        self.damage_all();
+    }
+
+    /// Replaces the power-supply provider (read once a second).
+    pub fn set_power_supply(&mut self, supply: Box<dyn PowerSupply>) {
+        self.power = supply.status();
+        self.supply = supply;
+        self.damage_all();
+    }
+
+    pub fn volume_view(&self) -> audio::View {
+        self.mixer.view()
+    }
+
+    pub fn power_status(&self) -> power::Status {
+        self.power
+    }
+
+    /// What the bar's clock shows.
+    pub fn wall(&self) -> Wall {
+        self.wall
+    }
+
+    /// Shows the login screen. Refused when no account database was installed: a login screen that
+    /// cannot check anything would be a door without a lock.
+    pub fn begin_login(&mut self) -> Result<(), NoAccounts> {
+        if self.auth.is_none() {
+            return Err(NoAccounts);
+        }
+        self.user = None;
+        self.mode = Mode::Login;
+        self.popup = Popup::None;
+        self.switcher = None;
+        self.login.reset();
+        self.wins.clear();
+        self.damage_all();
+        Ok(())
+    }
+
+    /// The accounts offered on the login screen.
+    pub fn login_users(&self) -> &[String] {
+        &self.login.users
+    }
+
+    /// The text in the login form's user name field.
+    pub fn login_name(&self) -> &str {
+        &self.login.name
+    }
+
+    /// How many characters the password field holds (never the characters themselves).
+    pub fn login_password_len(&self) -> usize {
+        self.login.password_len()
+    }
+
+    /// The message under the login form.
+    pub fn login_notice(&self) -> Option<Notice> {
+        self.login.notice
+    }
+
+    /// Whether a sign-in attempt is waiting to be checked or being checked.
+    pub fn login_busy(&self) -> bool {
+        self.login.pending.is_some()
+    }
+
+    /// Starts a session for `name` without asking for a password. For the scene renderer and tests
+    /// only: the kernel signs users in through the login screen.
+    pub fn adopt_session_unchecked(&mut self, name: &str, cred: Cred) {
+        self.user = Some(SessionUser {
+            name: name.into(),
+            cred,
+        });
+        self.mode = Mode::Desktop;
+        self.damage_all();
+    }
+
+    /// Takes the events that happened since the last call.
+    pub fn take_events(&mut self) -> Vec<Event> {
+        core::mem::take(&mut self.events)
+    }
+
+    /// Locks the screen (no-op unless a user is signed in).
+    pub fn lock(&mut self) {
+        if self.mode != Mode::Desktop || self.user.is_none() {
+            return;
+        }
+        self.mode = Mode::Locked;
+        self.popup = Popup::None;
+        self.switcher = None;
+        self.grab = Grab::None;
+        self.login.reset();
+        self.events.push(Event::Locked);
+        self.damage_all();
+    }
+
+    /// Ends the session and shows the login screen.
+    pub fn logout(&mut self) {
+        if self.user.is_none() || self.auth.is_none() {
+            return;
+        }
+        self.user = None;
+        self.events.push(Event::LoggedOut);
+        // begin_login only fails without an authenticator, checked above
+        let _ = self.begin_login();
+    }
+
+    fn request_power(&mut self, restart: bool) {
+        self.events
+            .push(if restart { Event::Restart } else { Event::Shutdown });
     }
 
     // ---- geometry ------------------------------------------------------------------------
@@ -289,9 +561,17 @@ impl Desk {
         &self.wins
     }
 
-    /// The focused (top) window's kind.
+    fn top_idx(&self) -> Option<usize> {
+        self.wins.iter().rposition(|w| !w.minimized)
+    }
+
+    /// The focused window's kind: the topmost window that is not minimised, and only while the
+    /// desktop (not a login or lock screen) is showing.
     pub fn top_kind(&self) -> Option<Kind> {
-        self.wins.last().map(|w| w.kind)
+        if self.mode != Mode::Desktop {
+            return None;
+        }
+        self.top_idx().map(|i| self.wins[i].kind)
     }
 
     // ---- damage --------------------------------------------------------------------------
@@ -306,7 +586,7 @@ impl Desk {
 
     /// Marks a window and its shadow for repaint (for example after its content changed).
     pub fn damage_kind(&mut self, k: Kind) {
-        if let Some(w) = self.wins.iter().find(|w| w.kind == k) {
+        if let Some(w) = self.wins.iter().find(|w| w.kind == k && !w.minimized) {
             let r = inflate((w.x, w.y, w.w, w.h), SHADOW_MARGIN);
             self.damage.add(r);
         }
@@ -317,12 +597,53 @@ impl Desk {
         !self.damage.is_empty()
     }
 
+    fn popup_rect(&self) -> Option<R> {
+        match self.popup {
+            Popup::None => None,
+            Popup::Quick => Some(self.quick_layout().panel),
+            Popup::User => Some(self.menu_layout().panel),
+        }
+    }
+
+    /// Damage of a popup panel including its shadow.
+    fn damage_popup_area(&mut self) {
+        if let Some(r) = self.popup_rect() {
+            self.damage.add(rr(grow(r, 40)));
+        }
+    }
+
+    /// Opens (or closes, when open) the quick-settings popup.
+    pub fn toggle_quick(&mut self) {
+        let p = if self.popup == Popup::Quick { Popup::None } else { Popup::Quick };
+        self.set_popup(p);
+    }
+
+    /// Opens (or closes, when open) the user menu; no-op without a signed-in user.
+    pub fn toggle_user_menu(&mut self) {
+        if self.user.is_none() || self.mode != Mode::Desktop {
+            return;
+        }
+        let p = if self.popup == Popup::User { Popup::None } else { Popup::User };
+        self.set_popup(p);
+    }
+
+    fn set_popup(&mut self, p: Popup) {
+        if self.popup == p {
+            return;
+        }
+        self.damage_popup_area();
+        self.popup = p;
+        self.damage_popup_area();
+        let bar = rc(0, 0, self.w, TOP_BAR);
+        self.damage.add(bar);
+    }
+
     fn snap(&self) -> Snap {
         Snap {
             wins: self
                 .wins
                 .iter()
-                .map(|w| (w.kind, (w.x, w.y, w.w, w.h)))
+                .map(|w| (w.kind, (w.x, w.y, w.w, w.h), w.minimized))
                 .collect(),
             cursor: (self.mx, self.my),
             hover: self.dock_hit(self.mx, self.my),
@@ -330,25 +651,26 @@ impl Desk {
     }
 
     /// Runs `f` and damages whatever it changed (windows, focus, pointer, dock hover).
-    fn tracked<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+    fn tracked<R2>(&mut self, f: impl FnOnce(&mut Self) -> R2) -> R2 {
         let before = self.snap();
         let r = f(self);
         let after = self.snap();
         if before == after {
             return r;
         }
-        for (i, (k, g)) in before.wins.iter().enumerate() {
-            if after.wins.get(i) != Some(&(*k, *g)) {
-                self.damage.add(inflate(*g, SHADOW_MARGIN));
+        for (i, w) in before.wins.iter().enumerate() {
+            if after.wins.get(i) != Some(w) {
+                self.damage.add(inflate(w.1, SHADOW_MARGIN));
             }
         }
-        for (i, (k, g)) in after.wins.iter().enumerate() {
-            if before.wins.get(i) != Some(&(*k, *g)) {
-                self.damage.add(inflate(*g, SHADOW_MARGIN));
+        for (i, w) in after.wins.iter().enumerate() {
+            if before.wins.get(i) != Some(w) {
+                self.damage.add(inflate(w.1, SHADOW_MARGIN));
             }
         }
         // focus moved: both the old and the new top window change their look, and so does the bar
-        let (bt, at) = (before.wins.last(), after.wins.last());
+        let top = |s: &Snap| s.wins.iter().rev().find(|w| !w.2).copied();
+        let (bt, at) = (top(&before), top(&after));
         if bt.map(|w| w.0) != at.map(|w| w.0) {
             for t in [bt, at].into_iter().flatten() {
                 self.damage.add(inflate(t.1, SHADOW_MARGIN));
@@ -361,8 +683,9 @@ impl Desk {
                 self.damage.add(rc(x, y, w, h));
             }
         }
-        if before.wins.len() != after.wins.len() {
-            // a window opened or closed: the dock's running-app dots change
+        let minimised = |s: &Snap| s.wins.iter().filter(|w| w.2).count();
+        if before.wins.len() != after.wins.len() || minimised(&before) != minimised(&after) {
+            // a window opened, closed or was minimised: the dock's running-app dots change
             let r = self.dock_damage();
             self.damage.add(r);
         }
@@ -396,30 +719,46 @@ impl Desk {
 
     /// Primary button pressed (`true`) or released.
     pub fn button(&mut self, down: bool) {
-        self.tracked(|d| if down { d.click() } else { d.grab = Grab::None })
+        self.tracked(|d| {
+            if !down {
+                d.grab = Grab::None;
+            } else {
+                match d.mode {
+                    Mode::Desktop => d.click(),
+                    Mode::Login | Mode::Locked => d.click_login(),
+                }
+            }
+        })
     }
 
     fn apply_grab(&mut self) {
         let (mx, my) = (self.mx, self.my);
-        let last = self.wins.len().wrapping_sub(1);
-        match (self.grab, self.wins.last_mut()) {
-            (Grab::Move(dx, dy), Some(top)) => {
+        let Some(last) = self.top_idx() else {
+            return;
+        };
+        match self.grab {
+            Grab::Move(dx, dy) => {
+                let top = &mut self.wins[last];
                 top.x = mx - dx;
                 top.y = (my - dy).max(TOP_BAR);
             }
-            (Grab::Size(dx, dy), Some(top)) => {
+            Grab::Size(dx, dy) => {
+                let top = &mut self.wins[last];
                 top.w = (mx - top.x + dx).max(MIN_WIN_W);
                 top.h = (my - top.y + dy).max(MIN_WIN_H);
                 top.restore = None;
                 self.clamp_win(last);
             }
-            _ => {}
+            Grab::None => {}
         }
     }
 
-    /// Centres of the close and maximise buttons of a window.
+    /// Centres of the close, minimise and maximise buttons of a window.
     pub fn close_button(w: &Win) -> (i32, i32) {
         (w.x + 20, w.y + TITLE_H / 2)
+    }
+    pub fn min_button(w: &Win) -> (i32, i32) {
+        (w.x + 40, w.y + TITLE_H / 2)
     }
     pub fn max_button(w: &Win) -> (i32, i32) {
         (w.x + 60, w.y + TITLE_H / 2)
@@ -427,6 +766,21 @@ impl Desk {
 
     fn click(&mut self) {
         let (mx, my) = (self.mx, self.my);
+        if self.click_popups(mx, my) {
+            return;
+        }
+        if self.switcher.is_some() {
+            self.cancel_switcher();
+        }
+        let bar = self.bar_layout();
+        if my < TOP_BAR {
+            if contains(bar.tray, mx, my) {
+                self.toggle_quick();
+            } else if bar.user.is_some_and(|u| contains(u, mx, my)) {
+                self.toggle_user_menu();
+            }
+            return;
+        }
         if let Some(i) = self.dock_hit(mx, my) {
             if let Some(k) = DOCK[i].1 {
                 self.open(k);
@@ -441,6 +795,13 @@ impl Desk {
         let hit = |(cx, cy): (i32, i32)| (mx - cx).pow(2) + (my - cy).pow(2) <= 64;
         if in_title && hit(Self::close_button(&win)) {
             return; // close: the window is dropped
+        }
+        if in_title && hit(Self::min_button(&win)) {
+            // minimise: to the bottom of the stack, hidden; the dock shows it and restores it
+            let mut win = win;
+            win.minimized = true;
+            self.wins.insert(0, win);
+            return;
         }
         let maximize = in_title && hit(Self::max_button(&win));
         let (wx, wy) = (win.x, win.y);
@@ -459,6 +820,103 @@ impl Desk {
         }
     }
 
+    /// Handles a press while a popup is open; returns true when the press was used (a press
+    /// outside closes the popup and is used up too, except on the tray/user buttons that toggle).
+    fn click_popups(&mut self, mx: i32, my: i32) -> bool {
+        match self.popup {
+            Popup::None => false,
+            Popup::Quick => {
+                let q = self.quick_layout();
+                if contains(q.panel, mx, my) {
+                    self.click_quick(&q, mx, my);
+                    return true;
+                }
+                let bar = self.bar_layout();
+                if my < TOP_BAR && (contains(bar.tray, mx, my) || bar.user.is_some_and(|u| contains(u, mx, my))) {
+                    return false; // the toggles handle it
+                }
+                self.set_popup(Popup::None);
+                true
+            }
+            Popup::User => {
+                let m = self.menu_layout();
+                if contains(m.panel, mx, my) {
+                    if let Some((item, _)) = m.items.iter().find(|(_, r)| contains(*r, mx, my)) {
+                        let item = *item;
+                        self.set_popup(Popup::None);
+                        self.run_user_item(item);
+                    }
+                    return true;
+                }
+                let bar = self.bar_layout();
+                if my < TOP_BAR && (contains(bar.tray, mx, my) || bar.user.is_some_and(|u| contains(u, mx, my))) {
+                    return false;
+                }
+                self.set_popup(Popup::None);
+                true
+            }
+        }
+    }
+
+    fn click_quick(&mut self, q: &crate::layout::QuickLayout, mx: i32, my: i32) {
+        if !self.mixer.device().present() {
+            return; // the controls are disabled: there is no audio device
+        }
+        let changed = if contains(q.mute, mx, my) {
+            self.mixer.toggle_mute().is_ok()
+        } else if contains(q.slider, mx, my) {
+            // the track spans the slider rectangle; the click position is the volume
+            let v = ((mx - q.slider.0).clamp(0, q.slider.2) * audio::MAX_VOLUME as i32 / q.slider.2.max(1)) as u8;
+            self.mixer.set_volume(v).is_ok()
+        } else {
+            false
+        };
+        if changed {
+            self.damage_popup_area();
+            self.damage.add(rc(0, 0, self.w, TOP_BAR));
+        }
+    }
+
+    fn run_user_item(&mut self, item: UserItem) {
+        match item {
+            UserItem::Lock => self.lock(),
+            UserItem::Logout => self.logout(),
+            UserItem::Shutdown => self.request_power(false),
+            UserItem::Restart => self.request_power(true),
+        }
+    }
+
+    fn click_login(&mut self) {
+        let (mx, my) = (self.mx, self.my);
+        let l = self.login_layout();
+        if self.login.pending.is_some() {
+            return; // an attempt is being checked
+        }
+        let locked = self.mode == Mode::Locked;
+        if locked {
+            if contains(l.pass, mx, my) {
+                self.login.focus = Field::Password;
+            } else if contains(l.button, mx, my) {
+                self.submit();
+            } else if contains(l.logout, mx, my) {
+                self.logout();
+            }
+        } else if let Some((i, _)) = l.chips.iter().find(|(_, r)| contains(*r, mx, my)) {
+            self.login.select(*i);
+        } else if contains(l.name, mx, my) {
+            self.login.focus = Field::Name;
+        } else if contains(l.pass, mx, my) {
+            self.login.focus = Field::Password;
+        } else if contains(l.button, mx, my) {
+            self.submit();
+        } else if contains(l.shutdown, mx, my) {
+            self.request_power(false);
+        } else if contains(l.restart, mx, my) {
+            self.request_power(true);
+        }
+        self.damage_all();
+    }
+
     fn toggle_max(&mut self, i: usize) {
         if let Some((x, y, w, h)) = self.wins[i].restore.take() {
             let win = &mut self.wins[i];
@@ -471,11 +929,12 @@ impl Desk {
         }
     }
 
-    /// Opens an app window, or raises it if it is already open.
+    /// Opens an app window, or raises it if it is already open (restoring it when minimised).
     pub fn open(&mut self, k: Kind) {
         self.tracked(|d| {
             if let Some(i) = d.wins.iter().position(|w| w.kind == k) {
-                let w = d.wins.remove(i);
+                let mut w = d.wins.remove(i);
+                w.minimized = false;
                 d.wins.push(w);
                 return;
             }
@@ -490,13 +949,227 @@ impl Desk {
                 title: k.title(),
                 pid: d.next_pid,
                 restore: None,
+                minimized: false,
             });
+        })
+    }
+
+    /// Minimises the window of this kind to the dock (no-op when it is not open).
+    pub fn minimize(&mut self, k: Kind) {
+        self.tracked(|d| {
+            if let Some(i) = d.wins.iter().position(|w| w.kind == k && !w.minimized) {
+                let mut w = d.wins.remove(i);
+                w.minimized = true;
+                d.wins.insert(0, w);
+                d.grab = Grab::None;
+            }
         })
     }
 
     /// Closes every window with this process id (used by `kill`).
     pub fn close_pid(&mut self, pid: u32) {
         self.tracked(|d| d.wins.retain(|w| w.pid != pid))
+    }
+
+    // ---- keyboard ------------------------------------------------------------------------
+
+    /// Handles a key press; returns true when the desktop used it (the login and lock screens use
+    /// every key; on the desktop only Alt-Tab, the switcher and Escape for popups are used, the
+    /// rest goes to the focused app).
+    pub fn key(&mut self, key: Key, m: Mods) -> bool {
+        match self.mode {
+            Mode::Login | Mode::Locked => {
+                self.key_login(key, m);
+                true
+            }
+            Mode::Desktop => self.key_desktop(key, m),
+        }
+    }
+
+    fn key_desktop(&mut self, key: Key, m: Mods) -> bool {
+        if key == Key::Tab && m.alt {
+            self.alt_tab(m.shift);
+            return true;
+        }
+        if self.switcher.is_some() {
+            match key {
+                Key::Escape => self.cancel_switcher(),
+                Key::Enter => self.commit_switcher(),
+                _ => {}
+            }
+            return true;
+        }
+        if key == Key::Escape && self.popup != Popup::None {
+            self.set_popup(Popup::None);
+            return true;
+        }
+        false
+    }
+
+    /// Tells the desk the modifier keys changed: releasing Alt commits the switcher.
+    pub fn mods_changed(&mut self, m: Mods) {
+        if !m.alt && self.switcher.is_some() {
+            self.commit_switcher();
+        }
+    }
+
+    /// Whether the Alt-Tab switcher is open.
+    pub fn switcher_open(&self) -> bool {
+        self.switcher.is_some()
+    }
+
+    /// The window the switcher would pick now (index from the top of the stack).
+    pub fn switcher_selection(&self) -> Option<usize> {
+        self.switcher.as_ref().map(|s| s.sel)
+    }
+
+    fn alt_tab(&mut self, backwards: bool) {
+        let n = self.wins.len();
+        match (n, self.switcher.is_some()) {
+            (0, _) => {}
+            (1, false) => {
+                // a single window: Alt-Tab restores it when minimised, nothing else to switch to
+                if self.wins[0].minimized {
+                    let k = self.wins[0].kind;
+                    self.open(k);
+                }
+            }
+            (_, false) => {
+                self.set_popup(Popup::None);
+                self.damage_switcher();
+                self.switcher = Some(Switcher {
+                    sel: if backwards { n - 1 } else { 1 },
+                });
+                self.damage_switcher();
+            }
+            (_, true) => {
+                self.damage_switcher();
+                if let Some(s) = &mut self.switcher {
+                    s.sel = if backwards { (s.sel + n - 1) % n } else { (s.sel + 1) % n };
+                }
+                self.damage_switcher();
+            }
+        }
+    }
+
+    fn damage_switcher(&mut self) {
+        let (panel, _) = self.switcher_layout();
+        self.damage.add(rr(grow(panel, 40)));
+    }
+
+    fn cancel_switcher(&mut self) {
+        if self.switcher.is_some() {
+            self.damage_switcher();
+            self.switcher = None;
+        }
+    }
+
+    fn commit_switcher(&mut self) {
+        let Some(s) = self.switcher.take() else {
+            return;
+        };
+        self.damage_switcher();
+        let n = self.wins.len();
+        if let Some(i) = n.checked_sub(1 + s.sel) {
+            let kind = self.wins[i].kind;
+            self.open(kind);
+        }
+    }
+
+    fn key_login(&mut self, key: Key, m: Mods) {
+        if self.login.pending.is_some() {
+            return; // an attempt is being checked
+        }
+        let locked = self.mode == Mode::Locked;
+        match key {
+            Key::Char(c) if !m.ctrl && !m.alt => self.login.type_char(c),
+            Key::Char(_) => {}
+            Key::Backspace => self.login.backspace(),
+            Key::Tab if !locked => self.login.toggle_focus(),
+            Key::Tab => {}
+            Key::Up | Key::Down if !locked => self.login.step_selection(key == Key::Down),
+            Key::Up | Key::Down => {}
+            Key::Escape => {
+                self.login.wipe_password();
+                self.login.notice = None;
+            }
+            Key::Enter => {
+                if !locked && self.login.focus == Field::Name && !self.login.name.is_empty() {
+                    self.login.focus = Field::Password;
+                } else {
+                    self.submit();
+                }
+            }
+        }
+        self.damage_all();
+    }
+
+    /// Starts an attempt with the name and password typed so far. The hash is computed on a later
+    /// [`Desk::tick`], after the "signing in" state was painted.
+    fn submit(&mut self) {
+        let name = if self.mode == Mode::Locked {
+            self.user.as_ref().map(|u| u.name.clone()).unwrap_or_default()
+        } else {
+            self.login.name.clone()
+        };
+        if name.is_empty() {
+            self.login.notice = Some(Notice::EmptyName);
+            return;
+        }
+        let password = self.login.take_password();
+        self.login.notice = None;
+        self.login.pending = Some(Pending {
+            name,
+            password,
+            painted: false,
+        });
+        self.damage_all();
+    }
+
+    /// Runs the pending attempt once its busy state is on screen.
+    fn run_pending(&mut self) {
+        let ready = self.login.pending.as_ref().is_some_and(|p| p.painted);
+        if !ready {
+            return;
+        }
+        let Some(mut p) = self.login.pending.take() else {
+            return;
+        };
+        let result = match self.auth.as_mut() {
+            None => Err(Notice::NoAccounts),
+            Some(a) => {
+                let mut scratch = vec![ZERO_BLOCK; a.scratch_blocks()];
+                let r = a.authenticate(&p.name, &p.password, self.now_ms, &mut scratch);
+                scratch.fill(ZERO_BLOCK);
+                r.map_err(|e| Notice::from_auth(e, self.now_ms))
+            }
+        };
+        p.password.fill(0);
+        match result {
+            Err(n) => self.login.notice = Some(n),
+            Ok(cred) if self.mode == Mode::Locked => {
+                if self.user.as_ref().is_some_and(|u| u.cred == cred) {
+                    self.mode = Mode::Desktop;
+                    self.login.reset();
+                    self.events.push(Event::Unlocked);
+                } else {
+                    // the password of a different account: not an unlock
+                    self.login.notice = Some(Notice::Denied);
+                }
+            }
+            Ok(cred) => {
+                self.user = Some(SessionUser {
+                    name: p.name.clone(),
+                    cred,
+                });
+                self.mode = Mode::Desktop;
+                self.login.reset();
+                self.wins.clear();
+                self.open_default_windows();
+                self.events.push(Event::LoggedIn { name: p.name, cred });
+            }
+        }
+        self.damage_all();
     }
 
     /// Re-flows the desktop after the screen size changed.
@@ -523,27 +1196,64 @@ impl Desk {
     // ---- time ----------------------------------------------------------------------------
 
     /// Advances the clock, caret blink and monitor numbers; damages only what changed. `gather` is
-    /// called at most once per second to read the system statistics.
+    /// called at most once per second to read the system statistics. Also runs a sign-in attempt
+    /// whose busy state has been painted.
     pub fn tick(&mut self, now_ms: u64, gather: impl FnOnce() -> Stats) {
+        self.now_ms = now_ms;
+        self.run_pending();
         let on = (now_ms / 500).is_multiple_of(2);
         if on != self.caret_on {
             self.caret_on = on;
-            if self.top_kind() == Some(Kind::Terminal) {
-                let r = self.caret_rect();
-                self.damage.add(r);
+            match self.mode {
+                Mode::Desktop => {
+                    if self.top_kind() == Some(Kind::Terminal) {
+                        let r = self.caret_rect();
+                        self.damage.add(r);
+                    }
+                }
+                Mode::Login | Mode::Locked => {
+                    let l = self.login_layout();
+                    let f = if self.login.focus == Field::Name && self.mode == Mode::Login { l.name } else { l.pass };
+                    self.damage.add(rr(f));
+                }
             }
         }
         let s = now_ms / 1000;
         if s != self.clock_s || self.frames == 0 {
             self.clock_s = s;
-            self.damage.add(rc(self.w - 320, 0, 320, TOP_BAR));
             let mut st = gather();
             st.redraws = self.frames;
             st.scale = self.scale as u32;
             st.screen_w = (self.w * self.scale) as u32;
             st.screen_h = (self.h * self.scale) as u32;
-            if st != self.stats {
-                self.stats = st;
+            let monitor_changed = Stats {
+                net: self.stats.net,
+                unix_time: self.stats.unix_time,
+                ..st.clone()
+            } != self.stats;
+            self.stats = st;
+            let wall = Wall::pick(self.stats.unix_time, self.stats.uptime_s);
+            let power = self.supply.status();
+            // the bar's right side (clock, tray) is laid out from the wall clock and the power
+            // state: damage both the old and the new layout, then update
+            let old_bar = self.bar_layout().right;
+            self.wall = wall;
+            self.power = power;
+            let new_bar = self.bar_layout().right;
+            self.damage.add(rr(union(old_bar, new_bar)));
+            if self.mode != Mode::Desktop {
+                let l = self.login_layout();
+                if let Some((cx, ty, dy)) = l.clock {
+                    self.damage.add(rc(cx - 160, ty - 4, 320, dy - ty + 40));
+                }
+                if self.login.notice.is_some_and(|n| n.is_lock()) {
+                    self.damage.add(rr(l.notice));
+                }
+            }
+            if self.popup != Popup::None {
+                self.damage_popup_area();
+            }
+            if monitor_changed {
                 self.damage_kind(Kind::Monitor);
             }
         }
@@ -577,6 +1287,14 @@ impl Desk {
             return rects;
         }
         let s = self.scale;
+        assert!(
+            c.w == self.w * s && c.h == self.h * s,
+            "canvas {}x{} is not the {}x{} desktop at scale {s}",
+            c.w,
+            c.h,
+            self.w,
+            self.h
+        );
         {
             let mut g = Gx::new(c, s);
             for r in &rects {
@@ -586,6 +1304,9 @@ impl Desk {
             g.reset_clip();
         }
         self.frames += 1;
+        if let Some(p) = &mut self.login.pending {
+            p.painted = true; // the busy state is on screen: the next tick may do the slow work
+        }
         rects
             .into_iter()
             .map(|r| Rect::new(r.x * s, r.y * s, r.w * s as u32, r.h * s as u32))
@@ -601,4 +1322,16 @@ impl Desk {
         self.paint(&mut g);
         self.frames += 1;
     }
+
+    pub(crate) fn switcher_state(&self) -> Option<usize> {
+        self.switcher.as_ref().map(|s| s.sel)
+    }
+
+    pub(crate) fn volume(&self) -> audio::View {
+        self.mixer.view()
+    }
 }
+
+/// [`Desk::begin_login`] without an account database.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NoAccounts;

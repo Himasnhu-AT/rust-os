@@ -2,7 +2,7 @@
 //!
 //! Everything is drawn through the canvas clip, so painting with the clip set to a damaged
 //! rectangle gives exactly the pixels a full repaint would put there.
-use crate::desk::{DOCK, Desk, Kind, Stats, Win, fmt_mib, fmt_uptime};
+use crate::desk::{DOCK, Desk, Kind, Mode, Stats, Win, fmt_mib, fmt_uptime};
 use crate::icons;
 use crate::theme::*;
 use alloc::{format, string::String, vec::Vec};
@@ -114,41 +114,28 @@ impl Desk {
     /// Paints the whole scene into the canvas, limited to its current clip.
     pub fn paint<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Gx<'_, S>) {
         c.vgrad_dither(0, 0, self.w, self.h, WALL_TOP, WALL_BOTTOM);
-        let (cx0, cy0, cx1, cy1) = c.clip_rect();
-        let n = self.wins.len();
-        for (i, w) in self.wins.iter().enumerate() {
-            let (x0, y0) = (w.x - SHADOW_MARGIN, w.y - SHADOW_MARGIN);
-            let (x1, y1) = (w.x + w.w + SHADOW_MARGIN, w.y + w.h + SHADOW_MARGIN);
-            if x1 <= cx0 || x0 >= cx1 || y1 <= cy0 || y0 >= cy1 {
-                continue;
+        if self.mode() == Mode::Desktop {
+            let (cx0, cy0, cx1, cy1) = c.clip_rect();
+            let top = self.wins.iter().rposition(|w| !w.is_minimized());
+            for (i, w) in self.wins.iter().enumerate() {
+                if w.is_minimized() {
+                    continue;
+                }
+                let (x0, y0) = (w.x - SHADOW_MARGIN, w.y - SHADOW_MARGIN);
+                let (x1, y1) = (w.x + w.w + SHADOW_MARGIN, w.y + w.h + SHADOW_MARGIN);
+                if x1 <= cx0 || x0 >= cx1 || y1 <= cy0 || y0 >= cy1 {
+                    continue;
+                }
+                self.draw_win(c, w, Some(i) == top);
             }
-            self.draw_win(c, w, i + 1 == n);
+            self.draw_bar(c);
+            self.draw_dock(c);
+            self.draw_popup(c);
+            self.draw_switcher(c);
+        } else {
+            self.draw_login_screen(c);
         }
-        self.draw_bar(c);
-        self.draw_dock(c);
         c.pointer(&self.pointer, self.mx, self.my);
-    }
-
-    fn draw_bar<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Gx<'_, S>) {
-        let f = &self.fonts;
-        c.rect_a(0, 0, self.w, TOP_BAR, 0, 120);
-        c.rect_a(0, TOP_BAR - 1, self.w, 1, rgb(255, 255, 255), 22);
-        c.rrect_grad_aa(PAD, 8, 16, 16, 5, ACCENT, ACCENT_DEEP, 255, Corners::ALL);
-        let x = row_text_bold(c, f, PAD + 16 + 8, "Ferrite");
-        if let Some(top) = self.wins.last() {
-            c.text_row(&f.ui, x + 16, 0, TOP_BAR, top.title, TEXT_DIM);
-        }
-        let clock = format!("up {}", fmt_uptime(self.clock_s));
-        let right = self.w - PAD;
-        c.text_right(&f.ui, right, 0, TOP_BAR, &clock, TEXT);
-        let res = format!(
-            "{}x{}{}",
-            self.w * self.scale,
-            self.h * self.scale,
-            if self.scale > 1 { " @2x" } else { "" }
-        );
-        let cw = c.measure(&f.ui, &clock);
-        c.text_right(&f.ui, right - cw - 20, 0, TOP_BAR, &res, TEXT_FAINT);
     }
 
     fn draw_dock<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Gx<'_, S>) {
@@ -166,11 +153,21 @@ impl Desk {
             let lift = if hot == Some(i) { 4 } else { 0 };
             let a = if kind.is_some() { 255 } else { 120 };
             icons::dock_icon(c, i, x, y - lift, a);
-            if kind.is_some_and(|k| self.wins.iter().any(|w| w.kind == k)) {
-                c.disc16((x + 28) * 16, (y + 56 + 8) * 16, 40, TEXT, 230);
+            match kind.and_then(|k| self.wins.iter().find(|w| w.kind == k)) {
+                Some(w) if w.is_minimized() => {
+                    // minimised: a smaller, dimmer dot; clicking the icon restores the window
+                    c.disc16((x + 28) * 16, (y + 56 + 8) * 16, 28, TEXT, 120);
+                }
+                Some(_) => c.disc16((x + 28) * 16, (y + 56 + 8) * 16, 40, TEXT, 230),
+                None => {}
             }
             if hot == Some(i) {
-                let label = if kind.is_some() {
+                let minimised = kind
+                    .and_then(|k| self.wins.iter().find(|w| w.kind == k))
+                    .is_some_and(|w| w.is_minimized());
+                let label = if minimised {
+                    format!("{name} (minimised)")
+                } else if kind.is_some() {
                     String::from(*name)
                 } else {
                     format!("{name} (not available yet)")
@@ -367,13 +364,4 @@ impl Desk {
             y += lines.len() as i32 * ABOUT_LINE + 8;
         }
     }
-}
-
-fn row_text_bold<S: AsRef<[u32]> + AsMut<[u32]>>(
-    c: &mut Gx<'_, S>,
-    f: &Fonts,
-    x: i32,
-    t: &str,
-) -> i32 {
-    c.text_row(&f.ui_bold, x, 0, TOP_BAR, t, TEXT)
 }

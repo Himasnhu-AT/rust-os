@@ -153,12 +153,13 @@ def main():
         ("ui-11.fgf", inter, {"wght": 500, "opsz": 14}, 11, 4, ASCII + LATIN1, 0, 14),
         ("ui-24-semibold.fgf", inter, {"wght": 600, "opsz": 24}, 24, 1, ASCII + LATIN1, 0, 32),
         ("mono-13.fgf", jbm, {"wght": 400}, 13, 1, ASCII + LATIN1 + EXTRA, 8, 17),
-        # native 2x set for HiDPI screens: twice the pixel size and line height, two sub-pixel phases
+        # native 2x set for HiDPI screens: the same design (same optical size axis value as the 1x font, so
+        # logical text widths match) at twice the pixel size and line height, two sub-pixel phases
         # (a half logical pixel is a whole device pixel, so more phases would add nothing visible)
-        ("ui-26.fgf", inter, {"wght": 400, "opsz": 28}, 26, 2, ASCII + LATIN1 + EXTRA, 0, 32),
-        ("ui-26-semibold.fgf", inter, {"wght": 600, "opsz": 28}, 26, 2, ASCII + LATIN1 + EXTRA, 0, 32),
-        ("ui-22.fgf", inter, {"wght": 500, "opsz": 28}, 22, 2, ASCII + LATIN1, 0, 28),
-        ("ui-48-semibold.fgf", inter, {"wght": 600, "opsz": 28}, 48, 1, ASCII + LATIN1, 0, 64),
+        ("ui-26.fgf", inter, {"wght": 400, "opsz": 14}, 26, 2, ASCII + LATIN1 + EXTRA, 0, 32),
+        ("ui-26-semibold.fgf", inter, {"wght": 600, "opsz": 14}, 26, 2, ASCII + LATIN1 + EXTRA, 0, 32),
+        ("ui-22.fgf", inter, {"wght": 500, "opsz": 14}, 22, 2, ASCII + LATIN1, 0, 28),
+        ("ui-48-semibold.fgf", inter, {"wght": 600, "opsz": 24}, 48, 1, ASCII + LATIN1, 0, 64),
         ("mono-26.fgf", jbm, {"wght": 400}, 26, 1, ASCII + LATIN1 + EXTRA, 16, 34),
     ]
     for name, path, axes, px, phases, cps, cell, lh in jobs:

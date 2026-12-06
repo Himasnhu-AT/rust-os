@@ -9,6 +9,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
 /// Highest volume.
 pub const MAX_VOLUME: u8 = 100;
 
@@ -28,6 +30,15 @@ pub trait AudioDevice {
     fn apply(&mut self, volume: u8, muted: bool) -> Result<(), AudioError>;
 }
 
+impl AudioDevice for alloc::boxed::Box<dyn AudioDevice> {
+    fn present(&self) -> bool {
+        (**self).present()
+    }
+    fn apply(&mut self, volume: u8, muted: bool) -> Result<(), AudioError> {
+        (**self).apply(volume, muted)
+    }
+}
+
 /// The honest "nothing there" device.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct NoDevice;
@@ -42,9 +53,10 @@ impl AudioDevice for NoDevice {
 }
 
 /// What the volume control shows.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum View {
     /// No device: the control is disabled.
+    #[default]
     Unavailable,
     Muted { volume: u8 },
     Level { volume: u8 },

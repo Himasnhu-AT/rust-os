@@ -100,6 +100,16 @@ impl Status {
     }
 }
 
+/// Nothing known about the power source (the state before a provider was probed).
+impl Default for Status {
+    fn default() -> Self {
+        Status {
+            mains: Mains::Unknown,
+            battery: None,
+        }
+    }
+}
+
 /// A source of power state.
 pub trait PowerSupply {
     fn status(&self) -> Status;

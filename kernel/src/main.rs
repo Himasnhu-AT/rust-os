@@ -114,14 +114,18 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     println!("Hello Ferrite");
 
     let (lw, lh) = disp.logical();
-    let mut canvas = gfx::Canvas::new(lw, lh, (display::MAX_W * display::MAX_H) as usize);
+    let mut canvas = gfx::Canvas::new(
+        disp.w as i32,
+        disp.h as i32,
+        (display::MAX_W * display::MAX_H) as usize,
+    );
     let mut desk = desktop::Desktop::new(lw, lh, disp.scale as i32);
     loop {
         for d in devs.iter_mut() {
             d.poll(|e| desk.handle(e));
         }
         if let Some((w, h)) = disp.poll_resize() {
-            canvas.resize(w, h);
+            canvas.resize(disp.w as i32, disp.h as i32);
             desk.resize(w, h, disp.scale as i32);
         }
         desk.tick();
