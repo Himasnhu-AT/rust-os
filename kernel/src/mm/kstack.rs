@@ -119,11 +119,17 @@ pub fn free_slots() -> usize {
 pub fn selftest() {
     use super::mmu;
     use alloc::vec::Vec;
-    let free = free_slots();
-    let mut held: Vec<KStack> = Vec::new();
-    while let Some(s) = KStack::alloc() {
-        held.push(s);
-    }
+    // Interrupts stay masked while counting: a thread being reaped on another path would free a
+    // slot between the two measurements and make them differ (the vector is sized up front so no
+    // allocation happens inside the section).
+    let mut held: Vec<KStack> = Vec::with_capacity(SLOTS);
+    let free = crate::sched::without_irq(|| {
+        let free = free_slots();
+        while let Some(s) = KStack::alloc() {
+            held.push(s);
+        }
+        free
+    });
     assert_eq!(held.len(), free, "slot count does not match free_slots");
     assert!(
         KStack::alloc().is_none(),

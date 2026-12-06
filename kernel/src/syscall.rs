@@ -22,8 +22,9 @@ pub const SYS_WAIT: u64 = 14;
 pub const SYS_SLEEP: u64 = 15;
 pub const SYS_KILL: u64 = 16;
 pub const SYS_PS: u64 = 17;
-pub const SYS_NET_INFO: u64 = 18;
-pub const SYS_NET_PING: u64 = 19;
+pub const SYS_CONSOLE_READ: u64 = 18;
+pub const SYS_NET_INFO: u64 = 19;
+pub const SYS_NET_PING: u64 = 20;
 
 pub const ENOSYS: u64 = (-38i64) as u64;
 pub const EFAULT: u64 = (-14i64) as u64;
@@ -56,6 +57,11 @@ const ECHILD: u64 = (-10i64) as u64;
 const ETIMEDOUT: u64 = (-110i64) as u64;
 const ESRCH: u64 = (-3i64) as u64;
 const ERANGE: u64 = (-34i64) as u64;
+/// Console input was lost since the last read.
+const EOVERFLOW: u64 = (-75i64) as u64;
+
+/// Most bytes one console_read call can be asked for.
+const CONSOLE_READ_MAX: u64 = 4096;
 
 /// Longest time a process may sleep or wait in one call.
 const MAX_TIMEOUT_MS: u64 = 60_000;
@@ -266,9 +272,53 @@ fn dispatch(f: &mut Frame) {
                 Err(_) => EPERM,
             }
         }
+        SYS_CONSOLE_READ => {
+            // a0/a1 = buffer, a2 = timeout in ms (u64::MAX = wait forever, 0 = do not wait). Returns
+            // the number of bytes (at least 1), ETIMEDOUT, EINTR or EOVERFLOW (input was lost since
+            // the last call: nothing is consumed, call again).
+            if a1 == 0 || a1 > CONSOLE_READ_MAX {
+                return f.x[0] = EINVAL;
+            }
+            // The whole buffer must be writable before anything is taken from the input: a byte
+            // consumed and then not delivered would be lost.
+            if !user_write(a0, &alloc::vec![0u8; a1 as usize]) {
+                return f.x[0] = EFAULT;
+            }
+            let deadline = match deadline_arg(a2) {
+                Ok(d) => d,
+                Err(e) => return f.x[0] = e,
+            };
+            let mut data = alloc::vec![0u8; a1 as usize];
+            let n = match crate::console::read(&mut data, deadline) {
+                Ok(n) => n,
+                Err(crate::console::ReadError::Lost) => return f.x[0] = EOVERFLOW,
+                Err(crate::console::ReadError::Timeout) => return f.x[0] = ETIMEDOUT,
+                Err(crate::console::ReadError::Killed) => return f.x[0] = EINTR,
+            };
+            if !user_write(a0, &data[..n]) {
+                return f.x[0] = EFAULT; // the buffer was unmapped while we slept (cannot happen yet)
+            }
+            n as u64
+        }
         SYS_SPAWN => {
-            // a0/a1 = program name, a2 = capability to give the child as handle 0 (or -1), a3 = rights mask
+            // a0/a1 = program name, a2 = capability to give the child as handle 0 (or -1), a3 = rights
+            // mask, a4/a5 = arguments (spawnargs blob; length 0 = none, the pointer is then ignored)
             if a1 > 64 {
+                return f.x[0] = EINVAL;
+            }
+            let (a4, a5) = (f.x[4], f.x[5]);
+            if a5 > spawnargs::MAX_BYTES as u64 {
+                return f.x[0] = E2BIG;
+            }
+            let args = if a5 == 0 {
+                alloc::vec::Vec::new()
+            } else {
+                match user_read(a4, a5) {
+                    Some(b) => b,
+                    None => return f.x[0] = EFAULT,
+                }
+            };
+            if spawnargs::parse(&args).is_err() {
                 return f.x[0] = EINVAL;
             }
             let Some(raw) = user_read(a0, a1) else {
@@ -289,7 +339,7 @@ fn dispatch(f: &mut Frame) {
                     None => return f.x[0] = EBADF,
                 }
             };
-            match crate::proc::spawn_elf(name, image, boot) {
+            match crate::proc::spawn_elf(name, image, boot, &args) {
                 Ok(id) => {
                     sched::set_parent(id, current_id());
                     500 + id as u64

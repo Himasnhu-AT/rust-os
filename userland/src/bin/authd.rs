@@ -1,0 +1,254 @@
+//! The login authority.
+//!
+//! Handle 0 is the endpoint login requests arrive on. The first message (from whoever started
+//! this service) carries the file service's root capability; with it authd opens its own session
+//! (badge [AUTHD_BADGE], bound to the service account by the starter), reads /etc/passwd,
+//! /etc/group and /etc/shadow, parses them strictly and then serves:
+//!
+//! - Login: check name and password (Argon2id, failed-login backoff, same answer and same work for
+//!   unknown names and wrong passwords). On success it allocates a fresh session badge (never
+//!   reused), binds it at the file service to the user's credentials, and replies with a send
+//!   capability for that badge. The user's identity exists only in that binding: nothing the login
+//!   program or the shell says can change it.
+//! - Logout: unbinds a session this service created.
+//!
+//! Anything unexpected on startup (bad bootstrap, unreadable or malformed database, scratch memory
+//! that does not fit) stops the service with a message instead of running with a guess.
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::{string::String, vec, vec::Vec};
+use authd::argon2::{Block, ZERO_BLOCK};
+use authd::auth::{AuthError, Authenticator};
+use authd::defaults::{DEV_PARAMS, DEV_POLICY};
+use authd::userdb::UserDb;
+use authproto::{AUTHD_BADGE, BOOT_MSG, MAX_HOME, MAX_MSG, Reply, Request, SESSION_BADGE_BASE, Status};
+use linked_list_allocator::LockedHeap;
+use userland::fs::{Control, Fs};
+use userland::*;
+
+const HEAP_SIZE: usize = 6 * 1024 * 1024;
+/// Most Argon2 scratch memory this service will allocate (the rest of the heap is for the database).
+const SCRATCH_LIMIT_BLOCKS: usize = 5 * 1024;
+/// Sessions that can be open at once (the file service has fewer slots than this anyway).
+const MAX_LIVE: usize = 8;
+/// How long to wait for a client to take a reply before treating it as gone.
+const REPLY_TIMEOUT_MS: u64 = 2000;
+
+#[global_allocator]
+static ALLOC: LockedHeap = LockedHeap::empty();
+
+#[unsafe(link_section = ".bss.heap")]
+static mut HEAP: [u8; HEAP_SIZE] = [0; HEAP_SIZE];
+
+fn die(code: u64, msg: &str) -> ! {
+    print("authd: ");
+    print(msg);
+    print("\n");
+    exit(code)
+}
+
+/// Overwrites secrets in place. Volatile writes, so the stores are not optimised away.
+fn wipe(b: &mut [u8]) {
+    for x in b.iter_mut() {
+        // SAFETY: x is a valid, aligned, exclusive reference to one byte.
+        unsafe { core::ptr::write_volatile(x, 0) };
+    }
+}
+
+fn read_text(fs: &Fs, path: &str) -> String {
+    let f = fs
+        .open(path, fsproto::wire::O_READ)
+        .unwrap_or_else(|e| die(2, &alloc::format!("cannot open {path}: {}", fsproto::wire::status_msg(e.0))));
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 2048];
+    loop {
+        let n = f
+            .read(data.len() as u64, &mut chunk)
+            .unwrap_or_else(|e| die(2, &alloc::format!("cannot read {path}: {}", fsproto::wire::status_msg(e.0))));
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..n]);
+        if data.len() > 64 * 1024 {
+            die(2, &alloc::format!("{path} is larger than 64 KiB"));
+        }
+    }
+    String::from_utf8(data).unwrap_or_else(|_| die(2, &alloc::format!("{path} is not valid UTF-8")))
+}
+
+fn reply(ep: u64, status: Status, value: u64, home: &str, xfer: u64) -> bool {
+    let Ok(r) = Reply::new(status, value, home) else {
+        return false;
+    };
+    let mut m = [0u8; MAX_MSG];
+    let Ok(n) = r.encode(&mut m) else {
+        return false;
+    };
+    send_timeout(ep, &m[..n], xfer, REPLY_TIMEOUT_MS) == 0
+}
+
+struct Service {
+    auth: Authenticator,
+    scratch: Vec<Block>,
+    root: u64,
+    control: Control,
+    next_badge: u64,
+    live: Vec<u64>,
+}
+
+impl Service {
+    fn login(&mut self, ep: u64, user: &str, password: &[u8]) {
+        let now = uptime_ms();
+        match self.auth.authenticate(user, password, now, &mut self.scratch) {
+            Ok(cred) => self.accept(ep, user, &cred),
+            Err(AuthError::Denied) | Err(AuthError::PasswordTooLong) => {
+                reply(ep, Status::Denied, 0, "", NO_CAP);
+            }
+            Err(AuthError::Locked { retry_after_ms }) => {
+                // never 0: a lock that expires within this millisecond still has a time to wait
+                reply(ep, Status::Locked, retry_after_ms.max(1), "", NO_CAP);
+            }
+            Err(AuthError::Busy) => {
+                reply(ep, Status::Busy, 0, "", NO_CAP);
+            }
+            Err(e) => {
+                print(&alloc::format!("authd: login of a correct password failed: {e:?}\n"));
+                reply(ep, Status::Failed, 0, "", NO_CAP);
+            }
+        }
+    }
+
+    fn accept(&mut self, ep: u64, user: &str, cred: &perm::Cred) {
+        let Some(home) = self.auth.db().user(user).map(|u| u.home.clone()) else {
+            print("authd: authenticated user vanished from the database\n");
+            reply(ep, Status::Failed, 0, "", NO_CAP);
+            return;
+        };
+        if home.len() > MAX_HOME || self.live.len() >= MAX_LIVE {
+            print("authd: cannot start a session (home too long or too many sessions)\n");
+            reply(ep, Status::Failed, 0, "", NO_CAP);
+            return;
+        }
+        let badge = self.next_badge;
+        let Some(next) = badge.checked_add(1) else {
+            die(5, "session badges exhausted");
+        };
+        if let Err(e) = self.control.bind(badge, cred.uid(), cred.gid(), cred.supplementary()) {
+            print(&alloc::format!("authd: file service refused the binding: {}\n", fsproto::wire::status_msg(e.0)));
+            reply(ep, Status::Failed, 0, "", NO_CAP);
+            return;
+        }
+        self.next_badge = next;
+        let cap = cap_derive_badged(self.root, R_SEND | R_GRANT, badge);
+        if cap < 0 {
+            print("authd: cannot mint the session capability\n");
+            let _ = self.control.unbind(badge);
+            reply(ep, Status::Failed, 0, "", NO_CAP);
+            return;
+        }
+        let sent = reply(ep, Status::Ok, badge, &home, cap as u64);
+        cap_close(cap as u64);
+        if sent {
+            self.live.push(badge);
+        } else {
+            // the client went away: do not leave a usable identity behind
+            let _ = self.control.unbind(badge);
+        }
+    }
+
+    fn logout(&mut self, ep: u64, session: u64) {
+        let Some(i) = self.live.iter().position(|b| *b == session) else {
+            reply(ep, Status::BadRequest, 0, "", NO_CAP);
+            return;
+        };
+        match self.control.unbind(session) {
+            Ok(()) => {
+                self.live.swap_remove(i);
+                reply(ep, Status::LoggedOut, 0, "", NO_CAP);
+            }
+            Err(e) => {
+                print(&alloc::format!("authd: unbind failed: {}\n", fsproto::wire::status_msg(e.0)));
+                reply(ep, Status::Failed, 0, "", NO_CAP);
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".text._start")]
+pub extern "C" fn _start() -> ! {
+    // SAFETY: HEAP is a private static handed to the allocator exactly once, before any allocation.
+    unsafe { ALLOC.lock().init((&raw mut HEAP).cast::<u8>(), HEAP_SIZE) };
+    let mut buf = [0u8; 256];
+
+    // bootstrap: the first message must be the boot message with the file service's root capability
+    let (n, root, _) = recv_full(0, &mut buf, 10_000);
+    if n < 0 {
+        die(1, "no bootstrap message");
+    }
+    if &buf[..n as usize] != BOOT_MSG || root < 0 {
+        die(1, "the first message is not the bootstrap message");
+    }
+    let root = root as u64;
+
+    let own = cap_derive_badged(root, R_SEND, AUTHD_BADGE);
+    if own < 0 {
+        die(2, "cannot derive the service session capability");
+    }
+    let fs = Fs::connect(own as u64)
+        .unwrap_or_else(|e| die(2, &alloc::format!("cannot open a file service session: {}", fsproto::wire::status_msg(e.0))));
+    let (passwd, group, shadow) = (
+        read_text(&fs, "/etc/passwd"),
+        read_text(&fs, "/etc/group"),
+        read_text(&fs, "/etc/shadow"),
+    );
+    let db = UserDb::parse(&passwd, &group, &shadow).unwrap_or_else(|e| {
+        die(3, &alloc::format!("{:?}:{}: {:?}", e.file, e.line, e.reason))
+    });
+    drop((passwd, group, shadow));
+    let auth = Authenticator::new(db, DEV_POLICY, DEV_PARAMS)
+        .unwrap_or_else(|e| die(3, &alloc::format!("bad hash parameters: {e:?}")));
+    let blocks = auth.scratch_blocks();
+    if blocks > SCRATCH_LIMIT_BLOCKS {
+        die(
+            4,
+            &alloc::format!("a stored hash needs {blocks} KiB of scratch memory, more than the {SCRATCH_LIMIT_BLOCKS} this service has"),
+        );
+    }
+    let control = Control::connect(root).unwrap_or_else(|e| {
+        die(2, &alloc::format!("cannot open the control channel: {}", fsproto::wire::status_msg(e.0)))
+    });
+    let mut svc = Service {
+        auth,
+        scratch: vec![ZERO_BLOCK; blocks],
+        root,
+        control,
+        next_badge: SESSION_BADGE_BASE,
+        live: Vec::new(),
+    };
+    print("authd: serving\n");
+
+    loop {
+        let (n, cap, _) = recv_full(0, &mut buf, FOREVER);
+        if n < 0 {
+            die(6, "receive failed");
+        }
+        if cap < 0 {
+            wipe(&mut buf);
+            continue; // nothing to answer on
+        }
+        let ep = cap as u64;
+        match Request::decode(&buf[..n as usize]) {
+            Ok(Request::Login { user, password }) => svc.login(ep, user, password),
+            Ok(Request::Logout { session }) => svc.logout(ep, session),
+            Err(_) => {
+                reply(ep, Status::BadRequest, 0, "", NO_CAP);
+            }
+        }
+        cap_close(ep);
+        wipe(&mut buf);
+    }
+}

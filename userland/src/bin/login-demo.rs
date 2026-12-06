@@ -1,0 +1,155 @@
+//! Boot orchestration for the login scenario: starts the file service, the installer, authd and
+//! login, in that order, and checks the result from the outside.
+//!
+//! Test mode (no arguments, used by the boot test): login takes one session (`--sessions 1`), and
+//! when it is done this program checks, as root, what the session left behind: the owner of the
+//! file the user created, the mode and owner of /etc/shadow, that nothing was created where the
+//! user had no right, and that the closed session's badge is refused. Exits 0 only if all hold.
+//!
+//! `--interactive`: login runs forever on the console; nothing is checked.
+#![no_std]
+#![no_main]
+
+use authproto::{AUTHD_BADGE, AUTHD_GID, AUTHD_UID, BOOT_MSG, SESSION_BADGE_BASE};
+use fsproto::wire::*;
+use userland::fs::{Control, Fs};
+use userland::*;
+
+use core::sync::atomic::{AtomicI64, Ordering};
+
+/// Pids of the services started so far, so a failure can stop them (a process left behind would
+/// outlive the test).
+static SERVICES: [AtomicI64; 2] = [AtomicI64::new(-1), AtomicI64::new(-1)];
+
+const INSTALLER_BADGE: u64 = 1;
+const CHECKER_BADGE: u64 = 2;
+
+fn fail(why: &str) -> ! {
+    uprintln!("login-demo: FAILED: {why}");
+    for s in &SERVICES {
+        let pid = s.load(Ordering::Relaxed);
+        if pid >= 0 {
+            kill(pid);
+        }
+    }
+    exit(1)
+}
+
+fn check(ok: bool, why: &str) {
+    if !ok {
+        fail(why);
+    }
+}
+
+/// Waits for one particular child; any other child that exits first is a failure of the setup.
+fn wait_for(pid: i64, what: &str) -> i64 {
+    loop {
+        let (p, code) = wait();
+        if p == pid {
+            return code;
+        }
+        if p < 0 {
+            fail(what);
+        }
+        uprintln!("login-demo: unexpected exit of process {p} (status {code}) while waiting for {what}");
+        fail("a service died");
+    }
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".text._start")]
+pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
+    let interactive = match args(ptr, len) {
+        Ok(a) if a.is_empty() => false,
+        Ok(a) if a.len() == 1 && a.get(0) == Some("--interactive") => true,
+        _ => {
+            print("usage: login-demo [--interactive]\n");
+            exit(2)
+        }
+    };
+
+    // the file service, and the control channel to it (the unbadged capability)
+    let ep = ep_create();
+    check(ep >= 0, "no endpoint");
+    let ep = ep as u64;
+    let vfsd = spawn("vfsd", ep, R_RECV);
+    check(vfsd >= 0, "cannot start vfsd");
+    SERVICES[0].store(vfsd, Ordering::Relaxed);
+    let root_cap = cap_derive(ep, R_SEND | R_GRANT);
+    check(root_cap >= 0, "cannot derive the control capability");
+    let root_cap = root_cap as u64;
+    let control = Control::connect(root_cap).unwrap_or_else(|_| fail("cannot reach the file service control channel"));
+    for (badge, uid, gid) in [(INSTALLER_BADGE, 0, 0), (CHECKER_BADGE, 0, 0), (AUTHD_BADGE, AUTHD_UID, AUTHD_GID)] {
+        check(control.bind(badge, uid, gid, &[]).is_ok(), "cannot bind a service badge");
+    }
+
+    // installer, as root
+    let cap = cap_derive_badged(ep, R_SEND | R_GRANT, INSTALLER_BADGE);
+    check(cap >= 0, "cannot derive the installer capability");
+    let installer = spawn("installer", cap as u64, R_SEND);
+    cap_close(cap as u64);
+    check(installer >= 0, "cannot start the installer");
+    check(wait_for(installer, "the installer") == 0, "the installer failed");
+    check(control.unbind(INSTALLER_BADGE).is_ok(), "cannot retire the installer session");
+
+    // authd: its request endpoint is handle 0; the root capability follows as its first message
+    let auth_ep = ep_create();
+    check(auth_ep >= 0, "no endpoint for authd");
+    let auth_ep = auth_ep as u64;
+    let authd = spawn("authd", auth_ep, R_RECV);
+    check(authd >= 0, "cannot start authd");
+    SERVICES[1].store(authd, Ordering::Relaxed);
+    check(send_timeout(auth_ep, BOOT_MSG, root_cap, 10_000) == 0, "authd did not take its bootstrap message");
+
+    // login
+    let login_cap = cap_derive(auth_ep, R_SEND | R_GRANT); // spawn only passes on a capability it may grant
+    check(login_cap >= 0, "cannot derive the login capability");
+    let login_args: &[&str] = if interactive { &[] } else { &["--sessions", "1"] };
+    let login = spawn_args("login", login_args, login_cap as u64, R_SEND);
+    cap_close(login_cap as u64);
+    check(login >= 0, "cannot start login");
+    if interactive {
+        loop {
+            wait_for(login, "login");
+        }
+    }
+    check(wait_for(login, "login") == 0, "login failed");
+
+    // what the session left behind, seen as root
+    let c = cap_derive_badged(ep, R_SEND | R_GRANT, CHECKER_BADGE);
+    check(c >= 0, "cannot derive the checker capability");
+    let fs = Fs::connect(c as u64).unwrap_or_else(|_| fail("cannot open the checker session"));
+    check(fs.whoami() == Ok((0, 0)), "the checker session is not root");
+    let note = fs.open("/home/alice/session-note", O_READ).unwrap_or_else(|_| fail("the user's file is missing"));
+    let mut b = [0u8; 64];
+    let n = note.read(0, &mut b).unwrap_or(0);
+    check(&b[..n] == b"written by alice\n", "the user's file has the wrong content");
+    drop(note);
+    check(fs.owner("/home/alice/session-note") == Ok((1000, 100)), "the user's file is not owned by the user");
+    uprintln!("login-demo: /home/alice/session-note is owned by uid 1000 gid 100");
+    let st = fs.stat("/etc/shadow").unwrap_or_else(|_| fail("no /etc/shadow"));
+    check(st.mode == 0o600 && fs.owner("/etc/shadow") == Ok((AUTHD_UID, AUTHD_GID)), "/etc/shadow is not 0600 owned by authd");
+    uprintln!("login-demo: /etc/shadow is mode 0600 owned by uid {AUTHD_UID} gid {AUTHD_GID}");
+    check(fs.stat("/etc/evil").is_err(), "the user created a file in /etc");
+    check(fs.stat("/home/bob/intruder").is_err(), "the user created a file in another home");
+    uprintln!("login-demo: nothing was created where the user had no right");
+    // the session's identity is gone: its badge is refused, not treated as anyone
+    let old = cap_derive_badged(ep, R_SEND | R_GRANT, SESSION_BADGE_BASE);
+    check(old >= 0, "cannot derive the old session capability");
+    check(
+        matches!(Fs::connect(old as u64), Err(userland::fs::FsError(EACCES))),
+        "the closed session's badge was not refused",
+    );
+    uprintln!("login-demo: the closed session's badge is refused (EACCES)");
+    drop(fs);
+    check(kill(authd) == 0 && kill(vfsd) == 0, "cannot stop the services");
+    for _ in 0..2 {
+        // both were killed: they exit with 137 in either order
+        let (p, code) = wait();
+        check(p == authd || p == vfsd, "an unexpected process exited");
+        check(code == 137, "a service did not end by being killed");
+    }
+    check(wait().0 == ECHILD, "a process is left running");
+    print("login-demo: login session OK\n");
+    exit(0)
+}

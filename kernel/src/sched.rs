@@ -72,6 +72,8 @@ pub struct Thread {
     sp_el0: u64,
     pub user_entry: usize,
     pub user_sp: usize,
+    /// Address and length of the argument block passed in x0/x1 at entry (0, 0 = none).
+    pub user_args: (usize, usize),
     pub kstack_top: usize,
     pub caps: CapTable,
     /// Set by kill(): a user thread exits at its next kernel exit boundary (syscall return or IRQ
@@ -168,6 +170,7 @@ pub fn init() {
             sp_el0: 0,
             user_entry: 0,
             user_sp: 0,
+            user_args: (0, 0),
             kstack_top: 0,
             caps: CapTable::default(),
             killed: false,
@@ -185,7 +188,7 @@ pub fn init() {
 /// Creates a kernel thread running entry(arg). Returns its id.
 /// Fails when MAX_THREADS threads exist.
 pub fn spawn(name: &str, entry: extern "C" fn(usize), arg: usize) -> Option<u32> {
-    spawn_inner(name, entry, arg, None, 0, 0, None)
+    spawn_inner(name, entry, arg, None, UserInit::default(), None)
 }
 
 /// Creates a user process: a kernel thread that switches to the address space and drops to EL0.
@@ -195,16 +198,29 @@ pub fn spawn_user(
     entry: usize,
     user_sp: usize,
     boot_cap: Option<Cap>,
+    user_args: (usize, usize),
 ) -> Option<u32> {
     spawn_inner(
         name,
         crate::proc::user_main,
         0,
         Some(space),
-        entry,
-        user_sp,
+        UserInit {
+            entry,
+            sp: user_sp,
+            args: user_args,
+        },
         boot_cap,
     )
+}
+
+/// Where and how a user process starts.
+#[derive(Default)]
+struct UserInit {
+    entry: usize,
+    sp: usize,
+    /// Address and length of the argument block (0, 0 = none).
+    args: (usize, usize),
 }
 
 fn spawn_inner(
@@ -212,10 +228,14 @@ fn spawn_inner(
     entry: extern "C" fn(usize),
     arg: usize,
     space: Option<Box<AddrSpace>>,
-    user_entry: usize,
-    user_sp: usize,
+    user: UserInit,
     boot_cap: Option<Cap>,
 ) -> Option<u32> {
+    let UserInit {
+        entry: user_entry,
+        sp: user_sp,
+        args: user_args,
+    } = user;
     let stack = KStack::alloc()?; // guard-paged slot; released when the thread is reaped
     let top = stack.top();
     let sp = top - 96;
@@ -250,6 +270,7 @@ fn spawn_inner(
             sp_el0: 0,
             user_entry,
             user_sp,
+            user_args,
             kstack_top: top,
             caps: boot_cap
                 .map(|c| {

@@ -81,6 +81,7 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     mm::mmu::selftest();
     irq::init();
     sched::init();
+    console::init_rx();
     irq::enable();
     irq_selftest();
     sched_selftest();
@@ -98,6 +99,12 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
         println!("fault-test: NOT PROTECTED");
     }
 
+    if sys::login() {
+        // the interactive login owns the serial console until the machine is stopped
+        proc::spawn_program_args("login-demo", &["--interactive"])
+            .unwrap_or_else(|e| panic!("spawn login-demo: {e}"));
+        println!("login: started on the console");
+    }
     let Some(mut disp) = display::Display::init() else {
         println!("no display device: headless mode");
         println!("Hello Ferrite");
@@ -284,21 +291,60 @@ fn wait_gone(id: u32) {
     panic!("thread {id} was not torn down after kill");
 }
 
-/// Stress, capability-table limits, and kills of processes blocked inside IPC.
-fn ipc_selftest() {
+/// The text login, driven through the console by whoever started QEMU (scripts/ktest.sh feeds the
+/// serial input). It reads the console, so it only runs when asked to with `ferrite.login-test=1`.
+fn login_selftest() {
     use core::sync::atomic::Ordering::Relaxed;
-    let ok0 = syscall::EXITS_OK.load(Relaxed);
-    for p in ["capfill", "stress", "timeouts", "vfs-demo"] {
-        proc::spawn_demo(p).unwrap_or_else(|e| panic!("spawn {p}: {e}"));
+    if !sys::login_test() {
+        println!("selftest: login SKIPPED: boot argument ferrite.login-test=1 not given");
+        return;
     }
+    let ok0 = syscall::EXITS_OK.load(Relaxed);
+    proc::spawn_demo("login-demo").unwrap_or_else(|e| panic!("spawn login-demo: {e}"));
     let t0 = desktop::uptime_ms();
-    // capfill (1) + timeouts (1) + stress parent (1) + 4 workers + vfs-demo (1) + 2 vfs clients
-    while desktop::uptime_ms() < t0 + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + 10 {
+    // installer + login + sh + login-demo exit 0 (authd and vfsd are killed)
+    while desktop::uptime_ms() < t0 + 90_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + 4 {
         irq::wait();
     }
     assert_eq!(
         syscall::EXITS_OK.load(Relaxed),
-        ok0 + 10,
+        ok0 + 4,
+        "the login scenario did not finish"
+    );
+    // killed services are reaped by the scheduler a few ticks later: let that finish before the
+    // frame accounting at the end of the user-mode selftest
+    for _ in 0..20 {
+        sched::yield_now();
+        irq::wait();
+    }
+    println!(
+        "selftest: login OK (installer, authd, login, sh, console input, credentials at the file service)"
+    );
+}
+
+/// Stress, capability-table limits, and kills of processes blocked inside IPC.
+fn ipc_selftest() {
+    use core::sync::atomic::Ordering::Relaxed;
+    let ok0 = syscall::EXITS_OK.load(Relaxed);
+    for p in [
+        "capfill",
+        "stress",
+        "timeouts",
+        "vfs-demo",
+        "contest",
+        "args-demo",
+    ] {
+        proc::spawn_demo(p).unwrap_or_else(|e| panic!("spawn {p}: {e}"));
+    }
+    let t0 = desktop::uptime_ms();
+    // capfill (1) + timeouts (1) + stress parent (1) + 4 workers + vfs-demo (1) + 2 vfs clients
+    // + contest (1) + args-demo (1) + its 7 argcheck children
+    while desktop::uptime_ms() < t0 + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + 19 {
+        irq::wait();
+    }
+    assert_eq!(
+        syscall::EXITS_OK.load(Relaxed),
+        ok0 + 19,
         "capfill/stress did not all succeed"
     );
     // the shell runs a script from the file service: sh-demo + sh exit with status 0 (vfsd is killed)
@@ -313,8 +359,13 @@ fn ipc_selftest() {
         ok_sh + 2,
         "the shell session did not finish"
     );
+    login_selftest();
     // kill a receiver and a sender (carrying a shared-memory capability) while they are blocked
-    for (name, what) in [("blocker-recv", "receiver"), ("blocker-send", "sender")] {
+    for (name, what) in [
+        ("blocker-recv", "receiver"),
+        ("blocker-send", "sender"),
+        ("blocker-console", "console reader"),
+    ] {
         let pid = proc::spawn_demo(name).unwrap_or_else(|e| panic!("spawn {name}: {e}"));
         let id = wait_state(name, sched::State::Blocked);
         assert_eq!(id, pid, "wrong thread for {what}");

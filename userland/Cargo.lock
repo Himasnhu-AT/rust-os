@@ -3,6 +3,18 @@
 version = 4
 
 [[package]]
+name = "authd"
+version = "0.1.0"
+dependencies = [
+ "authproto",
+ "perm",
+]
+
+[[package]]
+name = "authproto"
+version = "0.1.0"
+
+[[package]]
 name = "fsh"
 version = "0.1.0"
 dependencies = [
@@ -21,6 +33,10 @@ dependencies = [
  "perm",
  "vfs",
 ]
+
+[[package]]
+name = "lineedit"
+version = "0.1.0"
 
 [[package]]
 name = "linked_list_allocator"
@@ -59,11 +75,16 @@ name = "sh"
 version = "0.1.0"
 dependencies = [
  "fsproto",
+ "lineedit",
  "linked_list_allocator",
  "psinfo",
  "userland",
  "ush",
 ]
+
+[[package]]
+name = "spawnargs"
+version = "0.1.0"
 
 [[package]]
 name = "spinning_top"
@@ -78,7 +99,13 @@ dependencies = [
 name = "userland"
 version = "0.1.0"
 dependencies = [
+ "authd",
+ "authproto",
  "fsproto",
+ "lineedit",
+ "linked_list_allocator",
+ "perm",
+ "spawnargs",
 ]
 
 [[package]]
@@ -88,6 +115,7 @@ dependencies = [
  "fsh",
  "fsproto",
  "psinfo",
+ "spawnargs",
 ]
 
 [[package]]
