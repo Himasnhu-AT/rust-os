@@ -6,7 +6,7 @@ license = "BSD-3-Clause"
 
 # Standalone workspace: built for aarch64-unknown-none by kernel/build.rs and embedded in the kernel image.
 [workspace]
-members = ["vfsd", "sh", "wmdemo"]
+members = ["vfsd", "sh", "wmdemo", "utils"]
 
 [dependencies]
 fsproto = { path = "../libs/fsproto", version = "0.1.0" }

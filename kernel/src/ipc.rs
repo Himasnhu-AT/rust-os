@@ -63,6 +63,19 @@ impl Drop for Endpoint {
 pub enum Obj {
     Endpoint(Arc<Mutex<Endpoint>>),
     Shm(Arc<Shm>),
+    /// One end of a byte pipe (see [crate::pipe]).
+    Pipe(Arc<crate::pipe::End>),
+    /// Standard input or output of the console, as a capability (see [Console]).
+    Console(Console),
+}
+
+/// Which side of the console a capability gives access to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Console {
+    /// Reading console input (needs R_RECV).
+    In,
+    /// Writing console output (needs R_SEND).
+    Out,
 }
 
 #[derive(Clone)]
@@ -123,28 +136,32 @@ impl CapTable {
     pub fn has_free(&self) -> bool {
         self.slots.len() < MAX_CAPS || self.slots.iter().any(|s| s.is_none())
     }
-    pub fn insert(&mut self, cap: Cap) -> Option<usize> {
+    /// Stores a capability; a full table hands it back (it must not be dropped under the
+    /// scheduler lock, see [crate::pipe]).
+    pub fn insert(&mut self, cap: Cap) -> Result<usize, Cap> {
         if let Some(i) = self.slots.iter().position(|s| s.is_none()) {
             self.slots[i] = Some(cap);
-            return Some(i);
+            return Ok(i);
         }
         if self.slots.len() >= MAX_CAPS {
-            return None;
+            return Err(cap);
         }
         self.slots.push(Some(cap));
-        Some(self.slots.len() - 1)
+        Ok(self.slots.len() - 1)
+    }
+    /// Free slots left.
+    pub fn free_slots(&self) -> usize {
+        MAX_CAPS - self.slots.iter().filter(|s| s.is_some()).count()
     }
     pub fn get(&self, h: u64) -> Option<&Cap> {
         self.slots.get(usize::try_from(h).ok()?)?.as_ref()
     }
-    pub fn remove(&mut self, h: u64) -> bool {
-        match usize::try_from(h).ok().and_then(|i| self.slots.get_mut(i)) {
-            Some(s) if s.is_some() => {
-                *s = None;
-                true
-            }
-            _ => false,
-        }
+    /// Takes a capability out of the table and gives it to the caller, who drops it outside any lock.
+    pub fn remove(&mut self, h: u64) -> Option<Cap> {
+        usize::try_from(h)
+            .ok()
+            .and_then(|i| self.slots.get_mut(i))
+            .and_then(Option::take)
     }
 }
 
@@ -215,13 +232,18 @@ pub fn recv(ep: &Arc<Mutex<Endpoint>>, me: u32, deadline: Option<u64>) -> Result
 
 fn recv_masked(ep: &Arc<Mutex<Endpoint>>, me: u32, deadline: Option<u64>) -> Result<Msg, IpcError> {
     let mut e = ep.lock();
-    if let Some(s) = e.senders.pop_front() {
-        drop(e);
-        sched::wake(s.id);
-        return Ok(s.msg);
-    }
-    e.receivers.push_back(me);
     loop {
+        if let Some(s) = e.senders.pop_front() {
+            e.receivers.retain(|&r| r != me);
+            drop(e);
+            sched::wake(s.id);
+            return Ok(s.msg);
+        }
+        // (Re-)register: a sender that found this thread awake because of an unrelated wake-up
+        // (a child exiting, say) skipped it and removed it from the queue, then queued itself.
+        if !e.receivers.contains(&me) {
+            e.receivers.push_back(me);
+        }
         sched::set_blocked(deadline);
         drop(e);
         sched::block();
@@ -239,6 +261,6 @@ fn recv_masked(ep: &Arc<Mutex<Endpoint>>, me: u32, deadline: Option<u64>) -> Res
             e.receivers.retain(|&r| r != me);
             return Err(IpcError::Timeout);
         }
-        // spurious wake-up: we are still queued (deliver pops us), wait again
+        // spurious wake-up: look for senders again and make sure we are queued
     }
 }

@@ -1,0 +1,14 @@
+[package]
+name = "utils"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-3-Clause"
+build = "build.rs"
+
+[dependencies]
+userland = { path = "..", version = "0.1.0" }
+fsproto = { path = "../../libs/fsproto", version = "0.1.0" }
+psinfo = { path = "../../libs/psinfo", version = "0.1.0" }
+ush = { path = "../../libs/ush", version = "0.1.0" }
+utilspec = { path = "../../libs/utilspec", version = "0.1.0" }
+linked_list_allocator = { version = "0.10", default-features = false, features = ["use_spin"] }

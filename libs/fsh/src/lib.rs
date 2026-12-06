@@ -384,6 +384,8 @@ impl Shell {
                 Conn::Semi => true,
                 Conn::And => st == 0,
                 Conn::Or => st != 0,
+                // only the strict parser produces it; the lenient one turns `&` into `;`
+                Conn::Bg => true,
             };
             if run {
                 st = self.run_pipeline(host, &item.pipe, tty, out, err);

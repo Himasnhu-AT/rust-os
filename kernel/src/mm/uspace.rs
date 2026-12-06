@@ -72,7 +72,7 @@ pub const SHM_END: usize = USER_BASE + 0x2000_0000;
 pub struct AddrSpace {
     l1: usize,
     /// Shared-memory objects mapped here; keeps the frames alive while mapped.
-    pins: Vec<Arc<Shm>>,
+    pins: Vec<(usize, Arc<Shm>)>,
     /// Frames holding page tables and mapped pages; freed on drop.
     owned: Vec<usize>,
 }
@@ -200,8 +200,51 @@ impl AddrSpace {
         for (i, &f) in shm.frames.iter().enumerate() {
             self.map_page(va + i * PAGE, f, perm)?;
         }
-        self.pins.push(shm.clone());
+        self.pins.push((va, shm.clone()));
         Ok(())
+    }
+
+    /// Removes the shared-memory mapping that starts exactly at va; false if there is none. The
+    /// pages become inaccessible at once; the frames are freed when the last capability and mapping
+    /// of the object is gone.
+    pub fn unmap_shm(&mut self, va: usize) -> bool {
+        let Some(i) = self.pins.iter().position(|(v, _)| *v == va) else {
+            return false;
+        };
+        let (_, shm) = self.pins.remove(i);
+        for p in 0..shm.frames.len() {
+            self.clear_page(va + p * PAGE);
+        }
+        // SAFETY: invalidates this core's cached translations for the address space that was just
+        // changed; barriers order the table writes before the invalidation and the invalidation
+        // before any later access.
+        unsafe {
+            core::arch::asm!(
+                "dsb ishst",
+                "tlbi vmalle1",
+                "dsb ish",
+                "isb",
+                options(nostack)
+            )
+        };
+        true
+    }
+
+    /// Clears the level-3 entry of a mapped page (no TLB maintenance: the caller does it).
+    fn clear_page(&mut self, va: usize) {
+        let mut t = self.l1;
+        for shift in [30, 21] {
+            let idx = (va >> shift) & 0x1ff;
+            // SAFETY: t is a table frame owned by this space, idx < 512.
+            let e = unsafe { (phys_to_virt(t) as *const u64).add(idx).read() };
+            if e & 1 == 0 {
+                return;
+            }
+            t = (e & 0x0000_ffff_ffff_f000) as usize;
+        }
+        let slot = (phys_to_virt(t) as *mut u64).wrapping_add((va >> 12) & 0x1ff);
+        // SAFETY: slot is inside a level-3 table frame owned by this space.
+        unsafe { slot.write(0) };
     }
 
     /// Physical address of a mapped user page, and whether it is writable.

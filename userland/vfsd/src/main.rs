@@ -63,16 +63,22 @@ struct Link {
     /// Send capability for answering this client (-1 = none yet).
     reply: i64,
     base: Option<*mut u8>,
-    /// The slot's address range holds a mapping already (there is no unmap yet, so it cannot be reused).
+    /// The slot's address range holds a mapping (it is unmapped when the session ends, so the slot
+    /// can be used again).
     mapped: bool,
 }
 
 fn send_reply(reply: i64, r: &Reply) -> bool {
+    send_reply_cap(reply, r, NO_CAP)
+}
+
+/// Answers a client, handing it the capability `xfer` (a handle of ours, or NO_CAP) along with it.
+fn send_reply_cap(reply: i64, r: &Reply, xfer: u64) -> bool {
     let mut m = [0u8; MAX_MSG];
     let Ok(n) = r.encode(&mut m) else {
         return false;
     };
-    send_timeout(reply as u64, &m[..n], NO_CAP, REPLY_TIMEOUT_MS) == 0
+    send_timeout(reply as u64, &m[..n], xfer, REPLY_TIMEOUT_MS) == 0
 }
 
 #[unsafe(no_mangle)]
@@ -120,7 +126,51 @@ pub extern "C" fn _start() -> ! {
             }
         };
         let link = &mut links[slot];
+        // the capability to hand over with the reply (Delegate), closed here once sent
+        let mut xfer = NO_CAP;
+        let mut delegated = None;
         let reply = match req {
+            Request::Delegate => {
+                if cap >= 0 {
+                    cap_close(cap as u64);
+                }
+                if link.reply < 0 {
+                    continue;
+                }
+                match server.delegate(badge) {
+                    Ok(child) => {
+                        // vfsd's own handle 0 is the unbadged endpoint: derive a send capability for the new badge
+                        let c = cap_derive_badged(0, R_SEND | R_GRANT, child);
+                        if c < 0 {
+                            let _ = server.revoke(badge, child);
+                            Reply::err(EMFILE)
+                        } else {
+                            xfer = c as u64;
+                            delegated = Some(child);
+                            Reply::new(OK, child, 0)
+                        }
+                    }
+                    Err(e) => Reply::err(e),
+                }
+            }
+            Request::Revoke { badge: child } => {
+                if cap >= 0 {
+                    cap_close(cap as u64);
+                }
+                if link.reply < 0 {
+                    continue;
+                }
+                let child_slot = server.slot(child);
+                match server.revoke(badge, child) {
+                    Ok(()) => {
+                        if let Some(s) = child_slot {
+                            release_link(&mut links[s]);
+                        }
+                        Reply::new(OK, 0, 0)
+                    }
+                    Err(e) => Reply::err(e),
+                }
+            }
             Request::AttachReply => {
                 if cap < 0 {
                     continue; // nothing to answer on
@@ -164,28 +214,41 @@ pub extern "C" fn _start() -> ! {
                 }
             }
         };
-        if link.reply >= 0 && !send_reply(link.reply, &reply) {
+        let reply_to = links[slot].reply;
+        if reply_to >= 0 && !send_reply_cap(reply_to, &reply, xfer) {
             // the client is gone or stuck: forget it and release what it held open
             print("vfsd: client unresponsive, dropping session\n");
+            if let Some(child) = delegated {
+                let _ = server.revoke(badge, child);
+            }
             release(&mut server, &mut links, slot, badge);
+        }
+        if xfer != NO_CAP {
+            cap_close(xfer);
         }
     }
 }
 
-/// Ends the session in this slot: closes its reply endpoint and, because a shared-memory window
-/// cannot be unmapped yet, retires the slot if it ever had one.
+/// Ends the session in this slot: closes its handles, its reply endpoint and unmaps its window.
 fn release(server: &mut Server, links: &mut [Link; MAX_SESSIONS], slot: usize, badge: u64) {
     server.close_session(badge);
-    let link = &mut links[slot];
+    release_link(&mut links[slot]);
+}
+
+/// Closes a session slot's reply endpoint and unmaps its shared buffer, so the slot can serve the
+/// next client.
+fn release_link(link: &mut Link) {
     if link.reply >= 0 {
         cap_close(link.reply as u64);
     }
     link.reply = -1;
-    link.base = None;
-    if link.mapped && server.retire_slot(slot).is_err() {
-        print("vfsd: cannot retire a session slot\n");
+    if let Some(base) = link.base.take()
+        && shm_unmap(base as u64) < 0
+    {
+        print("vfsd: cannot unmap a session window\n");
         exit(2);
     }
+    link.mapped = false;
 }
 
 /// Answers the refusal of an attach request from a badge without a session, and drops anything else.
@@ -236,16 +299,20 @@ fn control(
     if *ctl_reply < 0 {
         return; // nothing to answer on
     }
-    // the session of a badge about to be unbound is released here too (its reply endpoint, its slot)
-    let ending = match req {
-        Request::Unbind { badge } => server.slot(badge).map(|s| (s, badge)),
-        _ => None,
-    };
+    // the sessions of a badge about to be unbound, and of the sessions it delegated, are released
+    // here too (their reply endpoints, their windows)
+    let mut ending = alloc::vec::Vec::new();
+    if let Request::Unbind { badge } = req {
+        ending.extend(server.slot(badge));
+        for child in server.delegates_of(badge) {
+            ending.extend(server.slot(child));
+        }
+    }
     let reply = server.control(req);
-    if reply.status == OK
-        && let Some((slot, badge)) = ending
-    {
-        release(server, links, slot, badge);
+    if reply.status == OK {
+        for slot in ending {
+            release_link(&mut links[slot]);
+        }
     }
     if !send_reply(*ctl_reply, &reply) {
         print("vfsd: control client unresponsive\n");

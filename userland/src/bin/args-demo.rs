@@ -53,8 +53,8 @@ pub extern "C" fn _start() -> ! {
     };
     // refused by the encoder before the kernel is involved
     expect(
-        "17 arguments",
-        spawn_args("argcheck", &["x"; 17], NO_CAP, 0),
+        "33 arguments",
+        spawn_args("argcheck", &["x"; 33], NO_CAP, 0),
         EINVAL,
     );
     // refused by the kernel
@@ -74,13 +74,13 @@ pub extern "C" fn _start() -> ! {
         EINVAL,
     );
     expect(
-        "17 empty arguments",
-        spawn_blob("argcheck", NO_CAP, 0, &[0u8; 17]),
+        "33 empty arguments",
+        spawn_blob("argcheck", NO_CAP, 0, &[0u8; 33]),
         EINVAL,
     );
     expect(
-        "257 bytes",
-        spawn_blob("argcheck", NO_CAP, 0, &[0u8; 257]),
+        "1025 bytes",
+        spawn_blob("argcheck", NO_CAP, 0, &[0u8; 1025]),
         E2BIG,
     );
     expect(

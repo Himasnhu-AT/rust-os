@@ -9,9 +9,9 @@
 #![forbid(unsafe_code)]
 
 /// Most arguments one process can be started with.
-pub const MAX_ARGS: usize = 16;
+pub const MAX_ARGS: usize = 32;
 /// Most bytes of the blob, counting every terminating NUL.
-pub const MAX_BYTES: usize = 256;
+pub const MAX_BYTES: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArgsError {
@@ -161,20 +161,20 @@ mod tests {
     fn limits_are_exact() {
         let sixteen = ["x"; MAX_ARGS];
         assert_eq!(parse(&enc(&sixteen)).unwrap().len(), MAX_ARGS);
-        let mut b = vec![0u8; 512];
+        let mut b = vec![0u8; 2 * MAX_BYTES];
         assert_eq!(
             encode(&["x"; MAX_ARGS + 1], &mut b),
             Err(ArgsError::TooMany)
         );
-        // 255 characters + NUL = 256 bytes fits, one more does not
+        // MAX_BYTES - 1 characters + NUL fits, one more does not
         let fits: String = "a".repeat(MAX_BYTES - 1);
         assert_eq!(enc(&[fits.as_str()]).len(), MAX_BYTES);
         let over: String = "a".repeat(MAX_BYTES);
         assert_eq!(encode(&[over.as_str()], &mut b), Err(ArgsError::TooLong));
         // two arguments that together overflow by one byte
-        let half: String = "a".repeat(127);
+        let half: String = "a".repeat(MAX_BYTES / 2 - 1);
         assert_eq!(enc(&[half.as_str(), half.as_str()]).len(), MAX_BYTES);
-        let big: String = "a".repeat(128);
+        let big: String = "a".repeat(MAX_BYTES / 2);
         assert_eq!(
             encode(&[half.as_str(), big.as_str()], &mut b),
             Err(ArgsError::TooLong)

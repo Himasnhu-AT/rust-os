@@ -45,6 +45,8 @@ pub enum Conn {
     Semi,
     And,
     Or,
+    /// `&` (strict mode only): the item runs in the background and the next one starts at once.
+    Bg,
 }
 
 #[derive(Clone, Debug)]
@@ -54,6 +56,7 @@ enum Tok {
     And,
     Or,
     Semi,
+    Bg,
     Redir(Redir),
 }
 
@@ -261,7 +264,9 @@ fn tokenize(src: &str, strict: bool) -> Result<Vec<Tok>, String> {
                     toks.push(Tok::And);
                     i += 2;
                 } else if strict {
-                    return Err("'&' (background jobs) is not supported".into());
+                    flush!();
+                    toks.push(Tok::Bg);
+                    i += 1;
                 } else if in_word && text.is_empty() && word.0.is_empty() {
                     i += 1;
                 } else {
@@ -323,7 +328,7 @@ pub fn parse(src: &str) -> Result<Vec<Item>, String> {
     parse_mode(src, false)
 }
 
-/// Like [parse], but rejects what the lenient parser approximates: a lone `&`, `>&2`, `$(...)`
+/// Like [parse], but rejects what the lenient parser approximates: `>&2`, `$(...)`
 /// and `${...}`.
 pub fn parse_strict(src: &str) -> Result<Vec<Item>, String> {
     parse_mode(src, true)
@@ -382,6 +387,7 @@ fn parse_mode(src: &str, strict: bool) -> Result<Vec<Item>, String> {
             Tok::Semi => finish(&mut items, &mut pipe, &mut cmd, Conn::Semi)?,
             Tok::And => finish(&mut items, &mut pipe, &mut cmd, Conn::And)?,
             Tok::Or => finish(&mut items, &mut pipe, &mut cmd, Conn::Or)?,
+            Tok::Bg => finish(&mut items, &mut pipe, &mut cmd, Conn::Bg)?,
         }
     }
     if pending_redir.is_some() {
@@ -444,14 +450,17 @@ mod tests {
 
     #[test]
     fn strict_rejects_approximations() {
-        for src in [
-            "sleep 1 &",
-            "a & b",
-            "a >&2",
-            "echo $(date)",
-            "echo \"$(date)\"",
-            "echo ${x}",
-        ] {
+        for src in ["a >&2", "echo $(date)", "echo \"$(date)\"", "echo ${x}"] {
+            assert!(parse_strict(src).is_err(), "{src}");
+        }
+        // a lone `&` is a background job in strict mode (and a plain `;` in the lenient one)
+        let bg = parse_strict("sleep 1 & echo x").unwrap();
+        assert_eq!(bg.len(), 2);
+        assert_eq!(bg[0].conn, Conn::Bg);
+        assert_eq!(bg[1].conn, Conn::Semi);
+        assert_eq!(parse_strict("a | b &").unwrap()[0].conn, Conn::Bg);
+        assert_eq!(parse("a & b").unwrap()[0].conn, Conn::Semi);
+        for src in ["&", "a & &", "a && & b", "| &", "a > &"] {
             assert!(parse_strict(src).is_err(), "{src}");
         }
         // everything else is unchanged

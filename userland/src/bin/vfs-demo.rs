@@ -9,7 +9,7 @@ use userland::*;
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start() -> ! {
     let ep = ep_create() as u64;
-    let vfsd = spawn("vfsd", ep, R_RECV);
+    let vfsd = spawn("vfsd", ep, R_RECV | R_SEND | R_GRANT);
     if vfsd < 0 {
         exit(1);
     }

@@ -1,61 +1,254 @@
-//! The built-in utilities. Every command returns its exit status: 0 success, 1 failure, 2 misuse,
-//! 127 not found (as in POSIX shells).
+//! The utility programs. Every command returns its exit status: 0 success, 1 failure, 2 misuse,
+//! 127 not found (as in POSIX shells). Each runs as a process of its own (see [crate::run_util]) and
+//! streams: nothing here holds a whole input in memory except where the text says so.
 use crate::path::{basename, is_ancestor_or_same, join, resolve};
-use crate::{CHUNK, Cx, E, ESRCH, ReadErr, Shell, Sys, errmsg, read_all};
-use alloc::{format, string::String, vec::Vec};
+use crate::stdio::Stdio;
+use crate::{CHUNK, E, ESRCH, Sys, errmsg};
+use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 use fsproto::wire::*;
 
 /// Most directory entries `ls` will list in one directory.
 const LS_MAX: usize = 4096;
+/// Longest line grep, head and tail will hold in memory.
+const LINE_MAX: usize = 64 * 1024;
+/// Most bytes tail keeps of the input.
+const TAIL_MAX: usize = 128 * 1024;
+/// A line longer than [LINE_MAX] (reported as "file too large").
+const ELINE: E = -27;
 
-const HELP: &str = "built-ins: echo cat ls cp mv rm mkdir rmdir touch pwd cd stat wc head tail grep\n\
-                    processes: ps kill run bg wait sleep uptime id\n\
-                    shell: sh true false exit help\n\
-                    syntax: ; && || | < > >> 'quotes' \"quotes\" $? $!  (no wildcards, variables, 2>, &)\n";
+/// What a utility sees: the system, its working directory and its standard streams.
+pub(crate) struct Cx<'a, S: Sys> {
+    pub sys: &'a mut S,
+    pub cwd: &'a str,
+    io: Stdio<'a, S>,
+    out_err: Option<E>,
+}
 
-pub(crate) fn dispatch<S: Sys>(cx: &mut Cx<'_, S>, name: &str, args: &[String]) -> i32 {
-    match name {
-        "echo" => echo(cx, args),
-        "cat" => cat(cx, args),
-        "ls" => ls(cx, args),
-        "cp" => cp(cx, args),
-        "mv" => mv(cx, args),
-        "rm" => rm(cx, args),
-        "mkdir" => mkdir(cx, args),
-        "rmdir" => rmdir(cx, args),
-        "touch" => touch(cx, args),
-        "pwd" => pwd(cx, args),
-        "cd" => cd(cx, args),
-        "stat" => stat(cx, args),
-        "wc" => wc(cx, args),
-        "head" => head_tail(cx, "head", args),
-        "tail" => head_tail(cx, "tail", args),
-        "grep" => grep(cx, args),
-        "ps" => ps(cx, args),
-        "kill" => kill(cx, args),
-        "run" => run(cx, args),
-        "bg" => bg(cx, args),
-        "wait" => wait(cx, args),
-        "sleep" => sleep(cx, args),
-        "uptime" => uptime(cx, args),
-        "id" => id(cx, args),
-        "sh" => sh(cx, args),
-        "true" => no_args(cx, "true", args, 0),
-        "false" => no_args(cx, "false", args, 1),
-        "exit" => exit(cx, args),
-        "help" => no_args_then(cx, "help", args, |cx| cx.put_str(HELP)),
+impl<'a, S: Sys> Cx<'a, S> {
+    pub(crate) fn new(sys: &'a mut S, cwd: &'a str, io: Stdio<'a, S>) -> Cx<'a, S> {
+        Cx {
+            sys,
+            cwd,
+            io,
+            out_err: None,
+        }
+    }
+
+    /// Ends the run: reports a failed write to standard output once, closes the redirect files,
+    /// and returns the status the utility exits with.
+    pub(crate) fn finish(mut self, name: &str, mut status: i32) -> i32 {
+        if let Some(e) = self.out_err {
+            self.io
+                .write_err(&format!("{name}: write error: {}\n", errmsg(e)));
+            status = 1;
+        }
+        if let Err(e) = self.io.close(&mut *self.sys) {
+            self.io
+                .write_err(&format!("{name}: closing a file: {}\n", errmsg(e)));
+            status = 1;
+        }
+        status
+    }
+
+    /// Writes to standard output. Returns false (and the command should stop) after a failure; the
+    /// failure is reported once when the command ends.
+    pub fn put(&mut self, b: &[u8]) -> bool {
+        if self.out_err.is_some() {
+            return false;
+        }
+        match self.io.write_out(self.sys, b) {
+            Ok(()) => true,
+            Err(e) => {
+                self.out_err = Some(e);
+                false
+            }
+        }
+    }
+
+    pub fn put_str(&mut self, s: &str) -> bool {
+        self.put(s.as_bytes())
+    }
+
+    /// Standard output has failed: the command has nothing left to do.
+    pub fn failed(&self) -> bool {
+        self.out_err.is_some()
+    }
+
+    /// Reads standard input; 0 at the end.
+    pub fn read_in(&mut self, buf: &mut [u8]) -> Result<usize, E> {
+        self.io.read_in(self.sys, buf)
+    }
+
+    /// Prints "who: msg" on standard error.
+    pub fn err(&mut self, who: &str, msg: &str) {
+        self.io.write_err(&format!("{who}: {msg}\n"));
+    }
+
+    /// Prints "who: path: reason".
+    pub fn err_path(&mut self, who: &str, path: &str, e: E) {
+        self.err(who, &format!("{path}: {}", errmsg(e)));
+    }
+}
+
+/// The utilities, in the order of their ids (the const parameter of `dispatch`).
+pub(crate) const NAMES: [&str; 21] = [
+    "echo", "cat", "ls", "cp", "mv", "rm", "mkdir", "rmdir", "touch", "pwd", "stat", "wc", "head",
+    "tail", "grep", "ps", "kill", "sleep", "uptime", "true", "false",
+];
+
+/// The id of a utility, usable in constants.
+pub const fn id_of(name: &str) -> Option<usize> {
+    let mut i = 0;
+    while i < NAMES.len() {
+        let (a, b) = (NAMES[i].as_bytes(), name.as_bytes());
+        if a.len() == b.len() {
+            let mut j = 0;
+            let mut same = true;
+            while j < a.len() {
+                if a[j] != b[j] {
+                    same = false;
+                }
+                j += 1;
+            }
+            if same {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Runs utility number `ID`. The id is a const parameter so a program that names its utility keeps
+/// only that utility's code.
+pub(crate) fn dispatch<S: Sys, const ID: usize>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
+    match ID {
+        0 => echo(cx, args),
+        1 => cat(cx, args),
+        2 => ls(cx, args),
+        3 => cp(cx, args),
+        4 => mv(cx, args),
+        5 => rm(cx, args),
+        6 => mkdir(cx, args),
+        7 => rmdir(cx, args),
+        8 => touch(cx, args),
+        9 => pwd(cx, args),
+        10 => stat(cx, args),
+        11 => wc(cx, args),
+        12 => head_tail(cx, "head", args),
+        13 => head_tail(cx, "tail", args),
+        14 => grep(cx, args),
+        15 => ps(cx, args),
+        16 => kill(cx, args),
+        17 => sleep(cx, args),
+        18 => uptime(cx, args),
+        19 => no_args(cx, "true", args, 0),
+        20 => no_args(cx, "false", args, 1),
         _ => {
-            cx.err(
-                name,
-                "command not found (programs are started with 'run NAME')",
-            );
+            cx.err("sh", "not a utility");
             127
         }
     }
 }
 
+/// Where a text utility reads from: standard input or a file (absolute path).
+enum Src<'p> {
+    Stdin,
+    File(&'p str),
+}
+
+/// Reads the source in chunks, handing each to `f`; stops early (Ok) when f returns false.
+fn for_chunks<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    src: &Src<'_>,
+    mut f: impl FnMut(&mut Cx<'_, S>, &[u8]) -> bool,
+) -> Result<(), E> {
+    let mut buf = alloc::vec![0u8; CHUNK];
+    let path = match src {
+        Src::Stdin => loop {
+            match cx.read_in(&mut buf)? {
+                0 => return Ok(()),
+                n => {
+                    if !f(cx, &buf[..n]) {
+                        return Ok(());
+                    }
+                }
+            }
+        },
+        Src::File(p) => *p,
+    };
+    let fh = cx.sys.open(path, O_READ)?;
+    let mut off = 0u64;
+    let res = loop {
+        match cx.sys.read(&fh, off, &mut buf) {
+            Ok(0) => break Ok(()),
+            Ok(n) => {
+                off += n as u64;
+                if !f(cx, &buf[..n]) {
+                    break Ok(());
+                }
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    let closed = cx.sys.close(fh);
+    res?;
+    closed
+}
+
+/// Calls `f` with each line of the source, newline included when it has one (the last line may
+/// not); stops early when f returns false. A line longer than [LINE_MAX] is an error.
+fn for_lines<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    src: &Src<'_>,
+    mut f: impl FnMut(&mut Cx<'_, S>, &[u8]) -> bool,
+) -> Result<(), E> {
+    let mut carry: Vec<u8> = Vec::new();
+    let (mut stopped, mut too_long) = (false, false);
+    for_chunks(cx, src, |cx, chunk| {
+        let mut rest = chunk;
+        while let Some(i) = rest.iter().position(|&b| b == b'\n') {
+            let (line, tail) = rest.split_at(i + 1);
+            let go = if carry.is_empty() {
+                if line.len() > LINE_MAX {
+                    too_long = true;
+                    return false;
+                }
+                f(cx, line)
+            } else {
+                if carry.len() + line.len() > LINE_MAX {
+                    too_long = true;
+                    return false;
+                }
+                carry.extend_from_slice(line);
+                let go = f(cx, &carry);
+                carry.clear();
+                go
+            };
+            if !go {
+                stopped = true;
+                return false;
+            }
+            rest = tail;
+        }
+        if carry.len() + rest.len() > LINE_MAX {
+            too_long = true;
+            return false;
+        }
+        carry.extend_from_slice(rest);
+        true
+    })?;
+    if too_long {
+        return Err(ELINE);
+    }
+    if !stopped && !carry.is_empty() {
+        f(cx, &carry);
+    }
+    Ok(())
+}
+
 /// Strict decimal: digits only (no sign, no spaces), no overflow.
-fn num(s: &str) -> Option<u64> {
+pub(crate) fn num(s: &str) -> Option<u64> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -116,39 +309,13 @@ fn no_args_then<S: Sys>(
 }
 
 fn abs<S: Sys>(cx: &mut Cx<'_, S>, who: &str, arg: &str) -> Option<String> {
-    match resolve(&cx.sh.cwd, arg) {
+    match resolve(cx.cwd, arg) {
         Ok(p) => Some(p),
         Err(e) => {
             cx.err_path(who, arg, e);
             None
         }
     }
-}
-
-/// Reads a file in chunks, handing each to `f`; stops early (Ok) when f returns false.
-fn for_chunks<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    path: &str,
-    mut f: impl FnMut(&mut Cx<'_, S>, &[u8]) -> bool,
-) -> Result<(), E> {
-    let fh = cx.sys.open(path, O_READ)?;
-    let mut buf = alloc::vec![0u8; CHUNK];
-    let mut off = 0u64;
-    let res = loop {
-        match cx.sys.read(&fh, off, &mut buf) {
-            Ok(0) => break Ok(()),
-            Ok(n) => {
-                off += n as u64;
-                if !f(cx, &buf[..n]) {
-                    break Ok(());
-                }
-            }
-            Err(e) => break Err(e),
-        }
-    };
-    let closed = cx.sys.close(fh);
-    res?;
-    closed
 }
 
 fn echo<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
@@ -164,33 +331,8 @@ fn echo<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
 }
 
 fn pwd<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
-    let line = format!("{}\n", cx.sh.cwd);
+    let line = format!("{}\n", cx.cwd);
     no_args_then(cx, "pwd", args, |cx| cx.put_str(&line))
-}
-
-fn cd<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
-    if args.len() > 1 {
-        cx.err("cd", "too many arguments");
-        return 2;
-    }
-    let target = args.first().map(String::as_str).unwrap_or("/");
-    let Some(p) = abs(cx, "cd", target) else {
-        return 1;
-    };
-    match cx.sys.stat(&p) {
-        Ok(st) if st.kind == b'd' => {
-            cx.sh.cwd = p;
-            0
-        }
-        Ok(_) => {
-            cx.err_path("cd", target, ENOTDIR);
-            1
-        }
-        Err(e) => {
-            cx.err_path("cd", target, e);
-            1
-        }
-    }
 }
 
 fn perm(mode: u16) -> String {
@@ -300,20 +442,28 @@ fn cat<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
     let files = if rest.is_empty() { &dash[..] } else { rest };
     let mut status = 0;
     for f in files {
-        if f == "-" {
-            let data = cx.stdin;
-            if !cx.put(data) {
-                return 1;
-            }
-            continue;
-        }
-        let Some(p) = abs(cx, "cat", f) else {
-            status = 1;
-            continue;
+        let path: String;
+        let src = if f == "-" {
+            Src::Stdin
+        } else {
+            let Some(p) = abs(cx, "cat", f) else {
+                status = 1;
+                continue;
+            };
+            path = p;
+            Src::File(&path)
         };
-        if let Err(e) = for_chunks(cx, &p, |cx, c| cx.put(c)) {
-            cx.err_path("cat", f, e);
+        if let Err(e) = for_chunks(cx, &src, |cx, c| cx.put(c)) {
+            let what = if f == "-" {
+                "standard input"
+            } else {
+                f.as_str()
+            };
+            cx.err_path("cat", what, e);
             status = 1;
+        }
+        if cx.failed() {
+            return 1; // nobody can take the output: stop reading
         }
     }
     status
@@ -553,7 +703,7 @@ fn rm<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
             status = 1;
             continue;
         }
-        if is_ancestor_or_same(&p, &cx.sh.cwd) {
+        if is_ancestor_or_same(&p, cx.cwd) {
             cx.err(
                 "rm",
                 &format!("{a}: refusing to remove the current directory or one of its parents"),
@@ -724,20 +874,18 @@ fn stat<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
     status
 }
 
-/// The data of the single optional file operand, or standard input.
-fn input<S: Sys>(cx: &mut Cx<'_, S>, who: &str, rest: &[String]) -> Result<Vec<u8>, i32> {
+/// The source named by the single optional file operand, or standard input.
+fn one_source<'p, S: Sys>(
+    cx: &mut Cx<'_, S>,
+    who: &str,
+    rest: &[String],
+    path: &'p mut String,
+) -> Result<Src<'p>, i32> {
     match rest {
-        [] => Ok(cx.stdin.to_vec()),
+        [] => Ok(Src::Stdin),
         [f] => {
-            let p = abs(cx, who, f).ok_or(1)?;
-            let max = cx.sh.pipe_max;
-            read_all(cx.sys, &p, max).map_err(|e| {
-                match e {
-                    ReadErr::NotUtf8 => {}
-                    _ => cx.err(who, &format!("{f}: {}", e.text(max))),
-                }
-                1
-            })
+            *path = abs(cx, who, f).ok_or(1)?;
+            Ok(Src::File(path))
         }
         _ => {
             cx.err(who, "only one file operand is supported");
@@ -746,23 +894,24 @@ fn input<S: Sys>(cx: &mut Cx<'_, S>, who: &str, rest: &[String]) -> Result<Vec<u
     }
 }
 
+fn count_bytes(data: &[u8], c: &mut [u64; 3], in_word: &mut bool) {
+    for &b in data {
+        c[2] += 1;
+        if b == b'\n' {
+            c[0] += 1;
+        }
+        let ws = b.is_ascii_whitespace();
+        if !ws && !*in_word {
+            c[1] += 1;
+        }
+        *in_word = !ws;
+    }
+}
+
 fn wc<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
     let (flags, rest) = parse_opts!(cx, "wc", args, "lwc");
     let all = flags.is_empty();
     let pick = |c: char| all || flags.contains(&c);
-    let count = |data: &[u8], c: &mut [u64; 3], in_word: &mut bool| {
-        for &b in data {
-            c[2] += 1;
-            if b == b'\n' {
-                c[0] += 1;
-            }
-            let ws = b.is_ascii_whitespace();
-            if !ws && !*in_word {
-                c[1] += 1;
-            }
-            *in_word = !ws;
-        }
-    };
     let fmt = |c: &[u64; 3], name: &str| {
         let mut parts: Vec<String> = Vec::new();
         for (i, k) in ['l', 'w', 'c'].into_iter().enumerate() {
@@ -779,7 +928,14 @@ fn wc<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
     let mut total = [0u64; 3];
     if rest.is_empty() {
         let mut c = [0u64; 3];
-        count(cx.stdin, &mut c, &mut false);
+        let mut in_word = false;
+        if let Err(e) = for_chunks(cx, &Src::Stdin, |_, d| {
+            count_bytes(d, &mut c, &mut in_word);
+            true
+        }) {
+            cx.err_path("wc", "standard input", e);
+            return 1;
+        }
         return if cx.put_str(&fmt(&c, "")) { 0 } else { 1 };
     }
     for f in rest {
@@ -789,8 +945,8 @@ fn wc<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
         };
         let mut c = [0u64; 3];
         let mut in_word = false;
-        if let Err(e) = for_chunks(cx, &p, |_, d| {
-            count(d, &mut c, &mut in_word);
+        if let Err(e) = for_chunks(cx, &Src::File(&p), |_, d| {
+            count_bytes(d, &mut c, &mut in_word);
             true
         }) {
             cx.err_path("wc", f, e);
@@ -808,14 +964,6 @@ fn wc<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
         return 1;
     }
     status
-}
-
-fn lines(data: &[u8]) -> Vec<&[u8]> {
-    let mut v: Vec<&[u8]> = data.split_inclusive(|&b| b == b'\n').collect();
-    if v.last().is_some_and(|l| l.is_empty()) {
-        v.pop();
-    }
-    v
 }
 
 fn head_tail<S: Sys>(cx: &mut Cx<'_, S>, who: &str, args: &[String]) -> i32 {
@@ -842,22 +990,69 @@ fn head_tail<S: Sys>(cx: &mut Cx<'_, S>, who: &str, args: &[String]) -> i32 {
         cx.err(who, &format!("invalid option -- '{}'", &rest[0][1..]));
         return 2;
     }
-    let data = match input(cx, who, rest) {
-        Ok(d) => d,
-        Err(s) => return s,
+    let mut path = String::new();
+    let src = match one_source(cx, who, rest, &mut path) {
+        Ok(s) => s,
+        Err(st) => return st,
     };
-    let ls = lines(&data);
-    let chosen = if who == "head" {
-        &ls[..n.min(ls.len())]
+    let res = if who == "head" {
+        if n == 0 {
+            return 0;
+        }
+        let mut seen = 0usize;
+        // stops reading as soon as it has its lines: whoever feeds it learns of that at once
+        for_lines(cx, &src, |cx, l| {
+            if !cx.put(l) {
+                return false;
+            }
+            seen += 1;
+            seen < n
+        })
     } else {
-        &ls[ls.len().saturating_sub(n)..]
-    };
-    for l in chosen {
-        if !cx.put(l) {
+        let mut keep: VecDeque<Vec<u8>> = VecDeque::new();
+        let (mut bytes, mut too_big) = (0usize, false);
+        let r = for_lines(cx, &src, |_, l| {
+            if n == 0 {
+                return true;
+            }
+            keep.push_back(l.to_vec());
+            bytes += l.len();
+            if keep.len() > n {
+                bytes -= keep.pop_front().map_or(0, |d| d.len());
+            }
+            if bytes > TAIL_MAX {
+                too_big = true;
+                return false;
+            }
+            true
+        });
+        if r.is_ok() && too_big {
+            cx.err(
+                who,
+                &format!("the last {n} lines do not fit in {TAIL_MAX} bytes"),
+            );
             return 1;
         }
+        if r.is_ok() {
+            for l in keep {
+                if !cx.put(&l) {
+                    return 1;
+                }
+            }
+        }
+        r
+    };
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            let what = match &src {
+                Src::Stdin => "standard input",
+                Src::File(_) => rest[0].as_str(),
+            };
+            cx.err_path(who, what, e);
+            1
+        }
     }
-    0
 }
 
 fn grep<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
@@ -869,8 +1064,9 @@ fn grep<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
         );
         return 2;
     };
-    let data = match input(cx, "grep", files) {
-        Ok(d) => d,
+    let mut path = String::new();
+    let src = match one_source(cx, "grep", files, &mut path) {
+        Ok(s) => s,
         Err(_) => return 2,
     };
     let (invert, count, number) = (
@@ -879,25 +1075,36 @@ fn grep<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
         flags.contains(&'n'),
     );
     let pat = pat.as_bytes();
-    let mut matched = 0u64;
-    for (i, l) in lines(&data).into_iter().enumerate() {
+    let (mut matched, mut lineno) = (0u64, 0u64);
+    let res = for_lines(cx, &src, |cx, l| {
+        lineno += 1;
         let body = l.strip_suffix(b"\n").unwrap_or(l);
         let hit = pat.is_empty() || body.windows(pat.len()).any(|w| w == pat);
         if hit == invert {
-            continue;
+            return true;
         }
         matched += 1;
-        if !count {
-            let mut out = Vec::new();
-            if number {
-                out.extend_from_slice(format!("{}:", i + 1).as_bytes());
-            }
-            out.extend_from_slice(body);
-            out.push(b'\n');
-            if !cx.put(&out) {
-                return 2;
-            }
+        if count {
+            return true;
         }
+        let mut out = Vec::new();
+        if number {
+            out.extend_from_slice(format!("{lineno}:").as_bytes());
+        }
+        out.extend_from_slice(body);
+        out.push(b'\n');
+        cx.put(&out)
+    });
+    if let Err(e) = res {
+        let what = match &src {
+            Src::Stdin => "standard input",
+            Src::File(_) => files[0].as_str(),
+        };
+        cx.err_path("grep", what, e);
+        return 2;
+    }
+    if cx.failed() {
+        return 2;
     }
     if count && !cx.put_str(&format!("{matched}\n")) {
         return 2;
@@ -973,108 +1180,6 @@ fn kill<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
     }
 }
 
-fn spawn<S: Sys>(cx: &mut Cx<'_, S>, who: &str, args: &[String]) -> Option<u64> {
-    let Some((name, prog_args)) = args.split_first() else {
-        cx.err(who, "usage: NAME [ARG...]");
-        return None;
-    };
-    let refs: Vec<&str> = prog_args.iter().map(String::as_str).collect();
-    let mut blob = [0u8; spawnargs::MAX_BYTES];
-    if let Err(e) = spawnargs::encode(&refs, &mut blob) {
-        let why = match e {
-            spawnargs::ArgsError::TooMany => {
-                format!("too many arguments (at most {})", spawnargs::MAX_ARGS)
-            }
-            spawnargs::ArgsError::TooLong | spawnargs::ArgsError::NoSpace => {
-                format!(
-                    "arguments too long (at most {} bytes in all, counting one per argument)",
-                    spawnargs::MAX_BYTES
-                )
-            }
-            spawnargs::ArgsError::BadString | spawnargs::ArgsError::Unterminated => {
-                "invalid argument".into()
-            }
-        };
-        cx.err(who, &why);
-        return None;
-    }
-    match cx.sys.spawn(name, prog_args) {
-        Ok(pid) => {
-            cx.sh.children.push(pid);
-            Some(pid)
-        }
-        Err(ENOENT) => {
-            cx.err(who, &format!("{name}: no such program"));
-            None
-        }
-        Err(e) => {
-            cx.err_path(who, name, e);
-            None
-        }
-    }
-}
-
-fn status_of(code: i64) -> i32 {
-    i32::try_from(code).unwrap_or(i32::MAX)
-}
-
-fn run<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
-    let Some(pid) = spawn(cx, "run", args) else {
-        return 2;
-    };
-    match cx.sh.wait_for(cx.sys, pid) {
-        Ok(code) => status_of(code),
-        Err(e) => {
-            cx.err("run", &format!("waiting for {pid}: {}", errmsg(e)));
-            1
-        }
-    }
-}
-
-fn bg<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
-    let Some(pid) = spawn(cx, "bg", args) else {
-        return 2;
-    };
-    cx.sh.last_bg = Some(pid);
-    if cx.put_str(&format!("[{pid}] {}\n", args[0])) {
-        0
-    } else {
-        1
-    }
-}
-
-fn wait<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
-    if args.is_empty() {
-        while !cx.sh.children.is_empty() {
-            let pids = cx.sh.children.clone();
-            for p in pids {
-                if let Err(e) = cx.sh.wait_for(cx.sys, p) {
-                    cx.err("wait", &format!("{p}: {}", errmsg(e)));
-                    return 1;
-                }
-            }
-        }
-        return 0;
-    }
-    let Some(pid) = pid_arg(cx, "wait", args) else {
-        return 2;
-    };
-    match cx.sh.wait_for(cx.sys, pid) {
-        Ok(code) => status_of(code),
-        Err(ESRCH) => {
-            cx.err(
-                "wait",
-                &format!("{pid}: not a child of this shell (or already waited for)"),
-            );
-            127
-        }
-        Err(e) => {
-            cx.err("wait", &format!("{pid}: {}", errmsg(e)));
-            1
-        }
-    }
-}
-
 fn sleep<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
     let [ms] = args else {
         cx.err("sleep", "usage: sleep MILLISECONDS");
@@ -1093,78 +1198,9 @@ fn sleep<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
     }
 }
 
-fn id<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
-    if !args.is_empty() {
-        cx.err("id", "usage: id");
-        return 2;
-    }
-    match cx.sys.whoami() {
-        Ok((uid, gid)) => {
-            if cx.put_str(&format!("uid={uid} gid={gid}\n")) {
-                0
-            } else {
-                1
-            }
-        }
-        Err(e) => {
-            cx.err("id", errmsg(e));
-            1
-        }
-    }
-}
-
 fn uptime<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
     let ms = cx.sys.uptime_ms();
     no_args_then(cx, "uptime", args, |cx| {
         cx.put_str(&format!("up {ms} ms\n"))
     })
-}
-
-fn exit<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
-    let code = match args {
-        [] => cx.sh.status,
-        [a] => match num(a).and_then(|v| u8::try_from(v).ok()) {
-            Some(v) => i32::from(v),
-            None => {
-                cx.err("exit", &format!("{a}: not an exit status (0-255)"));
-                return 2;
-            }
-        },
-        _ => {
-            cx.err("exit", "too many arguments");
-            return 2;
-        }
-    };
-    cx.sh.exit = Some(code);
-    code
-}
-
-/// Runs a script file in this shell (like `.` in POSIX shells: `cd` and `exit` affect the caller).
-fn sh<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
-    let [f] = args else {
-        cx.err("sh", "usage: sh FILE");
-        return 2;
-    };
-    if cx.sh.depth >= cx.sh.max_depth {
-        cx.err(
-            "sh",
-            &format!("{f}: scripts nested more than {} deep", cx.sh.max_depth),
-        );
-        return 1;
-    }
-    let Some(p) = abs(cx, "sh", f) else { return 1 };
-    let max = cx.sh.pipe_max;
-    let text = match read_all(cx.sys, &p, max)
-        .and_then(|d| String::from_utf8(d).map_err(|_| ReadErr::NotUtf8))
-    {
-        Ok(t) => t,
-        Err(e) => {
-            cx.err("sh", &format!("{f}: {}", e.text(max)));
-            return 1;
-        }
-    };
-    cx.sh.depth += 1;
-    let status = Shell::run_script(cx.sh, cx.sys, &p, &text);
-    cx.sh.depth -= 1;
-    status
 }

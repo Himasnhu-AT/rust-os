@@ -105,6 +105,7 @@ dependencies = [
  "psinfo",
  "userland",
  "ush",
+ "utilspec",
 ]
 
 [[package]]
@@ -142,8 +143,25 @@ dependencies = [
  "fsproto",
  "psinfo",
  "spawnargs",
+ "utilspec",
  "vfs",
 ]
+
+[[package]]
+name = "utils"
+version = "0.1.0"
+dependencies = [
+ "fsproto",
+ "linked_list_allocator",
+ "psinfo",
+ "userland",
+ "ush",
+ "utilspec",
+]
+
+[[package]]
+name = "utilspec"
+version = "0.1.0"
 
 [[package]]
 name = "vfs"

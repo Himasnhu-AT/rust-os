@@ -32,6 +32,8 @@ net = { path = "../libs/net", version = "0.1.0" }
 conin = { path = "../libs/conin", version = "0.1.0" }
 spawnargs = { path = "../libs/spawnargs", version = "0.1.0" }
 sandbox = { path = "../libs/sandbox", version = "0.1.0" }
+pipe = { path = "../libs/pipe", version = "0.1.0" }
+utilspec = { path = "../libs/utilspec", version = "0.1.0" }
 
 [lints]
 workspace = true

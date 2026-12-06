@@ -77,6 +77,22 @@ impl Fs {
         rpc(self.ep, self.reply, req, xfer)
     }
 
+    /// Asks the service for a session of its own for a child process, with this session's identity.
+    /// Returns (a send capability to give the child, its badge); the child attaches with
+    /// [Fs::connect]. The badge is needed to [Fs::revoke] the session when the child is gone.
+    pub fn delegate(&self) -> Res<(u64, u64)> {
+        let (r, cap) = rpc_cap(self.ep, self.reply, Request::Delegate, NO_CAP)?;
+        if cap < 0 {
+            return Err(FsError(EPROTO)); // the service answered OK without the capability
+        }
+        Ok((cap as u64, r.a))
+    }
+
+    /// Ends a session made by [Fs::delegate]; the service closes its files and frees its buffer.
+    pub fn revoke(&self, badge: u64) -> Res<()> {
+        self.call(Request::Revoke { badge }).map(|_| ())
+    }
+
     pub fn open(&self, path: &str, flags: u32) -> Res<File<'_>> {
         let r = self.call(Request::Open { flags, path })?;
         Ok(File {
@@ -296,8 +312,18 @@ impl Drop for Control {
     }
 }
 
-/// One request and its reply, with timeouts on both halves.
+/// One request and its reply, with timeouts on both halves. A capability that arrives with the
+/// reply is closed: only [rpc_cap] callers expect one.
 fn rpc(ep: u64, reply: u64, req: Request, xfer: u64) -> Res<Reply> {
+    let (r, cap) = rpc_cap(ep, reply, req, xfer)?;
+    if cap >= 0 {
+        cap_close(cap as u64);
+    }
+    Ok(r)
+}
+
+/// Like [rpc], also returning the handle of the capability that came with the reply (-1 = none).
+fn rpc_cap(ep: u64, reply: u64, req: Request, xfer: u64) -> Res<(Reply, i64)> {
     let mut m = [0u8; MAX_MSG];
     let n = req.encode(&mut m).map_err(wire)?;
     let s = send_timeout(ep, &m[..n], xfer, CALL_TIMEOUT_MS);
@@ -305,13 +331,24 @@ fn rpc(ep: u64, reply: u64, req: Request, xfer: u64) -> Res<Reply> {
         return Err(FsError(s as i32));
     }
     let mut b = [0u8; 256];
-    let (n, _) = recv_timeout(reply, &mut b, CALL_TIMEOUT_MS);
+    let (n, cap) = recv_timeout(reply, &mut b, CALL_TIMEOUT_MS);
     if n < 0 {
         return Err(FsError(n as i32));
     }
-    let r = Reply::decode(&b[..n as usize]).map_err(|_| FsError(EPROTO))?;
+    let r = match Reply::decode(&b[..n as usize]) {
+        Ok(r) => r,
+        Err(_) => {
+            if cap >= 0 {
+                cap_close(cap as u64);
+            }
+            return Err(FsError(EPROTO));
+        }
+    };
     if r.status < 0 {
+        if cap >= 0 {
+            cap_close(cap as u64);
+        }
         return Err(FsError(r.status));
     }
-    Ok(r)
+    Ok((r, cap))
 }

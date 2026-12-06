@@ -17,6 +17,7 @@ mod irq;
 mod mm;
 mod negtest;
 mod netdev;
+mod pipe;
 mod proc;
 mod sched;
 mod semihosting;
@@ -248,6 +249,8 @@ fn user_selftest() {
         (0, 0),
         "endpoints or shared memory leaked"
     );
+    assert_eq!(pipe::live(), 0, "pipes leaked");
+    proc::assert_utilities();
     println!(
         "selftest: user mode OK (EL0 syscalls, isolation, fault kill, IPC, capabilities, shared memory, no leaks)"
     );
@@ -447,16 +450,17 @@ fn ipc_selftest() {
         ok0 + 19,
         "capfill/stress did not all succeed"
     );
-    // the shell runs a script from the file service: sh-demo + sh exit with status 0 (vfsd is killed)
+    // the shell runs a script from the file service: sh-demo + sh + the `hello` program the script
+    // runs exit with status 0 (vfsd is killed)
     let ok_sh = syscall::EXITS_OK.load(Relaxed);
     proc::spawn_demo("sh-demo").unwrap_or_else(|e| panic!("spawn sh-demo: {e}"));
     let t_sh = desktop::uptime_ms();
-    while desktop::uptime_ms() < t_sh + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok_sh + 2 {
+    while desktop::uptime_ms() < t_sh + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok_sh + 3 {
         irq::wait();
     }
     assert_eq!(
         syscall::EXITS_OK.load(Relaxed),
-        ok_sh + 2,
+        ok_sh + 3,
         "the shell session did not finish"
     );
     login_selftest();
