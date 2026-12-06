@@ -18,6 +18,7 @@ spin = { version = "0.10", default-features = false, features = ["mutex", "spin_
 linked_list_allocator = { version = "0.10", default-features = false, features = ["use_spin"] }
 font8x8 = { version = "0.3", default-features = false }
 fsh = { path = "../libs/fsh" }
+fdt = { path = "../libs/fdt" }
 
 [lints]
 workspace = true

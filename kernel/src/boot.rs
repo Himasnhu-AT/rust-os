@@ -4,6 +4,17 @@ use core::arch::{asm, global_asm};
 global_asm!(
     r#"
     .section .text.boot
+    // arm64 Linux "Image" header so QEMU boots us as a kernel image and passes the DTB in x0
+    b       _start
+    .word   0
+    .quad   0x80000              // text_offset (load at RAM base + 512 KiB)
+    .quad   __image_size         // image size including bss and the boot stack
+    .quad   0                    // flags: little endian, 4K pages
+    .quad   0
+    .quad   0
+    .quad   0
+    .word   0x644d5241           // magic "ARM\x64"
+    .word   0
     .global _start
 _start:
     mov     x19, x0              // preserve DTB pointer

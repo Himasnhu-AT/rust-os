@@ -74,3 +74,51 @@ impl Host for KernelHost {
         }
     }
 }
+
+/// Locates the device tree: x0 if the loader provided one, otherwise a scan of RAM (QEMU places the
+/// blob somewhere in RAM when booting a bare ELF and leaves x0 empty). Logs what it describes.
+pub fn probe_dtb(x0: usize) {
+    let (ram_lo, ram_hi) = (mm::RAM_BASE, mm::RAM_BASE + mm::RAM_SIZE);
+    let image = (mm::RAM_BASE, mm::kernel_end());
+    let candidates = core::iter::once(x0).chain((ram_lo..ram_hi).step_by(4096));
+    for base in candidates {
+        if base == 0
+            || base % 8 != 0
+            || !(ram_lo..ram_hi - 8).contains(&base)
+            || (image.0..image.1).contains(&base) && base >= 0x4008_0000
+        {
+            continue;
+        }
+        // SAFETY: base lies inside RAM that is mapped read/write; only 8 bytes are read here.
+        let head = unsafe { core::slice::from_raw_parts(base as *const u8, 8) };
+        if head[..4] != [0xd0, 0x0d, 0xfe, 0xed] {
+            continue;
+        }
+        let total = u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        if !(64..=(1 << 20)).contains(&total) || base + total > ram_hi {
+            continue;
+        }
+        // SAFETY: range checked above to be inside mapped RAM.
+        let blob = unsafe { core::slice::from_raw_parts(base as *const u8, total) };
+        if let Ok(f) = fdt::Fdt::parse(blob) {
+            let mem = f.memory();
+            crate::println!(
+                "dtb: {} bytes at {:#x}, model '{}', {} cpu(s), memory {:?}",
+                total,
+                base,
+                f.string("", "model").unwrap_or("?"),
+                f.cpu_count(),
+                mem
+            );
+            if let Some((b, s)) = mem
+                && (b as usize != mm::RAM_BASE || s as usize != mm::RAM_SIZE)
+            {
+                crate::println!(
+                    "dtb: warning: RAM differs from the built-in layout (run QEMU with -m 512M)"
+                );
+            }
+            return;
+        }
+    }
+    crate::println!("dtb: not found (x0={x0:#x})");
+}
