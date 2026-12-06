@@ -11,6 +11,10 @@ name = "fdt"
 version = "0.1.0"
 
 [[package]]
+name = "ffs"
+version = "0.1.0"
+
+[[package]]
 name = "font8x8"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
