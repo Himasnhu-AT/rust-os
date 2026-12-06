@@ -1,5 +1,5 @@
-//! Network stack for Ferrite: Ethernet, ARP, IPv4, ICMP echo, UDP, a DHCP client and a DNS stub
-//! resolver. No TCP, no sockets (see docs/ROADMAP.md, M12).
+//! Network stack for Ferrite: Ethernet, ARP, IPv4, ICMP echo, UDP, TCP, a DHCP client and a DNS
+//! stub resolver (see docs/ROADMAP.md, M12 and M17).
 //!
 //! The crate is `no_std`, allocation-free and `forbid(unsafe_code)`. It does no I/O and reads no
 //! clock: the caller feeds received frames and the current time in milliseconds to [`Stack`] and
@@ -16,7 +16,10 @@ pub mod dns;
 pub mod eth;
 pub mod icmp;
 pub mod ipv4;
+pub mod rng;
 pub mod stack;
+pub mod tcp;
+pub mod tcp_wire;
 pub mod udp;
 pub mod virtio_net;
 
@@ -92,4 +95,25 @@ pub enum Error {
     Busy,
     /// No answer arrived in time.
     Timeout,
+    /// Nothing to do yet (no data, no pending connection, buffer full); try again later.
+    WouldBlock,
+    /// The peer reset the connection.
+    ConnReset,
+    /// The peer refused the connection (RST in answer to our SYN).
+    ConnRefused,
+    /// The socket is not connected.
+    NotConnected,
+    /// The local address and port are in use.
+    AddrInUse,
+    /// Every socket of the bounded table is in use.
+    TooManySockets,
+    /// The socket handle is stale or was never valid.
+    BadSocket,
+    /// The write side of the connection is closed.
+    Closed,
+    /// The operation is not allowed in the socket's current state.
+    InvalidState,
+    /// No entropy source is available, so TCP cannot be used (initial sequence numbers and ports
+    /// would be guessable).
+    NoEntropy,
 }
