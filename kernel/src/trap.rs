@@ -23,6 +23,12 @@ exception_vectors:
     ventry \k
     .endr
 exception_entry:
+    // Every exception that lands here is fatal. Leave the faulting stack (it may be a stack that just
+    // overflowed into its guard page, where pushing anything would fault again) for a dedicated one.
+    mov     x1, sp
+    adrp    x2, exc_stack_top
+    add     x2, x2, :lo12:exc_stack_top
+    mov     sp, x2
     bl      exception_handler
 1:  wfe
     b       1b
@@ -105,6 +111,11 @@ irq_entry:
     ldp     x0, x1, [sp, #0]
     add     sp, sp, #192
     eret
+
+    .section .bss.exc_stack, "aw", @nobits
+    .balign 16
+    .skip   16384
+exc_stack_top:
 "#
 );
 
@@ -121,7 +132,7 @@ pub fn init() {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn exception_handler(kind: u64) -> ! {
+extern "C" fn exception_handler(kind: u64, fault_sp: u64) -> ! {
     let (esr, elr, far): (u64, u64, u64);
     // SAFETY: reading system registers has no side effects.
     unsafe {
@@ -139,8 +150,40 @@ extern "C" fn exception_handler(kind: u64) -> ! {
         elr,
         far
     );
+    report_stack_overflow(esr, far, fault_sp);
     backtrace();
     crate::semihosting::exit(2)
+}
+
+/// Names a kernel stack overflow: a translation fault (data abort at EL1, DFSC 0b0001xx) on the guard
+/// page of a thread stack or of the boot stack, hit either by the access itself or via the stack pointer.
+fn report_stack_overflow(esr: u64, far: u64, sp: u64) {
+    let is_el1_data_abort = esr >> 26 == 0x25;
+    let is_translation_fault = (esr & 0x3c) == 0x4;
+    if !is_el1_data_abort || !is_translation_fault {
+        return;
+    }
+    let hit = |a: u64| crate::mm::kstack::guard_slot(a as usize).is_some();
+    if hit(far) || hit(sp) {
+        let named = crate::sched::with_current_ident(|id, name| {
+            crate::println!(
+                "*** kernel stack overflow in thread {id} '{name}' (sp={sp:#x}, fault at {far:#x})"
+            );
+        });
+        if !named {
+            crate::println!(
+                "*** kernel stack overflow in an unknown thread (scheduler busy) (sp={sp:#x}, fault at {far:#x})"
+            );
+        }
+    } else {
+        let bg = crate::mm::mmu::boot_guard() as u64;
+        let in_boot = |a: u64| (bg..bg + crate::mm::PAGE as u64).contains(&a);
+        if in_boot(far) || in_boot(sp) {
+            crate::println!(
+                "*** kernel stack overflow in the boot stack (kmain) (sp={sp:#x}, fault at {far:#x})"
+            );
+        }
+    }
 }
 
 unsafe extern "C" {

@@ -47,6 +47,23 @@ pub fn init(first_free: usize) {
     })
 }
 
+/// Takes n frames starting at addr out of circulation (they must all be free). For fixed regions
+/// such as the kernel stack arena.
+pub fn reserve(addr: usize, n: usize) {
+    with_frames(|f| {
+        let first = (addr - RAM_BASE) / PAGE;
+        for i in first..first + n {
+            assert!(
+                !f.is_used(i),
+                "reserved frame {:#x} is already in use",
+                RAM_BASE + i * PAGE
+            );
+            f.set(i, true);
+        }
+        f.free -= n;
+    })
+}
+
 pub fn free_count() -> usize {
     with_frames(|f| f.free)
 }
