@@ -57,6 +57,7 @@ pub(crate) const TABLE: &[(&str, CmdFn)] = &[
     ("halt", power),
     ("source", source),
     (".", source),
+    ("usertest", usertest),
     ("sh", sh_cmd),
     ("bash", sh_cmd),
     ("fsh", sh_cmd),
@@ -149,6 +150,25 @@ fn stub(_sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32
     };
     io.error(&argv[0], why);
     127
+}
+
+fn usertest(_sh: &mut Shell, host: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 {
+    let name = argv.get(1).map(String::as_str).unwrap_or("hello");
+    match host.spawn_demo(name) {
+        Some(pid) => {
+            io.line(&format!(
+                "started user process '{name}' (pid {pid}); output goes to the serial console"
+            ));
+            0
+        }
+        None => {
+            io.error(
+                "usertest",
+                "usage: usertest hello|badread|badwrite (EL0 demo programs)",
+            );
+            1
+        }
+    }
 }
 
 fn true_(_s: &mut Shell, _h: &mut dyn Host, _a: &[String], _io: &mut Io) -> i32 {

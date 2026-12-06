@@ -22,6 +22,16 @@ fn put(b: u8) {
     unsafe { UART0.write_volatile(b as u32) };
 }
 
+/// Writes raw bytes (user program output) to the UART.
+pub fn write_bytes(b: &[u8]) {
+    for &c in b {
+        if c == b'\n' {
+            put(b'\r');
+        }
+        put(c);
+    }
+}
+
 pub fn _print(args: fmt::Arguments) {
     let _ = Uart.write_fmt(args);
 }

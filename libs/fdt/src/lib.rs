@@ -191,7 +191,7 @@ mod tests {
             st.extend(BEGIN_NODE.to_be_bytes());
             st.extend(name.as_bytes());
             st.push(0);
-            while st.len() % 4 != 0 {
+            while !st.len().is_multiple_of(4) {
                 st.push(0);
             }
         };
@@ -200,7 +200,7 @@ mod tests {
             st.extend((v.len() as u32).to_be_bytes());
             st.extend(nameoff.to_be_bytes());
             st.extend(v);
-            while st.len() % 4 != 0 {
+            while !st.len().is_multiple_of(4) {
                 st.push(0);
             }
         };
