@@ -92,6 +92,7 @@ dependencies = [
  "linked_list_allocator",
  "net",
  "psinfo",
+ "sandbox",
  "spawnargs",
  "spin",
 ]
@@ -136,6 +137,10 @@ version = "0.1.0"
 
 [[package]]
 name = "psinfo"
+version = "0.1.0"
+
+[[package]]
+name = "sandbox"
 version = "0.1.0"
 
 [[package]]

@@ -1,0 +1,140 @@
+//! Spawn policy of the kernel: process classes, the system-program list and the limits that keep an
+//! unprivileged spawn bomb from using up the machine (SANDBOXING.md, M23.2 to M23.4, first steps).
+//!
+//! Pure logic: the kernel passes in what it counted, this crate decides. The rules:
+//! - every process has a [Class]; kernel-started processes are `System`;
+//! - the programs in [SYSTEM_PROGRAMS] can be started only by a `System` process and are then `System`
+//!   themselves; any other program started by a `System` process becomes a `Session` process (the
+//!   root of a new *job*); a process of a lower class can only start processes of its own class;
+//! - the uid is inherited unchanged (nothing in this step can change it);
+//! - an unprivileged process may be at most [MAX_SPAWN_DEPTH] spawns below a system process, its job
+//!   (the process it descends from that a system process started, with all its descendants) may hold
+//!   at most [MAX_JOB_PROCS] live processes, and unprivileged spawns stop [SYSTEM_RESERVE] slots
+//!   before the global process limit so system services can always still start.
+#![no_std]
+#![forbid(unsafe_code)]
+
+/// Privilege order: a class can only start processes of its own or a lower class.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Class {
+    Helper = 0,
+    App = 1,
+    Session = 2,
+    System = 3,
+}
+
+impl Class {
+    /// The number the system call ABI uses for this class.
+    pub fn as_u64(self) -> u64 {
+        self as u64
+    }
+
+    /// Inverse of [Class::as_u64]; `None` for a number that is no class.
+    pub fn from_u64(n: u64) -> Option<Class> {
+        match n {
+            0 => Some(Class::Helper),
+            1 => Some(Class::App),
+            2 => Some(Class::Session),
+            3 => Some(Class::System),
+            _ => None,
+        }
+    }
+}
+
+/// Programs only a system process may start (the trusted computing base of the login path).
+pub const SYSTEM_PROGRAMS: &[&str] = &["authd", "vfsd", "init", "installer", "login"];
+/// Live processes one job may hold, including its root.
+pub const MAX_JOB_PROCS: usize = 32;
+/// Spawns an unprivileged process may be below the system process that started its job.
+pub const MAX_SPAWN_DEPTH: u8 = 4;
+/// Process slots that unprivileged spawns can never take.
+pub const SYSTEM_RESERVE: usize = 16;
+
+/// True if only system processes may start `program` (exact name match, no normalisation).
+pub fn is_system_program(program: &str) -> bool {
+    SYSTEM_PROGRAMS.contains(&program)
+}
+
+/// What the kernel records per process.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Identity {
+    pub class: Class,
+    pub uid: u32,
+    /// 0 for system processes, parent depth + 1 below.
+    pub depth: u8,
+}
+
+impl Identity {
+    /// The identity of every process the kernel itself starts.
+    pub const KERNEL: Identity = Identity {
+        class: Class::System,
+        uid: 0,
+        depth: 0,
+    };
+}
+
+/// What the kernel counted at the moment of the spawn, under its scheduler lock.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Load {
+    /// Live processes and threads in the whole system.
+    pub total: usize,
+    /// The global limit on them.
+    pub max_total: usize,
+    /// Live processes in the parent's job (ignored when the parent is a system process).
+    pub job_live: usize,
+}
+
+/// Why a spawn is refused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Deny {
+    /// The program is a system program and the parent is not a system process.
+    SystemProgram = 0,
+    /// The child would be deeper than [MAX_SPAWN_DEPTH].
+    Depth = 1,
+    /// The parent's job already holds [MAX_JOB_PROCS] processes.
+    JobFull = 2,
+    /// Only the system reserve of process slots is left.
+    Reserve = 3,
+}
+
+impl core::fmt::Display for Deny {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Deny::SystemProgram => "system program",
+            Deny::Depth => "spawn depth limit",
+            Deny::JobFull => "job process limit",
+            Deny::Reserve => "system reserve",
+        })
+    }
+}
+
+/// Decides whether `parent` may start `program` and with which identity. Checks run in the order of
+/// [Deny]'s variants, so the reason reported is the most specific policy violation.
+pub fn spawn_check(parent: &Identity, program: &str, load: &Load) -> Result<Identity, Deny> {
+    if is_system_program(program) {
+        if parent.class != Class::System {
+            return Err(Deny::SystemProgram);
+        }
+        return Ok(Identity {
+            class: Class::System,
+            uid: parent.uid,
+            depth: 0,
+        });
+    }
+    let class = parent.class.min(Class::Session);
+    let depth = parent.depth.saturating_add(1);
+    if depth > MAX_SPAWN_DEPTH {
+        return Err(Deny::Depth);
+    }
+    if parent.class != Class::System && load.job_live >= MAX_JOB_PROCS {
+        return Err(Deny::JobFull);
+    }
+    if load.total >= load.max_total.saturating_sub(SYSTEM_RESERVE) {
+        return Err(Deny::Reserve);
+    }
+    Ok(Identity {
+        class,
+        uid: parent.uid,
+        depth,
+    })
+}
