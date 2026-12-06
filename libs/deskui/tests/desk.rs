@@ -267,7 +267,7 @@ fn small_screens_keep_every_window_on_screen() {
 fn about_window_is_tall_enough_for_all_its_text() {
     let d = Desk::new(1280, 800, 1, VER);
     let a = win(&d, Kind::About);
-    let (rows, need) = deskui::scene::about_layout(d.fonts(), a.w);
+    let (rows, need) = deskui::scene::about_layout(d.fonts(), 1, a.w);
     assert!(rows >= 4);
     assert!(a.h >= need, "window {} px high, text needs {need}", a.h);
     // and the window is not absurdly taller than its text

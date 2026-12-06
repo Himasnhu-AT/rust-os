@@ -47,8 +47,10 @@ Working and tested:
 - **Users:** `authd` (Argon2id verified against RFC 9106 vectors), lockout, `login`, `sh`, uid/gid permission checks.
 - **Storage:** `ffs` (checksummed, journaled, fsck-checked; crash-tested at every write) and a virtio-blk driver, as libraries; not yet mounted by `vfsd`.
 - **Network:** virtio-net, ARP, IPv4, ICMP, UDP, DHCP, DNS (host-tested, boot-tested against QEMU user networking). No TCP or sockets yet.
-- **GUI:** the compositor and widget toolkit exist as host-tested libraries and render a checksummed scene headlessly; the on-screen desktop (`libs/deskui`, host-tested, with anti-aliased fonts) still runs
-  the older in-kernel Terminal. The compositor and the desktop are not connected yet.
+- **GUI:** the compositor and widget toolkit exist as host-tested libraries and render a checksummed scene headlessly. The on-screen desktop (`libs/deskui`, host-tested, anti-aliased fonts, native 2x rendering)
+  boots to a graphical login (development accounts below, Argon2id, lockout, Shut down / Restart), then shows the session user in the top bar with a clock (RTC), power (QEMU: AC only), network and
+  volume (no audio device: shown as such) tray, quick settings, minimise to the dock, Alt-Tab, and lock / log out. The Terminal runs `fsh` as the signed-in user with real permission checks.
+  Limits: that shell is the in-kernel one, not the EL0 `sh`; the compositor and the desktop are not connected; no audio driver, no battery on QEMU, no password change; power buttons use PSCI and are untested.
 
 Not done (see the roadmap for the plan): persistent root filesystem, TCP/sockets/TLS, SMP, graphical session on the new compositor and apps, memory
 quotas, KASLR/PAC/BTI, CI matrix with fuzzing and Miri. Known weak spot: the kernel scheduler is a single-CPU round-robin without priorities.

@@ -129,6 +129,42 @@ pub const GROUPS: [DevGroup; 4] = [
     },
 ];
 
+/// /etc/passwd of the default accounts.
+pub fn passwd_text() -> String {
+    let mut passwd = String::new();
+    for u in &USERS {
+        passwd += &format!(
+            "{}:x:{}:{}:{}:{}:{}\n",
+            u.name, u.uid, u.gid, u.comment, u.home, u.shell
+        );
+    }
+    passwd
+}
+
+/// /etc/group of the default groups.
+pub fn group_text() -> String {
+    let mut group = String::new();
+    for g in &GROUPS {
+        group += &format!("{}:x:{}:{}\n", g.name, g.gid, g.members.join(","));
+    }
+    group
+}
+
+/// /etc/shadow of the default accounts with the passwords of the table above hashed with
+/// [`DEV_PARAMS`] and the fixed development salts, computed ahead of time so the desktop does not
+/// spend three Argon2id runs at boot. The test `the_precomputed_shadow_matches_the_table` hashes
+/// again and compares, so this cannot drift from `USERS` or `DEV_PARAMS`.
+pub const SHADOW: &str = "root:$argon2id$v=19$m=4096,t=2,p=1$ZmVycml0ZS1kZXYtcm9vdA$xy9mEUZjH6/EofuoofDi6MhnO0SMTk3gkUYnZgKqWQM
+alice:$argon2id$v=19$m=4096,t=2,p=1$ZmVycml0ZS1kZXYtYWxpYw$Dhi1FaeZfweGx+Ll6PK6Lr0NT1ha4cg+r7vAYFE8JkE
+bob:$argon2id$v=19$m=4096,t=2,p=1$ZmVycml0ZS1kZXYtYm9iXw$VfiFYc6PZcjzdIGbDqCfjxfU2R+mKpbh63n6Rl7ND1U
+authd:!
+";
+
+/// The default accounts as a user database, from the precomputed [`SHADOW`] (no hashing).
+pub fn dev_db() -> Result<UserDb, ParseError> {
+    UserDb::parse(&passwd_text(), &group_text(), SHADOW)
+}
+
 /// The three files, as text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Files {
@@ -149,13 +185,9 @@ pub enum RenderError {
 pub fn render(
     mut hash: impl FnMut(&DevUser, &str) -> Result<PasswordHash, argon2::Error>,
 ) -> Result<Files, RenderError> {
-    let mut passwd = String::new();
+    let passwd = passwd_text();
     let mut shadow = String::new();
     for u in &USERS {
-        passwd += &format!(
-            "{}:x:{}:{}:{}:{}:{}\n",
-            u.name, u.uid, u.gid, u.comment, u.home, u.shell
-        );
         match u.password {
             Some(pw) => {
                 shadow += &format!(
@@ -167,10 +199,7 @@ pub fn render(
             None => shadow += &format!("{}:!\n", u.name),
         }
     }
-    let mut group = String::new();
-    for g in &GROUPS {
-        group += &format!("{}:x:{}:{}\n", g.name, g.gid, g.members.join(","));
-    }
+    let group = group_text();
     UserDb::parse(&passwd, &group, &shadow).map_err(RenderError::Invalid)?;
     Ok(Files {
         passwd,
@@ -262,6 +291,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_precomputed_shadow_matches_the_table() {
+        let mut mem = vec![ZERO_BLOCK; DEV_PARAMS.blocks()];
+        let f = render(|u, pw| PasswordHash::create(DEV_PARAMS, pw.as_bytes(), &u.salt, &mut mem))
+            .unwrap();
+        assert_eq!(f.shadow, SHADOW);
+        assert_eq!(f.passwd, passwd_text());
+        assert_eq!(f.group, group_text());
+        let db = dev_db().unwrap();
+        assert_eq!(db.users().len(), USERS.len());
     }
 
     #[test]

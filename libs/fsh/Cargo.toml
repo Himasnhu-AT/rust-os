@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 vfs = { path = "../vfs", version = "0.1.0" }
+perm = { path = "../perm", version = "0.1.0" }
 
 [lints]
 workspace = true

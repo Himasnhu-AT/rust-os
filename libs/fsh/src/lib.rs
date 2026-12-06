@@ -181,9 +181,101 @@ impl Shell {
             sh.env.insert(k.into(), v.into());
         }
         sh.populate();
-        sh.aliases.insert("ll".into(), "ls -l".into());
-        sh.aliases.insert("la".into(), "ls -a".into());
+        sh.default_aliases();
         sh
+    }
+
+    fn default_aliases(&mut self) {
+        self.aliases.clear();
+        self.aliases.insert("ll".into(), "ls -l".into());
+        self.aliases.insert("la".into(), "ls -a".into());
+    }
+
+    /// Replaces the built-in /etc/passwd and /etc/group with the system's accounts and creates the
+    /// home directories (owned by their users). `shadow` is installed as /etc/shadow, mode 0600,
+    /// owned by `shadow_owner`. Done as the trusted kernel: call it before [`Shell::sign_in`].
+    pub fn install_accounts(
+        &mut self,
+        passwd: &str,
+        group: &str,
+        shadow: &str,
+        shadow_owner: (u32, u32),
+        homes: &[(String, u32, u32)],
+    ) -> Result<(), Errno> {
+        self.vfs.cred = None;
+        let v = &mut self.vfs;
+        for (path, text, mode) in [
+            ("/etc/passwd", passwd, 0o644),
+            ("/etc/group", group, 0o644),
+            ("/etc/shadow", shadow, 0o600),
+        ] {
+            v.write_file("/", path, text.as_bytes(), false)?;
+            v.chmod("/", path, mode)?;
+        }
+        v.chown(
+            "/",
+            "/etc/shadow",
+            Some(shadow_owner.0),
+            Some(shadow_owner.1),
+        )?;
+        for (home, uid, gid) in homes {
+            v.mkdir_p("/", home, 0o755)?;
+            v.chown("/", home, Some(*uid), Some(*gid))?;
+            // a home is private: other users (also members of the same group) cannot list or enter it
+            v.chmod("/", home, 0o700)?;
+        }
+        Ok(())
+    }
+
+    /// Starts a session for a signed-in user: the shell acts with `cred` from now on (every file
+    /// operation is permission-checked as that user), starts in `home`, and has the user's
+    /// environment, a fresh history and the default aliases. Nothing of a previous session
+    /// (history, aliases, variables, working directory) is kept.
+    pub fn sign_in(&mut self, name: &str, cred: perm::Cred, home: &str) {
+        self.uid = cred.uid();
+        self.gid = cred.gid();
+        self.vfs.cred = Some(cred);
+        self.cwd = home.into();
+        self.history.clear();
+        self.status = 0;
+        self.clear = false;
+        self.exit = None;
+        self.default_aliases();
+        for (k, v) in [
+            ("HOME", home),
+            ("USER", name),
+            ("LOGNAME", name),
+            ("PWD", home),
+        ] {
+            self.env.insert(k.into(), v.into());
+        }
+        for k in self.env.keys().cloned().collect::<Vec<_>>() {
+            if !matches!(
+                k.as_str(),
+                "HOME"
+                    | "USER"
+                    | "LOGNAME"
+                    | "PWD"
+                    | "SHELL"
+                    | "PATH"
+                    | "HOSTNAME"
+                    | "TERM"
+                    | "COLUMNS"
+                    | "LANG"
+            ) {
+                self.env.remove(&k);
+            }
+        }
+    }
+
+    /// Ends the session: back to the trusted state (no credential) and root's defaults, so a
+    /// shell that is kept around cannot act as the user any more.
+    pub fn sign_out(&mut self) {
+        self.vfs.cred = None;
+        self.uid = 0;
+        self.gid = 0;
+        self.history.clear();
+        self.cwd = "/".into();
     }
 
     fn populate(&mut self) {

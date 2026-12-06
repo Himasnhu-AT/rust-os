@@ -401,6 +401,11 @@ static UI_BOLD: &[u8] = include_bytes!("../fonts/ui-13-semibold.fgf");
 static SMALL: &[u8] = include_bytes!("../fonts/ui-11.fgf");
 static DISPLAY: &[u8] = include_bytes!("../fonts/ui-24-semibold.fgf");
 static MONO: &[u8] = include_bytes!("../fonts/mono-13.fgf");
+static UI_2X: &[u8] = include_bytes!("../fonts/ui-26.fgf");
+static UI_BOLD_2X: &[u8] = include_bytes!("../fonts/ui-26-semibold.fgf");
+static SMALL_2X: &[u8] = include_bytes!("../fonts/ui-22.fgf");
+static DISPLAY_2X: &[u8] = include_bytes!("../fonts/ui-48-semibold.fgf");
+static MONO_2X: &[u8] = include_bytes!("../fonts/mono-26.fgf");
 
 impl Fonts {
     /// Opens the embedded fonts. They are compile-time constants checked by the host tests, so a
@@ -415,6 +420,30 @@ impl Fonts {
             small: open("small", SMALL),
             display: open("display", DISPLAY),
             mono: open("mono", MONO),
+        }
+    }
+
+    /// The same set baked at twice the pixel size for 2x screens (26/22/48 px sans, 26 px mono
+    /// with 16 px cells): text drawn with it is rasterised at native resolution, not enlarged.
+    pub fn builtin_2x() -> Fonts {
+        let open = |name: &str, d: &'static [u8]| {
+            Font::parse(d).unwrap_or_else(|e| panic!("built-in font {name} (2x): {e}"))
+        };
+        Fonts {
+            ui: open("ui", UI_2X),
+            ui_bold: open("ui-bold", UI_BOLD_2X),
+            small: open("small", SMALL_2X),
+            display: open("display", DISPLAY_2X),
+            mono: open("mono", MONO_2X),
+        }
+    }
+
+    /// The font set for an integer UI scale: 1 or 2. Any other scale has no baked fonts: `None`.
+    pub fn for_scale(scale: i32) -> Option<Fonts> {
+        match scale {
+            1 => Some(Fonts::builtin()),
+            2 => Some(Fonts::builtin_2x()),
+            _ => None,
         }
     }
 }

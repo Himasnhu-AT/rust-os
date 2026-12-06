@@ -1,5 +1,6 @@
 //! Display abstraction: virtio-gpu (resizable, preferred) or ramfb (fixed size fallback).
-//! The UI renders at a logical size and is pixel-doubled on large screens (scale 2).
+//! The UI is laid out in logical pixels and rendered at the device resolution: on large screens
+//! (scale 2) fonts and shapes are drawn natively at 2x, not enlarged.
 use crate::{fwcfg, gfx::Canvas, gpu::Gpu, mm::frame};
 
 pub const MAX_W: u32 = 3840;
@@ -98,39 +99,41 @@ impl Display {
         Some(self.logical())
     }
 
-    /// Copies the damaged rectangles of the canvas to the framebuffer (pixel-doubling when the scale
-    /// is 2) and tells the host to refresh their bounding box. Rectangles are clipped to the canvas.
+    /// Copies the damaged rectangles (in device pixels) of the canvas, which is exactly as large as
+    /// the screen, to the framebuffer and tells the host to refresh their bounding box. Rectangles
+    /// are clipped to the canvas. The desktop renders at the device resolution (2x screens get 2x
+    /// fonts and shapes), so this is a plain copy.
     pub fn present(&mut self, c: &Canvas, rects: &[deskui::Rect]) {
-        let (pw, lw, lh) = (self.w as usize, c.w as usize, c.h as usize);
-        let s = self.scale as usize;
-        let mut bounds: Option<(usize, usize, usize, usize)> = None; // x0, y0, x1, y1 in logical pixels
+        assert!(
+            c.w as u32 == self.w && c.h as u32 == self.h,
+            "canvas {}x{} does not match the {}x{} screen",
+            c.w,
+            c.h,
+            self.w,
+            self.h
+        );
+        let (pw, cw, ch) = (self.w as usize, c.w as usize, c.h as usize);
+        let mut bounds: Option<(usize, usize, usize, usize)> = None; // x0, y0, x1, y1
         for r in rects {
             let x0 = r.x.max(0) as usize;
             let y0 = r.y.max(0) as usize;
-            let x1 = ((r.x as i64 + r.w as i64).clamp(0, lw as i64)) as usize;
-            let y1 = ((r.y as i64 + r.h as i64).clamp(0, lh as i64)) as usize;
+            let x1 = ((r.x as i64 + r.w as i64).clamp(0, cw as i64)) as usize;
+            let y1 = ((r.y as i64 + r.h as i64).clamp(0, ch as i64)) as usize;
             if x0 >= x1 || y0 >= y1 {
                 continue;
             }
             for y in y0..y1 {
-                let src = &c.px[y * lw + x0..y * lw + x1];
-                for dy in 0..s {
-                    let row = (y * s + dy) * pw + x0 * s;
-                    // SAFETY: fb has MAX_W*MAX_H pixels and the canvas is at most (w/scale) x (h/scale)
-                    // logical pixels, so every row written here (row + (x1 - x0) * s <= (y*s+dy+1)*pw)
-                    // lies inside the physical w*h area.
-                    unsafe {
-                        let dst = self.fb.add(row);
-                        if s == 1 {
-                            core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
-                        } else {
-                            for (i, p) in src.iter().enumerate() {
-                                for k in 0..s {
-                                    dst.add(i * s + k).write(*p);
-                                }
-                            }
-                        }
-                    }
+                let src = &c.px[y * cw + x0..y * cw + x1];
+                // SAFETY: fb has MAX_W*MAX_H pixels; the canvas equals the screen (asserted above,
+                // w <= MAX_W and h <= MAX_H), so the row written here, y*pw + x0 .. y*pw + x1,
+                // lies inside the w*h pixels the screen uses, and src does not overlap the
+                // framebuffer (it is a separate heap allocation).
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        src.as_ptr(),
+                        self.fb.add(y * pw + x0),
+                        src.len(),
+                    );
                 }
             }
             bounds = Some(match bounds {
@@ -140,10 +143,10 @@ impl Display {
         }
         if let (Some((x0, y0, x1, y1)), Backend::Gpu(g)) = (bounds, &mut self.backend) {
             g.flush_rect(
-                (x0 * s) as u32,
-                (y0 * s) as u32,
-                ((x1 - x0) * s) as u32,
-                ((y1 - y0) * s) as u32,
+                x0 as u32,
+                y0 as u32,
+                (x1 - x0) as u32,
+                (y1 - y0) as u32,
                 self.w,
             );
         }
