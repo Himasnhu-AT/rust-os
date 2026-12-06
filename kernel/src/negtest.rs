@@ -32,6 +32,8 @@ pub fn run() {
         crate::println!("negtest: allocating more than the heap holds...");
         let v: alloc::vec::Vec<u8> =
             alloc::vec::Vec::with_capacity(crate::mm::HEAP_FRAMES * crate::mm::PAGE + 1);
+        // black_box: the optimiser may otherwise drop an allocation whose contents are never used
+        let v = core::hint::black_box(v);
         crate::println!("negtest: heap exhaustion NOT DETECTED ({})", v.capacity());
     }
 }

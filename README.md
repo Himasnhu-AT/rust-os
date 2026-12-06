@@ -17,4 +17,4 @@ click the dock to open apps, type in the Terminal
 (try `help`, `mem`, `uptime`, `shutdown`). Ctrl-Alt-G releases the mouse if QEMU grabs it.
 
 ## Status
-M0 foundations, M1 boot, M2 memory (W^X MMU, frame allocator, heap), M3 traps/GICv3/timer done; an EL0 shell (`userland/sh`, logic in `libs/ush`) runs scripts with built-in utilities over the file service (boot-tested); the Terminal runs `fsh`, a Rust shell with 180+ Linux-style commands (pipes, redirects, globs, `$(..)`, tab completion, history) over an in-memory filesystem (`libs/vfs`, `libs/fsh`, host-tested); visual desktop on virtio-gpu (ramfb fallback) + virtio-input.
+M0 foundations, M1 boot, M2 memory (higher-half kernel in TTBR1 with W^X and no identity map, frame allocator, heap), M3 traps/GICv3/timer done; an EL0 shell (`userland/sh`, logic in `libs/ush`) runs scripts with built-in utilities over the file service (boot-tested); the Terminal runs `fsh`, a Rust shell with 180+ Linux-style commands (pipes, redirects, globs, `$(..)`, tab completion, history) over an in-memory filesystem (`libs/vfs`, `libs/fsh`, host-tested); visual desktop on virtio-gpu (ramfb fallback) + virtio-input.

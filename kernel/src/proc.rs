@@ -76,7 +76,9 @@ user_hello_end:
     .global user_badread_start
     .global user_badread_end
 user_badread_start:
-    movz    x1, #0x4000, lsl #16
+    movz    x1, #0x4008, lsl #16        // kernel text at its higher-half address 0xffffff8040080000
+    movk    x1, #0xff80, lsl #32
+    movk    x1, #0xffff, lsl #48
     ldr     x0, [x1]
     mov     x8, #2
     svc     #0
@@ -157,7 +159,9 @@ fn sync_icache(space: &AddrSpace, va: usize, len: usize) {
     while a < va + len {
         if let Some((pa, _)) = space.translate(a) {
             // SAFETY: cache maintenance by address on a mapped frame; no architectural side effects.
-            unsafe { core::arch::asm!("dc cvau, {}", in(reg) pa, options(nostack)) };
+            unsafe {
+                core::arch::asm!("dc cvau, {}", in(reg) crate::mm::phys_to_virt(pa), options(nostack))
+            };
         }
         a += 64;
     }

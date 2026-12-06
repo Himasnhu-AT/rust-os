@@ -2,7 +2,7 @@
 //!
 //! Request validation, status mapping and the 4096-byte block adapter live in the host-tested
 //! `blkdev` crate; this file only moves requests across the virtqueue.
-use crate::mm::frame;
+use crate::mm::{frame, phys_to_virt, virt_to_phys};
 use crate::virtio::{self, Transport};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -63,8 +63,9 @@ impl BlockDev {
         if capacity_sectors == 0 {
             return Err(InitError::ZeroCapacity);
         }
-        let mem = frame::alloc_contig(3 + BOUNCE_PAGES).ok_or(InitError::NoMemory)?;
-        if !t.setup_queue(0, QN, mem) {
+        let mem_pa = frame::alloc_contig(3 + BOUNCE_PAGES).ok_or(InitError::NoMemory)?;
+        let mem = phys_to_virt(mem_pa);
+        if !t.setup_queue(0, QN, mem_pa) {
             return Err(InitError::Queue);
         }
         t.driver_ok();
@@ -110,7 +111,7 @@ impl BlockDev {
             (status as *mut u8).write_volatile(STATUS_PENDING);
             let desc = |i: usize, addr: usize, len: usize, flags: u16, next: u16| {
                 let d = (self.ring + i * 16) as *mut u8;
-                (d as *mut u64).write_volatile(addr as u64);
+                (d as *mut u64).write_volatile(virt_to_phys(addr) as u64); // the device wants a physical address
                 (d.add(8) as *mut u32).write_volatile(len as u32);
                 (d.add(12) as *mut u16).write_volatile(flags);
                 (d.add(14) as *mut u16).write_volatile(next);

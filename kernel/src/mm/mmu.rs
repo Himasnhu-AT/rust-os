@@ -1,54 +1,128 @@
-//! Identity-mapped page tables with W^X for the kernel image, then turns the MMU on.
-//! 0x0000_0000..0x4000_0000 = device memory (UART, fw_cfg, virtio-mmio), RAM above = normal WB.
-use super::{RAM_BASE, kstack};
+//! Higher-half kernel map: page tables, MMU enable and the boot-time audit.
+//!
+//! The kernel image is linked at KBASE + its physical address and all RAM and devices are reachable
+//! at KBASE + PA through TTBR1 (a linear map, W^X for the image, guard pages left unmapped). The
+//! layout logic, descriptor encoding and the W^X audit live in the host-tested `kvm` crate; this
+//! file only owns the static tables, the system registers and the early-boot sequence:
+//!
+//! 1. boot.rs starts at the physical load address with the MMU off and calls [boot_map], which
+//!    builds the TTBR1 tables and a temporary TTBR0 identity table (read + execute only, devices and
+//!    the RAM gigabyte) and loads MAIR/TCR/TTBR0/TTBR1.
+//! 2. boot.rs turns the MMU on, jumps to the higher-half address of the next instruction and moves
+//!    the stack pointer into the linear map.
+//! 3. [drop_identity] (first thing in kmain) installs the empty TTBR0 root. From then on the kernel
+//!    has no identity mapping and kernel threads have no user-half mapping at all.
+use super::{RAM_BASE, RAM_SIZE, kstack};
 use core::{arch::asm, cell::UnsafeCell};
+use kvm::{Layout, Table, TableMem};
 
 #[repr(C, align(4096))]
-struct Table(UnsafeCell<[u64; 512]>);
-// SAFETY: tables are only written during single-core early init.
-unsafe impl Sync for Table {}
-impl Table {
+struct Tbl(UnsafeCell<[u64; 512]>);
+// SAFETY: tables are written only during single-core early boot, and read-only afterwards.
+unsafe impl Sync for Tbl {}
+impl Tbl {
     const fn new() -> Self {
-        Table(UnsafeCell::new([0; 512]))
+        Tbl(UnsafeCell::new([0; 512]))
     }
     fn ptr(&self) -> *mut u64 {
         self.0.get() as *mut u64
     }
 }
 
-static L1: Table = Table::new();
-static L2: Table = Table::new();
-static L3: [Table; 4] = [Table::new(), Table::new(), Table::new(), Table::new()];
+static L1: Tbl = Tbl::new();
+static L2: Tbl = Tbl::new();
+/// 4 KiB-page tables for the kernel image window.
+static IMAGE: [Tbl; kvm::IMAGE_TABLES] = [const { Tbl::new() }; kvm::IMAGE_TABLES];
 /// 4 KiB-page tables for the kernel stack arena (guard pages stay unmapped, see mm::kstack).
-static ARENA_L3: [Table; kstack::L2_ENTRIES] = [const { Table::new() }; kstack::L2_ENTRIES];
+static ARENA_L3: [Tbl; kstack::L2_ENTRIES] = [const { Tbl::new() }; kstack::L2_ENTRIES];
+/// Temporary TTBR0 identity table, live only between enabling the MMU and [drop_identity].
+static BOOT_L1: Tbl = Tbl::new();
+/// All-zero TTBR0 root used by kernel threads: every low address faults.
+static EMPTY_L1: Tbl = Tbl::new();
 
-const BLOCK: u64 = 0b01;
-const TABLE: u64 = 0b11;
-const ATTR_NORMAL: u64 = 1 << 2; // MAIR index 1
-const AP_RO: u64 = 0b10 << 6;
-const SH_INNER: u64 = 3 << 8;
-const AF: u64 = 1 << 10;
-const PXN: u64 = 1 << 53;
-const UXN: u64 = 1 << 54;
-pub(super) const DESC_TABLE: u64 = TABLE;
-pub(super) const DESC_PAGE_ATTRS: u64 = TABLE | ATTR_NORMAL | SH_INNER | AF;
-pub(super) const DESC_PXN: u64 = PXN;
-pub(super) const DESC_UXN: u64 = UXN;
+// The tables the builder addresses by index must exist in the numbers it expects.
+const _: () = assert!(kstack::L2_ENTRIES == kstack::ARENA.l2_entries() as usize);
 
-/// Physical address of the kernel's level-1 table (the TTBR0 root used by kernel threads).
-pub fn kernel_root() -> usize {
-    L1.ptr() as usize
+fn table_ptr(t: Table) -> *mut u64 {
+    match t {
+        Table::L1 => L1.ptr(),
+        Table::L2 => L2.ptr(),
+        Table::Image(i) => IMAGE[i].ptr(),
+        Table::Arena(k) => ARENA_L3[k].ptr(),
+        Table::BootL1 => BOOT_L1.ptr(),
+    }
 }
 
-/// Level-1 entry `i` of the kernel table; user address spaces share entries 0 and 1 (devices + RAM).
-pub fn kernel_l1_entry(i: usize) -> u64 {
-    // SAFETY: the table is only written during early boot; afterwards it is read-only data.
-    unsafe { L1.ptr().add(i).read() }
+fn all_tables() -> impl Iterator<Item = Table> {
+    [Table::L1, Table::L2, Table::BootL1]
+        .into_iter()
+        .chain((0..kvm::IMAGE_TABLES).map(Table::Image))
+        .chain((0..kstack::L2_ENTRIES).map(Table::Arena))
 }
 
-/// Installs a new TTBR0 root and flushes the TLB.
+/// The static tables as the builder sees them before the MMU is on: each table's address is its
+/// physical address, because the early code runs at the physical load address.
+struct BootTables;
+impl TableMem for BootTables {
+    fn pa(&self, t: Table) -> u64 {
+        table_ptr(t) as u64
+    }
+    fn write(&mut self, t: Table, idx: usize, v: u64) {
+        // SAFETY: BootTables exists only in boot_map (single core, MMU off, nothing else touching the
+        // tables); idx < 512 by the builder's construction, so the write is inside the table.
+        unsafe { table_ptr(t).add(idx).write(v) };
+    }
+    fn read(&self, table_pa: u64, idx: usize) -> Option<u64> {
+        all_tables()
+            .find(|&t| self.pa(t) == table_pa)
+            // SAFETY: idx < 512 and the table is one of our statics.
+            .map(|t| unsafe { table_ptr(t).add(idx).read() })
+    }
+}
+
+/// The static tables after the higher-half switch: addresses of statics are kernel virtual
+/// addresses, so a table's physical address is its virtual address minus KBASE. Read only.
+struct LiveTables;
+impl TableMem for LiveTables {
+    fn pa(&self, t: Table) -> u64 {
+        match kvm::virt_to_phys(table_ptr(t) as u64) {
+            Ok(pa) => pa,
+            Err(e) => panic!("page table {t:?} is not in the kernel half: {e:?}"),
+        }
+    }
+    fn write(&mut self, t: Table, _idx: usize, _v: u64) {
+        panic!("write to live page table {t:?}: the kernel tables are read-only after boot");
+    }
+    fn read(&self, table_pa: u64, idx: usize) -> Option<u64> {
+        all_tables()
+            .find(|&t| self.pa(t) == table_pa)
+            // SAFETY: idx < 512 and the table is one of our statics, immutable after boot.
+            .map(|t| unsafe { table_ptr(t).add(idx).read() })
+    }
+}
+
+pub(super) const DESC_TABLE: u64 = 0b11;
+pub(super) const DESC_PAGE_ATTRS: u64 = DESC_TABLE | (1 << 2) | (3 << 8) | (1 << 10);
+pub(super) const DESC_PXN: u64 = 1 << 53;
+pub(super) const DESC_UXN: u64 = 1 << 54;
+
+unsafe extern "C" {
+    static __text_start: u8;
+    static __text_end: u8;
+    static __rodata_start: u8;
+    static __rodata_end: u8;
+    static __kernel_end: u8;
+    static __boot_guard: u8;
+}
+
+/// Physical address of the all-zero TTBR0 root used by kernel threads.
+pub fn empty_root() -> usize {
+    super::virt_to_phys(EMPTY_L1.ptr() as usize)
+}
+
+/// Installs a new TTBR0 root (a physical address) and flushes the TLB.
 pub fn switch_root(root: usize) {
-    // SAFETY: root is a valid level-1 table that maps the kernel identically (so this code keeps running).
+    // SAFETY: root is a valid level-1 table; the kernel itself runs from TTBR1, which this does not touch.
     unsafe {
         asm!(
             "msr ttbr0_el1, {r}",
@@ -62,34 +136,31 @@ pub fn switch_root(root: usize) {
     };
 }
 
-unsafe extern "C" {
-    static __text_start: u8;
-    static __text_end: u8;
-    static __rodata_start: u8;
-    static __rodata_end: u8;
-    static __kernel_end: u8;
-    static __boot_guard: u8;
-}
-
-/// Address of the unmapped guard page below the boot stack.
+/// Kernel virtual address of the unmapped guard page below the boot stack.
 pub fn boot_guard() -> usize {
     (&raw const __boot_guard) as usize
 }
 
 /// True when a kernel (EL1) read of va translates; probes the live page tables with AT.
 pub fn is_mapped(va: usize) -> bool {
+    at_probe(va, false)
+}
+
+/// True when a kernel (EL1) write to va would translate (mapped and writable).
+pub fn is_writable(va: usize) -> bool {
+    at_probe(va, true)
+}
+
+fn at_probe(va: usize, write: bool) -> bool {
     let par: u64;
     // SAFETY: AT only performs a translation and reports the result in PAR_EL1; it never faults.
     unsafe {
-        asm!(
-            "at s1e1r, {va}",
-            "isb",
-            "mrs {par}, par_el1",
-            va = in(reg) va as u64,
-            par = out(reg) par,
-            options(nostack)
-        )
-    };
+        if write {
+            asm!("at s1e1w, {va}", "isb", "mrs {par}, par_el1", va = in(reg) va as u64, par = out(reg) par, options(nostack));
+        } else {
+            asm!("at s1e1r, {va}", "isb", "mrs {par}, par_el1", va = in(reg) va as u64, par = out(reg) par, options(nostack));
+        }
+    }
     par & 1 == 0 // PAR_EL1.F = 1 means the translation aborted
 }
 
@@ -99,92 +170,144 @@ pub fn rodata_start() -> usize {
     (&raw const __rodata_start) as usize
 }
 
-fn sym(p: *const u8) -> u64 {
-    p as u64
+/// The kernel layout as physical addresses. `delta` is what the linker symbols are above their
+/// physical address: 0 while the early boot code runs at the physical load address (adrp yields
+/// physical addresses there), KBASE once running in the higher half.
+fn image_layout(delta: u64) -> Layout {
+    let pa = |p: *const u8| p as u64 - delta;
+    Layout {
+        ram_base: RAM_BASE as u64,
+        ram_size: RAM_SIZE as u64,
+        text: (pa(&raw const __text_start), pa(&raw const __text_end)),
+        rodata: (pa(&raw const __rodata_start), pa(&raw const __rodata_end)),
+        kernel_end: pa(&raw const __kernel_end),
+        boot_guard: pa(&raw const __boot_guard),
+        arena: kstack::ARENA,
+    }
 }
 
-#[allow(clippy::needless_range_loop)]
-pub fn init() {
-    let (ts, te) = (sym(&raw const __text_start), sym(&raw const __text_end));
-    let (rs, re) = (sym(&raw const __rodata_start), sym(&raw const __rodata_end));
-    let ke = sym(&raw const __kernel_end);
-    const BASE: u64 = super::RAM_BASE as u64;
-    assert!(
-        ke <= BASE + 8 * 1024 * 1024,
-        "kernel image larger than 8 MiB"
-    );
+/// Reports a fatal early-boot error on the physical UART and stops QEMU. The MMU is off and the
+/// image is not relocated, so this must not format (no fmt vtables) or panic.
+fn early_fail(msg: &str) -> ! {
+    const UART_PA: *mut u32 = 0x0900_0000 as *mut u32;
+    for b in msg.bytes() {
+        // SAFETY: the PL011 data register on the QEMU virt machine; the MMU is still off.
+        unsafe { UART_PA.write_volatile(b as u32) };
+    }
+    crate::semihosting::exit(1)
+}
 
-    // SAFETY: single-core early boot, tables are private statics, MMU still off.
+/// Builds the kernel tables and loads the translation registers. Called from boot.rs at the
+/// physical load address with the MMU off (stack = boot stack, bss cleared); it must not panic, and
+/// it contains no absolute addresses of its own, which is why it only uses pc-relative code.
+#[unsafe(no_mangle)]
+extern "C" fn boot_map() {
+    let layout = image_layout(0);
+    let mut mem = BootTables;
+    if kvm::build_kernel_map(&layout, &mut mem).is_err() {
+        early_fail("boot: invalid kernel memory layout (kvm::build_kernel_map)\n");
+    }
+    if kvm::build_boot_identity(&layout, &mut mem).is_err() {
+        early_fail("boot: invalid boot identity map (kvm::build_boot_identity)\n");
+    }
+    let mair: u64 = 0x04 | (0xff << 8); // idx0 Device-nGnRE, idx1 Normal WB
+    let mmfr0: u64;
+    // SAFETY: reading an ID register has no side effects.
+    unsafe { asm!("mrs {}, id_aa64mmfr0_el1", out(reg) mmfr0, options(nomem, nostack)) };
+    // 4 KiB granule, 39-bit address spaces on both halves (T0SZ = T1SZ = 25), inner-shareable
+    // write-back cacheable walks; TG1 encodes 4 KiB as 0b10. EPD0/EPD1 clear: both halves walk.
+    let half = 25 | (1 << 8) | (1 << 10) | (3 << 12);
+    let tcr: u64 = half
+        | (25 << 16)
+        | (1 << 24)
+        | (1 << 26)
+        | (3 << 28)
+        | (0b10 << 30)
+        | ((mmfr0 & 0xf) << 32);
+    // SAFETY: with the MMU off these writes only configure the translation regime; the tables they
+    // point to were fully built above and are never modified again.
     unsafe {
-        // 0..1GiB: device nGnRE (MAIR index 0), never executable.
-        L1.ptr().write(BLOCK | AF | PXN | UXN);
-        L1.ptr().add(1).write(L2.ptr() as u64 | TABLE);
-        for b in 0..4 {
-            L2.ptr().add(b).write(L3[b].ptr() as u64 | TABLE);
-            for j in 0..512 {
-                let pa = BASE + ((b * 512 + j) as u64) * 4096;
-                if pa as usize == boot_guard() {
-                    continue; // left invalid: a boot stack overflow faults here
-                }
-                let perm = if (ts..te).contains(&pa) {
-                    AP_RO | UXN // kernel text: read + execute
-                } else if (rs..re).contains(&pa) {
-                    AP_RO | PXN | UXN // rodata: read only
-                } else {
-                    PXN | UXN // data/bss/stack/heap: read + write, never execute
-                };
-                L3[b]
-                    .ptr()
-                    .add(j)
-                    .write(pa | TABLE | ATTR_NORMAL | SH_INNER | AF | perm);
-            }
-        }
-        let arena_first = (kstack::ARENA_BASE - RAM_BASE) / (2 * 1024 * 1024);
-        for (k, t) in ARENA_L3.iter().enumerate() {
-            L2.ptr().add(arena_first + k).write(t.ptr() as u64 | TABLE);
-            for j in 0..512 {
-                let pa = kstack::ARENA_BASE + (k * 512 + j) * 4096;
-                if kstack::is_guard(pa) {
-                    continue; // left invalid: a stack overflow faults here
-                }
-                t.ptr()
-                    .add(j)
-                    .write(pa as u64 | TABLE | ATTR_NORMAL | SH_INNER | AF | PXN | UXN);
-            }
-        }
-        for i in 4..512 {
-            if kstack::in_arena_window(RAM_BASE + i * 2 * 1024 * 1024) {
-                continue;
-            }
-            let pa = BASE + (i as u64) * 2 * 1024 * 1024;
-            L2.ptr()
-                .add(i)
-                .write(pa | BLOCK | ATTR_NORMAL | SH_INNER | AF | PXN | UXN);
-        }
-
-        let mair: u64 = 0x04 | (0xff << 8); // idx0 Device-nGnRE, idx1 Normal WB
-        let mmfr0: u64;
-        asm!("mrs {}, id_aa64mmfr0_el1", out(reg) mmfr0, options(nomem, nostack));
-        let tcr: u64 = 25 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 23) | ((mmfr0 & 0xf) << 32);
         asm!(
             "msr mair_el1, {mair}",
             "msr tcr_el1, {tcr}",
-            "msr ttbr0_el1, {ttbr}",
+            "msr ttbr0_el1, {ttbr0}",
+            "msr ttbr1_el1, {ttbr1}",
             "isb",
-            "tlbi vmalle1",
-            "dsb nsh",
-            "isb",
-            "mrs {t}, sctlr_el1",
-            "orr {t}, {t}, #(1 << 0)",  // M: MMU
-            "orr {t}, {t}, #(1 << 2)",  // C: data cache
-            "orr {t}, {t}, #(1 << 12)", // I: instruction cache
-            "orr {t}, {t}, #(1 << 19)", // WXN: writable implies never-executable
-            "bic {t}, {t}, #(1 << 1)",  // A: no alignment trap
-            "msr sctlr_el1, {t}",
-            "isb",
-            mair = in(reg) mair, tcr = in(reg) tcr, ttbr = in(reg) L1.ptr() as u64,
-            t = out(reg) _,
+            mair = in(reg) mair,
+            tcr = in(reg) tcr,
+            ttbr0 = in(reg) BootTables.pa(Table::BootL1),
+            ttbr1 = in(reg) BootTables.pa(Table::L1),
             options(nostack)
+        )
+    };
+}
+
+/// Drops the temporary identity mapping: TTBR0 becomes the empty root. Must be the first thing the
+/// higher-half kernel does; after it, any access below KBASE faults.
+pub fn drop_identity() {
+    switch_root(empty_root());
+}
+
+/// Audits the live tables against the layout: exact permissions on every page, W^X, guard pages
+/// unmapped, linear VA = KBASE + PA, nothing mapped beyond RAM. Panics with the violation otherwise.
+pub fn audit() -> kvm::AuditReport {
+    let layout = image_layout(kvm::KBASE);
+    match kvm::audit_kernel_map(&layout, &LiveTables, LiveTables.pa(Table::L1)) {
+        Ok(r) => r,
+        Err(e) => panic!("kernel page-table audit failed: {e:?}"),
+    }
+}
+
+/// Boot-time checks of the higher-half switch (the page-table audit is the bulk of it).
+pub fn selftest() {
+    let r = audit();
+    if let Err(e) = kvm::audit_boot_identity(&LiveTables, LiveTables.pa(Table::BootL1)) {
+        panic!("boot identity table audit failed: {e:?}");
+    }
+    let ttbr0: u64;
+    // SAFETY: reading a system register has no side effects.
+    unsafe { asm!("mrs {}, ttbr0_el1", out(reg) ttbr0, options(nomem, nostack)) };
+    assert_eq!(
+        ttbr0 as usize,
+        empty_root(),
+        "TTBR0 is not the empty root: the identity map is still installed"
+    );
+    // the identity (physical) aliases of the kernel, the heap and the UART are gone
+    let text_va = (&raw const __text_start) as usize;
+    let text_pa = super::virt_to_phys(text_va);
+    for pa in [text_pa, RAM_BASE, super::kernel_end_phys(), 0x0900_0000] {
+        assert!(!is_mapped(pa), "identity alias of {pa:#x} is still mapped");
+    }
+    // the same bytes are reachable (read-only for text) at the higher-half address
+    assert!(
+        is_mapped(text_va),
+        "kernel text is not mapped at its higher-half address"
+    );
+    assert!(!is_writable(text_va), "kernel text is writable");
+    let ro = (&raw const __rodata_start) as usize;
+    assert!(is_mapped(ro) && !is_writable(ro), "rodata is not read-only");
+    let heap_probe = alloc::boxed::Box::new(0u64);
+    assert!(
+        is_writable(&*heap_probe as *const u64 as usize),
+        "heap is not writable"
+    );
+    assert!(
+        is_writable(super::phys_to_virt(super::kernel_end_phys())),
+        "linear map of RAM is not writable"
+    );
+    // a fresh user address space shares nothing of the kernel (entries 0 and 1 used to be the kernel's)
+    let space = super::uspace::AddrSpace::new().expect("address space");
+    for i in 0..512 {
+        assert_eq!(
+            space.l1_entry(i),
+            0,
+            "fresh user root has entry {i} populated"
         );
     }
+    crate::println!(
+        "selftest: higher-half map OK ({} pages audited, {} guard pages unmapped, {} text pages RX, no W+X, identity map removed)",
+        r.pages_checked,
+        r.guards_checked,
+        r.text_pages
+    );
 }

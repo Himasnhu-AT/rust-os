@@ -69,12 +69,14 @@ static ALLOC: IrqSafeHeap = IrqSafeHeap::empty();
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kmain(dtb: usize) -> ! {
+    mm::mmu::drop_identity(); // first: from here on nothing is mapped below the higher half
     trap::init();
     println!("Ferrite OS v{} booting", env!("CARGO_PKG_VERSION"));
     println!("  current EL = {}", boot::current_el());
     sys::probe_dtb(dtb); // before mm::init: the heap will cover the blob
     mm::init();
     selftest();
+    mm::mmu::selftest();
     irq::init();
     sched::init();
     irq::enable();

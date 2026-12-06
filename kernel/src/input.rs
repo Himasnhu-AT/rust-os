@@ -1,5 +1,5 @@
 //! virtio-input (keyboard / tablet / mouse), polled.
-use crate::mm::frame;
+use crate::mm::{frame, phys_to_virt};
 use crate::virtio::{self, Transport};
 use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
@@ -28,16 +28,17 @@ pub fn init() -> Vec<Dev> {
 
 fn setup(base: usize) -> Option<Dev> {
     let t = Transport::begin(base)?;
-    let q = frame::alloc_contig(3)?; // rings (2 pages) + event buffers
-    let (avail, bufs) = (q + QN * 16, q + 8192);
-    if !t.setup_queue(0, QN, q) {
+    let q_pa = frame::alloc_contig(3)?; // rings (2 pages) + event buffers
+    let q = phys_to_virt(q_pa);
+    let avail = q + QN * 16;
+    if !t.setup_queue(0, QN, q_pa) {
         return None;
     }
     // SAFETY: q..q+12288 was just allocated for exclusive use by this queue.
     unsafe {
         for i in 0..QN {
             let d = (q + i * 16) as *mut u64;
-            d.write((bufs + i * 8) as u64);
+            d.write((q_pa + 8192 + i * 8) as u64); // device-visible (physical) address of event buffer i
             ((d as usize + 8) as *mut u32).write(8);
             ((d as usize + 12) as *mut u16).write(2); // VRING_DESC_F_WRITE
             ((avail + 4 + i * 2) as *mut u16).write(i as u16);
