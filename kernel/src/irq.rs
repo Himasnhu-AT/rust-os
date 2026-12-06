@@ -110,6 +110,7 @@ extern "C" fn irq_handler() {
     }
     // EOI first: the scheduler may switch away and not return here for a while.
     if id == TIMER_PPI {
+        crate::console::poll_rx(); // interrupts are masked here, so the ring lock is free
         crate::sched::tick();
     }
 }

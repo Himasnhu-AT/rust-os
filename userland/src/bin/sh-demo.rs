@@ -2,7 +2,7 @@
 #![no_main]
 
 use fsproto::wire::*;
-use userland::fs::Fs;
+use userland::fs::{Control, Fs};
 use userland::*;
 
 /// The scripted session sh will run, written to the file service as /test.sh.
@@ -17,6 +17,19 @@ pub extern "C" fn _start() -> ! {
     let vfsd = spawn("vfsd", ep, R_RECV);
     if vfsd < 0 {
         exit(1);
+    }
+    // the unbadged send capability is the control channel: bind both badges to root explicitly
+    let ctl_cap = cap_derive(ep, R_SEND);
+    if ctl_cap < 0 {
+        exit(9);
+    }
+    {
+        let Ok(ctl) = Control::connect(ctl_cap as u64) else {
+            exit(10)
+        };
+        if ctl.bind(1, 0, 0, &[]).is_err() || ctl.bind(2, 0, 0, &[]).is_err() {
+            exit(11);
+        }
     }
     let writer = cap_derive_badged(ep, R_SEND | R_GRANT, 1);
     if writer < 0 {

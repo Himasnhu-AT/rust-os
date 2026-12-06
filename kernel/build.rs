@@ -9,7 +9,16 @@ fn main() {
     );
     println!("cargo:rustc-link-arg-bins=--oformat=binary");
     println!("cargo:rerun-if-changed=linker.ld");
-    println!("cargo:rerun-if-changed=../userland/src");
+    // every path the embedded programs are built from (cargo only watches what is listed here)
+    for p in [
+        "../userland/src",
+        "../userland/sh",
+        "../userland/vfsd",
+        "../userland/Cargo.lock",
+        "../libs",
+    ] {
+        println!("cargo:rerun-if-changed={p}");
+    }
     println!("cargo:rerun-if-changed=../userland/user.ld");
     println!("cargo:rerun-if-changed=../userland/Cargo.toml");
 
@@ -70,6 +79,14 @@ fn main() {
         "blocker-recv",
         "blocker-send",
         "capfill",
+        "contest",
+        "blocker-console",
+        "argcheck",
+        "args-demo",
+        "installer",
+        "authd",
+        "login",
+        "login-demo",
     ] {
         fs::copy(rel.join(name), out.join(format!("{name}.elf")))
             .unwrap_or_else(|e| panic!("copy {name}: {e}"));

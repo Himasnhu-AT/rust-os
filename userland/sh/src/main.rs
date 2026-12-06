@@ -4,8 +4,10 @@
 //! only adapts it to the system calls: files go through [userland::fs], processes through
 //! spawn/wait/kill/ps, output through the console write call.
 //!
-//! The kernel gives a program no arguments and no console input, so the shell runs one script, the
-//! file [SCRIPT] in the file service, with the file-service capability as handle 0 (see sh-demo).
+//! The file-service capability is handle 0 (see sh-demo and login). Without arguments the shell runs
+//! one script, the file [SCRIPT]; `sh -i [HOME]` is the interactive shell: it reads command lines
+//! from the console (line editing is in the host-tested `lineedit` crate), starts in HOME, and
+//! leaves on `exit` or ^D. Any other arguments are a usage error.
 #![no_std]
 #![no_main]
 
@@ -14,8 +16,10 @@ extern crate alloc;
 use alloc::{string::String, vec::Vec};
 use linked_list_allocator::LockedHeap;
 use psinfo::{PsEntry, RECORD_SIZE};
+use userland::console::SysConsole;
 use userland::fs::{File, Fs};
 use userland::*;
+use lineedit::{Done, IoError, LineReader, Reject};
 use ush::{E, EFAULT, Res, Shell, Sys};
 
 /// Path of the script the shell runs.
@@ -85,8 +89,12 @@ impl<'a> Sys for UserSys<'a> {
             write(1, c);
         }
     }
-    fn spawn(&mut self, name: &str) -> Res<u64> {
-        status(spawn(name, NO_CAP, 0))
+    fn spawn(&mut self, name: &str, args: &[String]) -> Res<u64> {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        status(spawn_args(name, &refs, NO_CAP, 0))
+    }
+    fn whoami(&mut self) -> Res<(u32, u32)> {
+        self.fs.whoami().map_err(code)
     }
     fn wait_any(&mut self) -> Res<(u64, i64)> {
         let (pid, code) = wait();
@@ -113,11 +121,84 @@ impl<'a> Sys for UserSys<'a> {
     }
 }
 
+/// Longest command line the console editor accepts.
+const MAX_LINE: usize = 200;
+
+enum Mode {
+    Script,
+    Interactive { home: String },
+}
+
+fn parse_args(ptr: usize, len: usize) -> Option<Mode> {
+    let a = args(ptr, len).ok()?;
+    let mut it = a.iter();
+    match (it.next(), it.next(), it.next()) {
+        (None, ..) => Some(Mode::Script),
+        (Some("-i"), None, _) => Some(Mode::Interactive { home: String::from("/") }),
+        (Some("-i"), Some(home), None) if home.starts_with('/') => {
+            Some(Mode::Interactive { home: String::from(home) })
+        }
+        _ => None,
+    }
+}
+
+fn interactive(fs: &Fs, home: &str) -> ! {
+    let mut sys = UserSys { fs };
+    let mut shell = Shell::new();
+    // start in the home directory; if it cannot be entered say so and stay in /
+    let quoted = alloc::format!("cd '{home}'");
+    if shell.run_line(&mut sys, &quoted) != 0 {
+        print("sh: cannot enter the home directory; staying in /\n");
+    }
+    let prompt = match fs.whoami() {
+        Ok((0, _)) => "# ",
+        Ok(_) => "$ ",
+        Err(_) => {
+            print("sh: cannot ask the file service who this is\n");
+            exit(1)
+        }
+    };
+    let mut con = SysConsole;
+    let mut rd = LineReader::new(MAX_LINE);
+    loop {
+        print(prompt);
+        match rd.read_line(&mut con, true, FOREVER) {
+            Ok(Done::Line) => {
+                let line = String::from(rd.line());
+                shell.run_line(&mut sys, &line);
+                if let Some(code) = shell.exit {
+                    exit(code as u64)
+                }
+            }
+            Ok(Done::Interrupted) => {}
+            Ok(Done::Eof) => {
+                print("exit\n");
+                exit(shell.status as u64)
+            }
+            Ok(Done::Rejected(r)) => print(match r {
+                Reject::TooLong => "sh: line too long (at most 200 characters); not run\n",
+                Reject::NotAscii => "sh: line has a non-ASCII character; not run\n",
+                Reject::Control => "sh: line has a control character; not run\n",
+            }),
+            Err(IoError::Lost) => print("\nsh: console input was lost; the line was discarded\n"),
+            Err(IoError::Timeout) => {} // cannot happen with FOREVER; the prompt is shown again
+            Err(IoError::Other(e)) => {
+                print(&alloc::format!("sh: console read failed ({e})\n"));
+                exit(1)
+            }
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
-pub extern "C" fn _start() -> ! {
+pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     // SAFETY: HEAP is a private static handed to the allocator exactly once, before any allocation.
     unsafe { ALLOC.lock().init((&raw mut HEAP).cast::<u8>(), HEAP_SIZE) };
+    let Some(mode) = parse_args(ptr, len) else {
+        print("usage: sh [-i [HOME]]\n");
+        exit(2)
+    };
     let fs = match Fs::connect(0) {
         Ok(f) => f,
         Err(_) => {
@@ -125,6 +206,9 @@ pub extern "C" fn _start() -> ! {
             exit(10)
         }
     };
+    if let Mode::Interactive { home } = &mode {
+        interactive(&fs, home);
+    }
     let mut sys = UserSys { fs: &fs };
     let mut shell = Shell::new();
     let line = alloc::format!("sh {SCRIPT}");

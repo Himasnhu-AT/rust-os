@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 perm = { path = "../perm", version = "0.1.0" }
+authproto = { path = "../authproto", version = "0.1.0" }
 
 [dev-dependencies]
 fsproto = { path = "../fsproto", version = "0.1.0" }
