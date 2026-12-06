@@ -20,38 +20,60 @@ pub struct Canvas {
     pub w: i32,
     pub h: i32,
     pub px: Vec<u32>,
+    clip: (i32, i32, i32, i32), // x0, y0, x1, y1 (exclusive)
 }
 
 impl Canvas {
-    pub fn new(w: i32, h: i32) -> Self {
+    /// Creates a canvas with room reserved for max_px pixels so resizing never reallocates.
+    pub fn new(w: i32, h: i32, max_px: usize) -> Self {
+        let mut px = Vec::with_capacity(max_px.max((w * h) as usize));
+        px.resize((w * h) as usize, 0);
         Canvas {
             w,
             h,
-            px: alloc::vec![0; (w * h) as usize],
+            px,
+            clip: (0, 0, w, h),
         }
+    }
+
+    pub fn resize(&mut self, w: i32, h: i32) {
+        self.w = w;
+        self.h = h;
+        self.px.resize((w * h) as usize, 0);
+        self.clip = (0, 0, w, h);
+    }
+
+    /// Restricts all drawing to a rectangle (intersected with the canvas).
+    pub fn set_clip(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        self.clip = (x.max(0), y.max(0), (x + w).min(self.w), (y + h).min(self.h));
+    }
+    pub fn reset_clip(&mut self) {
+        self.clip = (0, 0, self.w, self.h);
     }
 
     #[inline]
     fn put(&mut self, x: i32, y: i32, c: u32, a: u32) {
-        if x >= 0 && y >= 0 && x < self.w && y < self.h {
+        let (cx0, cy0, cx1, cy1) = self.clip;
+        if x >= cx0 && y >= cy0 && x < cx1 && y < cy1 {
             let i = (y * self.w + x) as usize;
             self.px[i] = if a >= 255 { c } else { blend(self.px[i], c, a) };
         }
     }
 
     pub fn rect_a(&mut self, x: i32, y: i32, w: i32, h: i32, c: u32, a: u32) {
-        let (x0, x1) = (x.max(0), (x + w).min(self.w));
-        if x0 >= x1 {
-            return;
-        }
-        for yy in y.max(0)..(y + h).min(self.h) {
-            self.span(yy, x0, x1, c, a);
+        for yy in y..y + h {
+            self.span(yy, x, x + w, c, a);
         }
     }
 
-    /// Fills pixels x0..x1 on one row (already clipped).
+    /// Fills pixels x0..x1 on one row, clipped.
     #[inline]
     fn span(&mut self, y: i32, x0: i32, x1: i32, c: u32, a: u32) {
+        let (cx0, cy0, cx1, cy1) = self.clip;
+        let (x0, x1) = (x0.max(cx0), x1.min(cx1));
+        if y < cy0 || y >= cy1 || x0 >= x1 {
+            return;
+        }
         let row = &mut self.px[(y * self.w + x0) as usize..(y * self.w + x1) as usize];
         if a >= 255 {
             row.fill(c);
@@ -94,10 +116,7 @@ impl Canvas {
                     .find(|&i| (r - i) * (r - i) + edge * edge <= r * r)
                     .unwrap_or(r)
             };
-            let (x0, x1) = ((x + inset).max(0), (x + w - inset).min(self.w));
-            if x0 < x1 && y + dy >= 0 && y + dy < self.h {
-                self.span(y + dy, x0, x1, c, a);
-            }
+            self.span(y + dy, x + inset, x + w - inset, c, a);
         }
     }
 
@@ -144,11 +163,6 @@ impl Canvas {
             cx += 8 * s;
         }
         cx
-    }
-
-    pub fn blit_to(&self, fb: *mut u32) {
-        // SAFETY: fb points to a buffer of at least w*h pixels (allocated by the caller).
-        unsafe { core::ptr::copy_nonoverlapping(self.px.as_ptr(), fb, self.px.len()) };
     }
 }
 

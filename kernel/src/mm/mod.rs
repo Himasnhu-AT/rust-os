@@ -6,7 +6,7 @@ pub const RAM_BASE: usize = 0x4000_0000;
 /// Matches QEMU "-m 512M". Replaced by device-tree parsing later.
 pub const RAM_SIZE: usize = 512 * 1024 * 1024;
 pub const PAGE: usize = 4096;
-pub const HEAP_FRAMES: usize = 8192; // 32 MiB
+pub const HEAP_FRAMES: usize = 32768; // 128 MiB
 
 unsafe extern "C" {
     static __kernel_end: u8;

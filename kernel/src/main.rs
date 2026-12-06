@@ -7,20 +7,20 @@ extern crate alloc;
 mod boot;
 mod console;
 mod desktop;
+mod display;
 mod fwcfg;
 mod gfx;
+mod gpu;
 mod input;
 mod mm;
 mod semihosting;
 mod trap;
+mod virtio;
 
 use linked_list_allocator::LockedHeap;
 
 #[global_allocator]
 static ALLOC: LockedHeap = LockedHeap::empty();
-
-const W: i32 = 1280;
-const H: i32 = 800;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kmain(_dtb: usize) -> ! {
@@ -38,22 +38,25 @@ pub extern "C" fn kmain(_dtb: usize) -> ! {
         println!("fault-test: NOT PROTECTED");
     }
 
-    let fb = alloc::vec![0u32; (W * H) as usize];
-    if !fwcfg::ramfb_init(fb.as_ptr(), W as u32, H as u32) {
-        println!("no ramfb device: headless mode");
+    let Some(mut disp) = display::Display::init() else {
+        println!("no display device: headless mode");
         println!("Hello Ferrite");
         semihosting::exit(0)
-    }
-    println!("display: ramfb {W}x{H}");
+    };
     let mut devs = input::init();
     println!("Hello Ferrite");
 
-    let mut canvas = gfx::Canvas::new(W, H);
-    let mut desk = desktop::Desktop::new(W, H);
+    let (lw, lh) = disp.logical();
+    let mut canvas = gfx::Canvas::new(lw, lh, (display::MAX_W * display::MAX_H) as usize);
+    let mut desk = desktop::Desktop::new(lw, lh, disp.scale as i32);
     let mut last_sec = 0;
     loop {
         for d in devs.iter_mut() {
             d.poll(|e| desk.handle(e));
+        }
+        if let Some((w, h)) = disp.poll_resize() {
+            canvas.resize(w, h);
+            desk.resize(w, h, disp.scale as i32);
         }
         let sec = desktop::uptime_ms() / 500;
         if sec != last_sec {
@@ -62,7 +65,7 @@ pub extern "C" fn kmain(_dtb: usize) -> ! {
         }
         if desk.dirty {
             desk.render(&mut canvas);
-            canvas.blit_to(fb.as_ptr() as *mut u32);
+            disp.present(&canvas);
         }
         core::hint::spin_loop();
     }

@@ -1,9 +1,9 @@
-//! virtio-input (keyboard / tablet / mouse) over virtio-mmio, polled.
+//! virtio-input (keyboard / tablet / mouse), polled.
 use crate::mm::frame;
+use crate::virtio::{self, Transport};
 use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
 
-const MMIO_BASE: usize = 0x0a00_0000;
 const QN: usize = 64; // QEMU virtio-input allows at most 64
 
 #[derive(Clone, Copy)]
@@ -14,55 +14,25 @@ pub struct Event {
 }
 
 pub struct Dev {
-    base: usize,
+    t: Transport,
     q: usize,
     last_used: u16,
     avail_idx: u16,
 }
 
-fn rd(base: usize, off: usize) -> u32 {
-    // SAFETY: virtio-mmio register inside the device-mapped window.
-    unsafe { ((base + off) as *const u32).read_volatile() }
-}
-fn wr(base: usize, off: usize, v: u32) {
-    // SAFETY: virtio-mmio register inside the device-mapped window.
-    unsafe { ((base + off) as *mut u32).write_volatile(v) }
-}
-
 pub fn init() -> Vec<Dev> {
-    let mut devs = Vec::new();
-    for i in 0..32 {
-        let base = MMIO_BASE + i * 0x200;
-        if rd(base, 0) != 0x7472_6976 || rd(base, 8) != 18 {
-            continue;
-        }
-        if let Some(d) = setup(base) {
-            devs.push(d);
-        }
-    }
+    let devs: Vec<Dev> = virtio::find(18).into_iter().filter_map(setup).collect();
     crate::println!("input: {} virtio-input device(s)", devs.len());
     devs
 }
 
 fn setup(base: usize) -> Option<Dev> {
-    let version = rd(base, 4);
-    wr(base, 0x70, 0);
-    wr(base, 0x70, 1 | 2); // ACKNOWLEDGE | DRIVER
-    if version == 2 {
-        wr(base, 0x24, 1);
-        wr(base, 0x20, 1); // VIRTIO_F_VERSION_1
-        wr(base, 0x70, 1 | 2 | 8);
-        if rd(base, 0x70) & 8 == 0 {
-            return None;
-        }
-    }
-    let q = frame::alloc_contig(3)?; // desc+avail | used | event buffers (64-entry queue)
+    let t = Transport::begin(base)?;
+    let q = frame::alloc_contig(3)?; // rings (2 pages) + event buffers
     let (avail, bufs) = (q + QN * 16, q + 8192);
-    wr(base, 0x30, 0);
-    if rd(base, 0x34) < QN as u32 {
+    if !t.setup_queue(0, QN, q) {
         return None;
     }
-    wr(base, 0x38, QN as u32);
     // SAFETY: q..q+12288 was just allocated for exclusive use by this queue.
     unsafe {
         for i in 0..QN {
@@ -74,25 +44,10 @@ fn setup(base: usize) -> Option<Dev> {
         }
         ((avail + 2) as *mut u16).write(QN as u16);
     }
-    if version == 1 {
-        wr(base, 0x28, 4096);
-        wr(base, 0x3c, 4096);
-        wr(base, 0x40, (q / 4096) as u32);
-        wr(base, 0x70, 1 | 2 | 4);
-    } else {
-        wr(base, 0x80, q as u32);
-        wr(base, 0x84, 0);
-        wr(base, 0x90, avail as u32);
-        wr(base, 0x94, 0);
-        wr(base, 0xa0, (q + 4096) as u32);
-        wr(base, 0xa4, 0);
-        wr(base, 0x44, 1);
-        wr(base, 0x70, 1 | 2 | 8 | 4);
-    }
-    fence(Ordering::SeqCst);
-    wr(base, 0x50, 0);
+    t.driver_ok();
+    t.notify(0);
     Some(Dev {
-        base,
+        t,
         q,
         last_used: 0,
         avail_idx: QN as u16,
@@ -132,11 +87,9 @@ impl Dev {
             unsafe { ((avail + 2) as *mut u16).write_volatile(self.avail_idx) };
         }
         if requeued {
-            wr(self.base, 0x50, 0);
+            self.t.notify(0);
         }
-        if rd(self.base, 0x60) != 0 {
-            wr(self.base, 0x64, rd(self.base, 0x60));
-        }
+        self.t.ack_interrupts();
     }
 }
 
@@ -144,7 +97,7 @@ impl Dev {
 pub fn key_char(code: u16, shift: bool) -> Option<char> {
     let (n, s): (char, char) = match code {
         2..=10 => (
-            ((b'1' + (code - 2) as u8) as char),
+            (b'1' + (code - 2) as u8) as char,
             b"!@#$%^&*(".get((code - 2) as usize).copied()? as char,
         ),
         11 => ('0', ')'),
