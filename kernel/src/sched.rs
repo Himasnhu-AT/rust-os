@@ -3,6 +3,7 @@
 //! Context switch saves only callee-saved registers (x19-x30 + sp). Preemption happens inside the
 //! timer IRQ handler after the interrupt is acknowledged, so a preempted thread simply resumes
 //! inside its own handler and returns through the IRQ exit path.
+use crate::mm::{mmu, uspace::AddrSpace};
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::arch::{asm, global_asm};
 use spin::Mutex;
@@ -64,6 +65,13 @@ pub struct Thread {
     pub ticks: u64,
     sp: usize,
     _stack: Option<Box<[u128]>>,
+    /// Address space of a user process (None for kernel threads).
+    pub space: Option<Box<AddrSpace>>,
+    ttbr: usize,
+    sp_el0: u64,
+    pub user_entry: usize,
+    pub user_sp: usize,
+    pub kstack_top: usize,
 }
 
 struct Sched {
@@ -115,6 +123,12 @@ pub fn init() {
             ticks: 0,
             sp: 0,
             _stack: None,
+            space: None,
+            ttbr: mmu::kernel_root(),
+            sp_el0: 0,
+            user_entry: 0,
+            user_sp: 0,
+            kstack_top: 0,
         }));
         s.ready = true;
     });
@@ -122,6 +136,22 @@ pub fn init() {
 
 /// Creates a kernel thread running entry(arg). Returns its id.
 pub fn spawn(name: &str, entry: extern "C" fn(usize), arg: usize) -> u32 {
+    spawn_inner(name, entry, arg, None, 0, 0)
+}
+
+/// Creates a user process: a kernel thread that switches to the address space and drops to EL0.
+pub fn spawn_user(name: &str, space: Box<AddrSpace>, entry: usize, user_sp: usize) -> u32 {
+    spawn_inner(name, crate::proc::user_main, 0, Some(space), entry, user_sp)
+}
+
+fn spawn_inner(
+    name: &str,
+    entry: extern "C" fn(usize),
+    arg: usize,
+    space: Option<Box<AddrSpace>>,
+    user_entry: usize,
+    user_sp: usize,
+) -> u32 {
     let mut stack: Box<[u128]> = alloc::vec![0u128; STACK_BYTES / 16].into_boxed_slice();
     let top = stack.as_mut_ptr() as usize + STACK_BYTES;
     let sp = top - 96;
@@ -145,6 +175,15 @@ pub fn spawn(name: &str, entry: extern "C" fn(usize), arg: usize) -> u32 {
             ticks: 0,
             sp,
             _stack: Some(stack),
+            ttbr: space
+                .as_ref()
+                .map(|s| s.root())
+                .unwrap_or_else(mmu::kernel_root),
+            space,
+            sp_el0: 0,
+            user_entry,
+            user_sp,
+            kstack_top: top,
         }));
         id
     })
@@ -193,6 +232,16 @@ fn schedule() {
         }
         s.threads[next].state = State::Running;
         s.current = next;
+        let sp_el0: u64;
+        // SAFETY: reads the EL0 stack pointer register of the thread being switched out.
+        unsafe { asm!("mrs {}, sp_el0", out(reg) sp_el0, options(nomem, nostack)) };
+        s.threads[cur].sp_el0 = sp_el0;
+        let (nt, ns) = (s.threads[next].ttbr, s.threads[next].sp_el0);
+        if nt != s.threads[cur].ttbr {
+            mmu::switch_root(nt);
+        }
+        // SAFETY: restores the incoming thread's EL0 stack pointer.
+        unsafe { asm!("msr sp_el0, {}", in(reg) ns, options(nomem, nostack)) };
         let slot = &mut s.threads[cur].sp as *mut usize;
         (slot, s.threads[next].sp)
     };
@@ -269,4 +318,18 @@ pub fn kill(id: u32) -> bool {
             _ => false,
         }
     })
+}
+
+/// Runs f on the current thread's control block (IRQs masked while it runs).
+pub fn with_current<R>(f: impl FnOnce(&mut Thread) -> R) -> R {
+    without_irq(|| {
+        let mut s = SCHED.lock();
+        let c = s.current;
+        f(&mut s.threads[c])
+    })
+}
+
+/// Terminates the calling thread/process.
+pub fn exit_current() -> ! {
+    thread_exit()
 }

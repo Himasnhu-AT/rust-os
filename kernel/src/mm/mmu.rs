@@ -27,6 +27,37 @@ const SH_INNER: u64 = 3 << 8;
 const AF: u64 = 1 << 10;
 const PXN: u64 = 1 << 53;
 const UXN: u64 = 1 << 54;
+pub(super) const DESC_TABLE: u64 = TABLE;
+pub(super) const DESC_PAGE_ATTRS: u64 = TABLE | ATTR_NORMAL | SH_INNER | AF;
+pub(super) const DESC_PXN: u64 = PXN;
+pub(super) const DESC_UXN: u64 = UXN;
+
+/// Physical address of the kernel's level-1 table (the TTBR0 root used by kernel threads).
+pub fn kernel_root() -> usize {
+    L1.ptr() as usize
+}
+
+/// Level-1 entry `i` of the kernel table; user address spaces share entries 0 and 1 (devices + RAM).
+pub fn kernel_l1_entry(i: usize) -> u64 {
+    // SAFETY: the table is only written during early boot; afterwards it is read-only data.
+    unsafe { L1.ptr().add(i).read() }
+}
+
+/// Installs a new TTBR0 root and flushes the TLB.
+pub fn switch_root(root: usize) {
+    // SAFETY: root is a valid level-1 table that maps the kernel identically (so this code keeps running).
+    unsafe {
+        asm!(
+            "msr ttbr0_el1, {r}",
+            "isb",
+            "tlbi vmalle1",
+            "dsb nsh",
+            "isb",
+            r = in(reg) root as u64,
+            options(nostack)
+        )
+    };
+}
 
 unsafe extern "C" {
     static __text_start: u8;

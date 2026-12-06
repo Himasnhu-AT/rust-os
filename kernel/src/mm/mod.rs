@@ -1,6 +1,7 @@
 //! Memory management: MMU (W^X identity map), frame allocator, kernel heap.
 pub mod frame;
 pub mod mmu;
+pub mod uspace;
 
 pub const RAM_BASE: usize = 0x4000_0000;
 /// Matches QEMU "-m 512M". Replaced by device-tree parsing later.

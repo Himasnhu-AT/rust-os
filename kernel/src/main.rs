@@ -14,9 +14,11 @@ mod gpu;
 mod input;
 mod irq;
 mod mm;
+mod proc;
 mod sched;
 mod semihosting;
 mod sys;
+mod syscall;
 mod trap;
 mod virtio;
 
@@ -75,6 +77,7 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     irq::enable();
     irq_selftest();
     sched_selftest();
+    user_selftest();
 
     #[cfg(feature = "fault-test")]
     {
@@ -181,6 +184,41 @@ fn sched_selftest() {
         "selftest: scheduler OK (3 threads preempted, {} switches' worth of work)",
         c[0].min(c[1]) > 0
     );
+}
+
+fn user_selftest() {
+    use core::sync::atomic::Ordering::Relaxed;
+    let frames = mm::frame::free_count();
+    for p in ["hello", "badread", "badwrite"] {
+        proc::spawn_demo(p).expect("spawn user process");
+    }
+    let t0 = desktop::uptime_ms();
+    while desktop::uptime_ms() < t0 + 3000
+        && (syscall::EXITS_OK.load(Relaxed) < 1 || syscall::USER_FAULTS.load(Relaxed) < 2)
+    {
+        irq::wait();
+    }
+    assert_eq!(
+        syscall::EXITS_OK.load(Relaxed),
+        1,
+        "hello did not exit cleanly"
+    );
+    assert_eq!(
+        syscall::USER_FAULTS.load(Relaxed),
+        2,
+        "bad programs were not faulted"
+    );
+    // let the scheduler reap the finished processes, then check their frames were returned
+    for _ in 0..5 {
+        sched::yield_now();
+        irq::wait();
+    }
+    assert_eq!(
+        mm::frame::free_count(),
+        frames,
+        "address space frames leaked"
+    );
+    println!("selftest: user mode OK (EL0 syscalls, isolation, fault kill, no leaks)");
 }
 
 fn selftest() {

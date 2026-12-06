@@ -63,6 +63,10 @@ pub trait Host {
     fn kill(&mut self, pid: u32) -> bool;
     fn power(&mut self, reboot: bool);
     fn sleep_ms(&mut self, ms: u64);
+    /// Starts a built-in user-mode demo program (EL0) and returns its pid.
+    fn spawn_demo(&mut self, _name: &str) -> Option<u32> {
+        None
+    }
 }
 
 /// Standard streams of one command.

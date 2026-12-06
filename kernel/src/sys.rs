@@ -67,6 +67,9 @@ impl Host for KernelHost {
         klog("power off requested");
         crate::semihosting::exit(0);
     }
+    fn spawn_demo(&mut self, name: &str) -> Option<u32> {
+        crate::proc::spawn_demo(name).map(|id| 500 + id)
+    }
     fn sleep_ms(&mut self, ms: u64) {
         let end = crate::desktop::uptime_ms() + ms;
         while crate::desktop::uptime_ms() < end {
