@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [elf, fdt, fsh, net_frame, net_dhcp, net_dns]
+        target: [elf, fdt, fsh, net_frame, net_dhcp, net_dns, manifest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
