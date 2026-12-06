@@ -12,8 +12,8 @@ extern crate alloc;
 
 pub mod clock;
 mod desk;
-mod icons;
 pub mod gx;
+mod icons;
 pub mod layout;
 pub mod login;
 mod paint;

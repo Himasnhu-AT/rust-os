@@ -31,6 +31,9 @@ kvm = { path = "../libs/kvm", version = "0.1.0" }
 net = { path = "../libs/net", version = "0.1.0" }
 conin = { path = "../libs/conin", version = "0.1.0" }
 spawnargs = { path = "../libs/spawnargs", version = "0.1.0" }
+authd = { path = "../libs/authd", version = "0.1.0" }
+perm = { path = "../libs/perm", version = "0.1.0" }
+session = { path = "../libs/session", version = "0.1.0" }
 
 [lints]
 workspace = true

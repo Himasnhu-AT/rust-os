@@ -1,0 +1,6 @@
+/Users/himanshu/codes/rust-os/.claude/worktrees/agent-a12aaa44d9c641b56/userland/target/debug/deps/linked_list_allocator-5954b5919381338b.d: /Users/himanshu/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/linked_list_allocator-0.10.6/src/lib.rs /Users/himanshu/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/linked_list_allocator-0.10.6/src/hole.rs
+
+/Users/himanshu/codes/rust-os/.claude/worktrees/agent-a12aaa44d9c641b56/userland/target/debug/deps/liblinked_list_allocator-5954b5919381338b.rmeta: /Users/himanshu/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/linked_list_allocator-0.10.6/src/lib.rs /Users/himanshu/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/linked_list_allocator-0.10.6/src/hole.rs
+
+/Users/himanshu/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/linked_list_allocator-0.10.6/src/lib.rs:
+/Users/himanshu/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/linked_list_allocator-0.10.6/src/hole.rs:

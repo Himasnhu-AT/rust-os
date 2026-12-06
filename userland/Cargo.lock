@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "audio"
+version = "0.1.0"
+
+[[package]]
 name = "authd"
 version = "0.1.0"
 dependencies = [
@@ -18,7 +22,11 @@ version = "0.1.0"
 name = "deskui"
 version = "0.1.0"
 dependencies = [
+ "audio",
+ "authd",
  "gfx",
+ "perm",
+ "power",
  "wm",
 ]
 
@@ -32,6 +40,7 @@ checksum = "875488b8711a968268c7cf5d139578713097ca4635a76044e8fe8eedf831d07e"
 name = "fsh"
 version = "0.1.0"
 dependencies = [
+ "perm",
  "vfs",
 ]
 
@@ -79,6 +88,10 @@ dependencies = [
 
 [[package]]
 name = "perm"
+version = "0.1.0"
+
+[[package]]
+name = "power"
 version = "0.1.0"
 
 [[package]]

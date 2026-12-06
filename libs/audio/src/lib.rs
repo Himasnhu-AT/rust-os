@@ -58,8 +58,12 @@ pub enum View {
     /// No device: the control is disabled.
     #[default]
     Unavailable,
-    Muted { volume: u8 },
-    Level { volume: u8 },
+    Muted {
+        volume: u8,
+    },
+    Level {
+        volume: u8,
+    },
 }
 
 /// Volume and mute state in front of a device.

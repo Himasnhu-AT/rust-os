@@ -137,10 +137,15 @@ fn a_correct_password_signs_in_with_the_right_credential() {
     sign_in(&mut d, &mut c, "alice", "wonderland", &mut now);
     assert_eq!(d.mode(), Mode::Desktop);
     let u = d.user().unwrap();
-    assert_eq!((u.name.as_str(), u.cred.uid(), u.cred.gid()), ("alice", 1000, 100));
+    assert_eq!(
+        (u.name.as_str(), u.cred.uid(), u.cred.gid()),
+        ("alice", 1000, 100)
+    );
     assert!(!u.cred.is_root());
     let ev = d.take_events();
-    assert!(matches!(&ev[..], [Event::LoggedIn { name, cred }] if name == "alice" && cred.uid() == 1000));
+    assert!(
+        matches!(&ev[..], [Event::LoggedIn { name, cred }] if name == "alice" && cred.uid() == 1000)
+    );
     assert_eq!(d.login_password_len(), 0, "the password is wiped");
     assert_eq!(d.top_kind(), Some(Kind::Terminal));
     // root signs in with its own password and is root
@@ -294,11 +299,19 @@ fn login_layout_fits_small_screens() {
         d.set_authenticator(tiny_auth());
         d.begin_login().unwrap();
         let l = d.login_layout();
-        for r in [l.card, l.name, l.pass, l.button, l.notice, l.shutdown, l.restart] {
-            assert!(r.0 >= 0 && r.1 >= 0 && r.0 + r.2 <= w && r.1 + r.3 <= h, "{w}x{h}: {r:?}");
+        for r in [
+            l.card, l.name, l.pass, l.button, l.notice, l.shutdown, l.restart,
+        ] {
+            assert!(
+                r.0 >= 0 && r.1 >= 0 && r.0 + r.2 <= w && r.1 + r.3 <= h,
+                "{w}x{h}: {r:?}"
+            );
         }
         for (_, r) in &l.chips {
-            assert!(r.0 >= l.card.0 && r.0 + r.2 <= l.card.0 + l.card.2, "{w}x{h} chip {r:?}");
+            assert!(
+                r.0 >= l.card.0 && r.0 + r.2 <= l.card.0 + l.card.2,
+                "{w}x{h} chip {r:?}"
+            );
         }
         let mut c = canvas(&d);
         d.render_full(&mut c);
@@ -361,7 +374,13 @@ fn logging_out_returns_to_the_login_screen_and_forgets_the_session() {
     let (x, y) = centre(d.bar_layout().user.unwrap());
     click(&mut d, x, y);
     let m = d.menu_layout();
-    let (x, y) = centre(m.items.iter().find(|(i, _)| *i == UserItem::Logout).unwrap().1);
+    let (x, y) = centre(
+        m.items
+            .iter()
+            .find(|(i, _)| *i == UserItem::Logout)
+            .unwrap()
+            .1,
+    );
     click(&mut d, x, y);
     assert_eq!(d.mode(), Mode::Login);
     assert!(d.user().is_none());
@@ -377,7 +396,10 @@ fn logging_out_returns_to_the_login_screen_and_forgets_the_session() {
 #[test]
 fn shutdown_and_restart_from_the_user_menu() {
     let (mut d, _) = desktop("alice");
-    for (item, ev) in [(UserItem::Shutdown, Event::Shutdown), (UserItem::Restart, Event::Restart)] {
+    for (item, ev) in [
+        (UserItem::Shutdown, Event::Shutdown),
+        (UserItem::Restart, Event::Restart),
+    ] {
         let (x, y) = centre(d.bar_layout().user.unwrap());
         click(&mut d, x, y);
         let m = d.menu_layout();
@@ -396,7 +418,11 @@ fn minimise_hides_the_window_and_the_dock_restores_it() {
     let (bx, by) = Desk::min_button(&t);
     click(&mut d, bx, by);
     assert!(win(&d, Kind::Terminal).is_minimized());
-    assert_ne!(d.top_kind(), Some(Kind::Terminal), "focus moved to a visible window");
+    assert_ne!(
+        d.top_kind(),
+        Some(Kind::Terminal),
+        "focus moved to a visible window"
+    );
     assert!(d.top_kind().is_some());
     check(&mut d, &mut c, "minimised");
     // clicking where the window was does not hit it
@@ -544,7 +570,10 @@ fn the_tray_opens_quick_settings_and_an_outside_click_closes_it() {
     let before = (t.x, t.y);
     click(&mut d, t.x + 50, t.y + 10);
     assert_eq!(d.popup(), Popup::None);
-    assert_eq!((win(&d, Kind::Terminal).x, win(&d, Kind::Terminal).y), before);
+    assert_eq!(
+        (win(&d, Kind::Terminal).x, win(&d, Kind::Terminal).y),
+        before
+    );
     check(&mut d, &mut c, "quick closed");
     // the tray button toggles
     let (x, y) = centre(d.bar_layout().tray);
@@ -620,7 +649,10 @@ fn a_battery_is_shown_in_the_tray_and_changes_the_layout() {
     })));
     assert!(d.power_status().battery.is_some());
     let bat = d.bar_layout();
-    assert!(bat.tray.2 > ac.tray.2, "the battery needs more room than the AC label");
+    assert!(
+        bat.tray.2 > ac.tray.2,
+        "the battery needs more room than the AC label"
+    );
     check(&mut d, &mut c, "battery");
     // the supply is polled each second: a charge change shows up
     d.set_power_supply(Box::new(Fake(Status {
@@ -634,8 +666,22 @@ fn a_battery_is_shown_in_the_tray_and_changes_the_layout() {
 #[test]
 fn network_states_repaint_the_tray() {
     let (mut d, mut c) = desktop("alice");
-    for (i, net) in [Net::NoLease, Net::NoDevice, Net::Up { ip: [192, 168, 1, 2] }].into_iter().enumerate() {
-        d.tick(T0 + 1_000 * (i as u64 + 1), || Stats { net, uptime_s: 10 + i as u64, unix_time: 1_796_565_789 + i as u64, ..Stats::default() });
+    for (i, net) in [
+        Net::NoLease,
+        Net::NoDevice,
+        Net::Up {
+            ip: [192, 168, 1, 2],
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        d.tick(T0 + 1_000 * (i as u64 + 1), || Stats {
+            net,
+            uptime_s: 10 + i as u64,
+            unix_time: 1_796_565_789 + i as u64,
+            ..Stats::default()
+        });
         assert_eq!(d.stats().net, net);
         check(&mut d, &mut c, "net state");
     }

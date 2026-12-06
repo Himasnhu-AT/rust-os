@@ -45,11 +45,14 @@ pub fn boot_vfs(db: &UserDb) -> Result<Vfs, fsh::vfs::Errno> {
         .filter(|u| u.hash.is_some() && u.home != "/" && u.home != "/root")
         .map(|u| (u.home.clone(), u.uid, u.gid))
         .collect();
-    let owner = db
-        .user("authd")
-        .map(|u| (u.uid, u.gid))
-        .unwrap_or((0, 0));
-    shell.install_accounts(&db.to_passwd(), &db.to_group(), &db.to_shadow(), owner, &homes)?;
+    let owner = db.user("authd").map(|u| (u.uid, u.gid)).unwrap_or((0, 0));
+    shell.install_accounts(
+        &db.to_passwd(),
+        &db.to_group(),
+        &db.to_shadow(),
+        owner,
+        &homes,
+    )?;
     Ok(core::mem::replace(&mut shell.vfs, Vfs::new()))
 }
 

@@ -31,7 +31,14 @@ impl Desk {
             c.text_row(&f.ui, x + 16, 0, TOP_BAR, top.title, TEXT_DIM);
         }
         // date and time (or the uptime, labelled as such when there is no usable RTC)
-        c.text_right(&f.ui, b.clock_right, 0, TOP_BAR, &self.wall.bar_text(), TEXT);
+        c.text_right(
+            &f.ui,
+            b.clock_right,
+            0,
+            TOP_BAR,
+            &self.wall.bar_text(),
+            TEXT,
+        );
         // the status tray
         let hot = self.popup == Popup::Quick;
         self.pill(c, b.tray, hot);
@@ -43,8 +50,24 @@ impl Desk {
             c.text_row(&f.ui_bold, u.0 + 12, u.1, u.3, &user.name, TEXT);
             // a small down chevron
             let (cx, cy) = (u.0 + u.2 - 14, u.1 + u.3 / 2);
-            c.capsule16(f16(cx - 3), f16(cy - 1), f16(cx), f16(cy + 2), 28, TEXT_DIM, 255);
-            c.capsule16(f16(cx), f16(cy + 2), f16(cx + 3), f16(cy - 1), 28, TEXT_DIM, 255);
+            c.capsule16(
+                f16(cx - 3),
+                f16(cy - 1),
+                f16(cx),
+                f16(cy + 2),
+                28,
+                TEXT_DIM,
+                255,
+            );
+            c.capsule16(
+                f16(cx),
+                f16(cy + 2),
+                f16(cx + 3),
+                f16(cy - 1),
+                28,
+                TEXT_DIM,
+                255,
+            );
         }
     }
 
@@ -67,7 +90,15 @@ impl Desk {
             c.rrect_aa(r.0 + 3 + i * 5, base - h, 4, h, 1, col, a, Corners::ALL);
         }
         if slash {
-            c.capsule16(f16(r.0 + 2), f16(base - 14), f16(r.0 + 18), f16(base), 28, TEXT_DIM, 255);
+            c.capsule16(
+                f16(r.0 + 2),
+                f16(base - 14),
+                f16(r.0 + 18),
+                f16(base),
+                28,
+                TEXT_DIM,
+                255,
+            );
         }
     }
 
@@ -84,11 +115,35 @@ impl Desk {
         c.capsule16(f16(x + 4), f16(cy + 3), f16(x + 9), f16(cy + 7), 24, col, a);
         c.capsule16(f16(x + 9), f16(cy - 7), f16(x + 9), f16(cy + 7), 24, col, a);
         if waves {
-            c.capsule16(f16(x + 12), f16(cy - 3), f16(x + 12), f16(cy + 3), 22, col, a);
-            c.capsule16(f16(x + 15), f16(cy - 6), f16(x + 15), f16(cy + 6), 22, col, a);
+            c.capsule16(
+                f16(x + 12),
+                f16(cy - 3),
+                f16(x + 12),
+                f16(cy + 3),
+                22,
+                col,
+                a,
+            );
+            c.capsule16(
+                f16(x + 15),
+                f16(cy - 6),
+                f16(x + 15),
+                f16(cy + 6),
+                22,
+                col,
+                a,
+            );
         }
         if slash {
-            c.capsule16(f16(x + 1), f16(cy - 8), f16(x + 17), f16(cy + 8), 28, ERROR, 255);
+            c.capsule16(
+                f16(x + 1),
+                f16(cy - 8),
+                f16(x + 17),
+                f16(cy + 8),
+                28,
+                ERROR,
+                255,
+            );
         }
     }
 
@@ -135,14 +190,31 @@ impl Desk {
     fn panel<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Gx<'_, S>, r: R) {
         c.shadow_soft(r.0, r.1, r.2, r.3, 14, 8, 24, 140);
         c.rrect_aa(r.0, r.1, r.2, r.3, 14, rgb(24, 26, 38), 240, Corners::ALL);
-        c.rrect_stroke(r.0, r.1, r.2, r.3, 14, 1, rgb(255, 255, 255), 44, Corners::ALL);
+        c.rrect_stroke(
+            r.0,
+            r.1,
+            r.2,
+            r.3,
+            14,
+            1,
+            rgb(255, 255, 255),
+            44,
+            Corners::ALL,
+        );
     }
 
     fn draw_quick<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Gx<'_, S>) {
         let f = &self.fonts;
         let q = self.quick_layout();
         self.panel(c, q.panel);
-        c.text_row(&f.ui_bold, q.title.0, q.title.1, q.title.3, "Quick settings", TEXT);
+        c.text_row(
+            &f.ui_bold,
+            q.title.0,
+            q.title.1,
+            q.title.3,
+            "Quick settings",
+            TEXT,
+        );
         let net = match self.stats.net {
             Net::Up { ip } => format!("Connected, {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]),
             Net::NoLease => String::from("Waiting for a DHCP lease"),
@@ -158,7 +230,15 @@ impl Desk {
         for (label, value, r) in rows {
             c.text_row(&f.ui, r.0, r.1, r.3, label, TEXT_DIM);
             let vx = r.0 + 72;
-            c.draw_text_fit(&f.ui, vx, r.1 + (r.3 - c.lh(&f.ui)) / 2, r.2 - 72, &value, TEXT, 255);
+            c.draw_text_fit(
+                &f.ui,
+                vx,
+                r.1 + (r.3 - c.lh(&f.ui)) / 2,
+                r.2 - 72,
+                &value,
+                TEXT,
+                255,
+            );
         }
         // volume
         let r = q.vol_row;
@@ -168,22 +248,61 @@ impl Desk {
             View::Muted { volume } => (format!("Muted ({volume}%)"), volume as i32, true),
             View::Level { volume } => (format!("{volume}%"), volume as i32, true),
         };
-        c.text_right(&f.ui_bold, r.0 + r.2, r.1, r.3, &txt, if enabled { TEXT } else { TEXT_FAINT });
+        c.text_right(
+            &f.ui_bold,
+            r.0 + r.2,
+            r.1,
+            r.3,
+            &txt,
+            if enabled { TEXT } else { TEXT_FAINT },
+        );
         let s = q.slider;
         let ty = s.1 + s.3 / 2 - 3;
-        c.rrect_aa(s.0, ty, s.2, 6, 3, rgb(255, 255, 255), if enabled { 40 } else { 18 }, Corners::ALL);
+        c.rrect_aa(
+            s.0,
+            ty,
+            s.2,
+            6,
+            3,
+            rgb(255, 255, 255),
+            if enabled { 40 } else { 18 },
+            Corners::ALL,
+        );
         if enabled && level > 0 {
             let w = (s.2 * level / 100).max(6);
-            let col = if matches!(self.volume(), View::Muted { .. }) { TEXT_FAINT } else { ACCENT };
+            let col = if matches!(self.volume(), View::Muted { .. }) {
+                TEXT_FAINT
+            } else {
+                ACCENT
+            };
             c.rrect_aa(s.0, ty, w, 6, 3, col, 255, Corners::ALL);
             c.disc16(f16(s.0 + w), f16(ty + 3), f16(7), TEXT, 255);
         } else if enabled {
             c.disc16(f16(s.0), f16(ty + 3), f16(7), TEXT, 255);
         }
         let m = q.mute;
-        c.rrect_aa(m.0, m.1, m.2, m.3, 8, rgb(255, 255, 255), if enabled { 30 } else { 12 }, Corners::ALL);
-        let label = if matches!(self.volume(), View::Muted { .. }) { "Unmute" } else { "Mute" };
-        c.text_centered(&f.small, m.0 + m.2 / 2, m.1 + (m.3 - c.lh(&f.small)) / 2, label, if enabled { TEXT } else { TEXT_FAINT });
+        c.rrect_aa(
+            m.0,
+            m.1,
+            m.2,
+            m.3,
+            8,
+            rgb(255, 255, 255),
+            if enabled { 30 } else { 12 },
+            Corners::ALL,
+        );
+        let label = if matches!(self.volume(), View::Muted { .. }) {
+            "Unmute"
+        } else {
+            "Mute"
+        };
+        c.text_centered(
+            &f.small,
+            m.0 + m.2 / 2,
+            m.1 + (m.3 - c.lh(&f.small)) / 2,
+            label,
+            if enabled { TEXT } else { TEXT_FAINT },
+        );
     }
 
     fn draw_user_menu<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Gx<'_, S>) {
@@ -191,18 +310,46 @@ impl Desk {
         let m = self.menu_layout();
         self.panel(c, m.panel);
         if let Some(u) = self.user() {
-            c.text_row(&f.ui_bold, m.header.0 + 16, m.header.1 + 8, 24, &u.name, TEXT);
+            c.text_row(
+                &f.ui_bold,
+                m.header.0 + 16,
+                m.header.1 + 8,
+                24,
+                &u.name,
+                TEXT,
+            );
             let sub = if u.cred.is_root() {
                 format!("uid {} (administrator)", u.cred.uid())
             } else {
                 format!("uid {}", u.cred.uid())
             };
-            c.text_row(&f.small, m.header.0 + 16, m.header.1 + 30, 20, &sub, TEXT_DIM);
+            c.text_row(
+                &f.small,
+                m.header.0 + 16,
+                m.header.1 + 30,
+                20,
+                &sub,
+                TEXT_DIM,
+            );
         }
-        c.rect_a(m.panel.0 + 12, m.header.1 + 52, m.panel.2 - 24, 1, rgb(255, 255, 255), 24);
+        c.rect_a(
+            m.panel.0 + 12,
+            m.header.1 + 52,
+            m.panel.2 - 24,
+            1,
+            rgb(255, 255, 255),
+            24,
+        );
         for (it, r) in &m.items {
             if *it == UserItem::Shutdown {
-                c.rect_a(m.panel.0 + 12, r.1 - 5, m.panel.2 - 24, 1, rgb(255, 255, 255), 24);
+                c.rect_a(
+                    m.panel.0 + 12,
+                    r.1 - 5,
+                    m.panel.2 - 24,
+                    1,
+                    rgb(255, 255, 255),
+                    24,
+                );
             }
             c.text_row(&f.ui, r.0 + 8, r.1, r.3, it.label(), TEXT);
         }
@@ -222,15 +369,48 @@ impl Desk {
                 continue;
             };
             if k == sel {
-                c.rrect_aa(cell.0, cell.1, cell.2, cell.3, 10, ACCENT_DEEP, 255, Corners::ALL);
+                c.rrect_aa(
+                    cell.0,
+                    cell.1,
+                    cell.2,
+                    cell.3,
+                    10,
+                    ACCENT_DEEP,
+                    255,
+                    Corners::ALL,
+                );
             } else {
-                c.rrect_aa(cell.0, cell.1, cell.2, cell.3, 10, rgb(255, 255, 255), 16, Corners::ALL);
+                c.rrect_aa(
+                    cell.0,
+                    cell.1,
+                    cell.2,
+                    cell.3,
+                    10,
+                    rgb(255, 255, 255),
+                    16,
+                    Corners::ALL,
+                );
             }
             let tcol = if k == sel { rgb(255, 255, 255) } else { TEXT };
             let lh = c.lh(&f.ui_bold);
-            c.draw_text_fit(&f.ui_bold, cell.0 + 10, cell.1 + 10, cell.2 - 20, w.title, tcol, 255);
+            c.draw_text_fit(
+                &f.ui_bold,
+                cell.0 + 10,
+                cell.1 + 10,
+                cell.2 - 20,
+                w.title,
+                tcol,
+                255,
+            );
             if w.is_minimized() {
-                c.draw_text(&f.small, cell.0 + 10, cell.1 + 10 + lh + 2, "minimised", if k == sel { TEXT } else { TEXT_DIM }, 255);
+                c.draw_text(
+                    &f.small,
+                    cell.0 + 10,
+                    cell.1 + 10 + lh + 2,
+                    "minimised",
+                    if k == sel { TEXT } else { TEXT_DIM },
+                    255,
+                );
             }
         }
     }
@@ -247,33 +427,101 @@ impl Desk {
         }
         let card = l.card;
         c.shadow_soft(card.0, card.1, card.2, card.3, 20, 10, 32, 150);
-        c.rrect_aa(card.0, card.1, card.2, card.3, 20, rgb(24, 26, 38), 225, Corners::ALL);
-        c.rrect_stroke(card.0, card.1, card.2, card.3, 20, 1, rgb(255, 255, 255), 40, Corners::ALL);
+        c.rrect_aa(
+            card.0,
+            card.1,
+            card.2,
+            card.3,
+            20,
+            rgb(24, 26, 38),
+            225,
+            Corners::ALL,
+        );
+        c.rrect_stroke(
+            card.0,
+            card.1,
+            card.2,
+            card.3,
+            20,
+            1,
+            rgb(255, 255, 255),
+            40,
+            Corners::ALL,
+        );
         // avatar: a disc with the initial
         let (ax, ay, ar) = l.avatar;
-        c.rrect_grad_aa(ax - ar, ay - ar, 2 * ar, 2 * ar, ar, ACCENT, ACCENT_DEEP, 255, Corners::ALL);
+        c.rrect_grad_aa(
+            ax - ar,
+            ay - ar,
+            2 * ar,
+            2 * ar,
+            ar,
+            ACCENT,
+            ACCENT_DEEP,
+            255,
+            Corners::ALL,
+        );
         let who = if locked {
             self.user().map(|u| u.name.as_str()).unwrap_or("")
         } else {
             self.login.name.as_str()
         };
-        let initial: String = who.chars().next().map(|ch| ch.to_ascii_uppercase()).into_iter().collect();
+        let initial: String = who
+            .chars()
+            .next()
+            .map(|ch| ch.to_ascii_uppercase())
+            .into_iter()
+            .collect();
         if !initial.is_empty() {
-            c.text_centered(&f.display, ax, ay - c.lh(&f.display) / 2, &initial, rgb(255, 255, 255));
+            c.text_centered(
+                &f.display,
+                ax,
+                ay - c.lh(&f.display) / 2,
+                &initial,
+                rgb(255, 255, 255),
+            );
         }
         if locked {
-            c.text_centered(&f.ui_bold, l.name.0 + l.name.2 / 2, l.name.1 + (l.name.3 - c.lh(&f.ui_bold)) / 2, who, TEXT);
+            c.text_centered(
+                &f.ui_bold,
+                l.name.0 + l.name.2 / 2,
+                l.name.1 + (l.name.3 - c.lh(&f.ui_bold)) / 2,
+                who,
+                TEXT,
+            );
         } else {
             for (i, r) in &l.chips {
                 let on = self.login.selected() == Some(*i);
                 if on {
                     c.rrect_aa(r.0, r.1, r.2, r.3, r.3 / 2, ACCENT_DEEP, 255, Corners::ALL);
                 } else {
-                    c.rrect_aa(r.0, r.1, r.2, r.3, r.3 / 2, rgb(255, 255, 255), 22, Corners::ALL);
+                    c.rrect_aa(
+                        r.0,
+                        r.1,
+                        r.2,
+                        r.3,
+                        r.3 / 2,
+                        rgb(255, 255, 255),
+                        22,
+                        Corners::ALL,
+                    );
                 }
-                c.text_centered(&f.ui, r.0 + r.2 / 2, r.1 + (r.3 - c.lh(&f.ui)) / 2, &self.login.users[*i], if on { rgb(255, 255, 255) } else { TEXT });
+                c.text_centered(
+                    &f.ui,
+                    r.0 + r.2 / 2,
+                    r.1 + (r.3 - c.lh(&f.ui)) / 2,
+                    &self.login.users[*i],
+                    if on { rgb(255, 255, 255) } else { TEXT },
+                );
             }
-            self.field(c, l.name, &self.login.name, "User name", false, self.login.focus == Field::Name && !busy);
+            self.field(
+                c,
+                l.name,
+                &self.login.name,
+                "User name",
+                false,
+                self.login.focus == Field::Name && !busy,
+            );
         }
         self.field(
             c,
@@ -292,33 +540,91 @@ impl Desk {
         } else {
             "Sign in"
         };
-        c.rrect_grad_aa(b.0, b.1, b.2, b.3, 10, ACCENT, ACCENT_DEEP, if busy { 150 } else { 255 }, Corners::ALL);
-        c.text_centered(&f.ui_bold, b.0 + b.2 / 2, b.1 + (b.3 - c.lh(&f.ui_bold)) / 2, label, rgb(255, 255, 255));
+        c.rrect_grad_aa(
+            b.0,
+            b.1,
+            b.2,
+            b.3,
+            10,
+            ACCENT,
+            ACCENT_DEEP,
+            if busy { 150 } else { 255 },
+            Corners::ALL,
+        );
+        c.text_centered(
+            &f.ui_bold,
+            b.0 + b.2 / 2,
+            b.1 + (b.3 - c.lh(&f.ui_bold)) / 2,
+            label,
+            rgb(255, 255, 255),
+        );
         if locked {
             let r = l.logout;
             c.rrect_aa(r.0, r.1, r.2, r.3, 10, rgb(255, 255, 255), 20, Corners::ALL);
-            c.text_centered(&f.ui, r.0 + r.2 / 2, r.1 + (r.3 - c.lh(&f.ui)) / 2, "Log out", TEXT);
+            c.text_centered(
+                &f.ui,
+                r.0 + r.2 / 2,
+                r.1 + (r.3 - c.lh(&f.ui)) / 2,
+                "Log out",
+                TEXT,
+            );
         }
         // the message
         let n = l.notice;
         let (text, col) = match self.login.notice {
-            Some(notice) => (notice.text(self.now_ms), if notice.is_lock() { WARN } else { ERROR }),
+            Some(notice) => (
+                notice.text(self.now_ms),
+                if notice.is_lock() { WARN } else { ERROR },
+            ),
             None if locked => (String::from("Enter your password to unlock"), TEXT_FAINT),
-            None => (String::from("Choose an account and enter its password"), TEXT_FAINT),
+            None => (
+                String::from("Choose an account and enter its password"),
+                TEXT_FAINT,
+            ),
         };
         self.centered_fit(c, &f.ui, n, &text, col);
         if !locked {
             for (r, label) in [(l.shutdown, "Shut down"), (l.restart, "Restart")] {
                 c.shadow_soft(r.0, r.1, r.2, r.3, 12, 4, 12, 70);
                 c.rrect_aa(r.0, r.1, r.2, r.3, 12, rgb(24, 26, 38), 220, Corners::ALL);
-                c.rrect_stroke(r.0, r.1, r.2, r.3, 12, 1, rgb(255, 255, 255), 40, Corners::ALL);
-                c.text_centered(&f.ui, r.0 + r.2 / 2, r.1 + (r.3 - c.lh(&f.ui)) / 2, label, TEXT);
+                c.rrect_stroke(
+                    r.0,
+                    r.1,
+                    r.2,
+                    r.3,
+                    12,
+                    1,
+                    rgb(255, 255, 255),
+                    40,
+                    Corners::ALL,
+                );
+                c.text_centered(
+                    &f.ui,
+                    r.0 + r.2 / 2,
+                    r.1 + (r.3 - c.lh(&f.ui)) / 2,
+                    label,
+                    TEXT,
+                );
             }
         }
-        c.text_row(&f.small, PAD, self.h - 28, 20, &format!("Ferrite OS {}", self.version), TEXT_FAINT);
+        c.text_row(
+            &f.small,
+            PAD,
+            self.h - 28,
+            20,
+            &format!("Ferrite OS {}", self.version),
+            TEXT_FAINT,
+        );
     }
 
-    fn centered_fit<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Gx<'_, S>, font: &Font<'_>, r: R, text: &str, col: u32) {
+    fn centered_fit<S: AsRef<[u32]> + AsMut<[u32]>>(
+        &self,
+        c: &mut Gx<'_, S>,
+        font: &Font<'_>,
+        r: R,
+        text: &str,
+        col: u32,
+    ) {
         let tw = self.tw(font, text);
         let y = r.1 + (r.3 - c.lh(font)) / 2;
         if tw <= r.2 {
@@ -329,13 +635,31 @@ impl Desk {
     }
 
     /// A text field; the password field shows dots for the characters typed.
-    fn field<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Gx<'_, S>, r: R, text: &str, hint: &str, secret: bool, focused: bool) {
+    fn field<S: AsRef<[u32]> + AsMut<[u32]>>(
+        &self,
+        c: &mut Gx<'_, S>,
+        r: R,
+        text: &str,
+        hint: &str,
+        secret: bool,
+        focused: bool,
+    ) {
         let f = &self.fonts.ui;
         c.rrect_aa(r.0, r.1, r.2, r.3, 10, rgb(14, 15, 21), 255, Corners::ALL);
         if focused {
             c.rrect_stroke(r.0, r.1, r.2, r.3, 10, 2, ACCENT, 255, Corners::ALL);
         } else {
-            c.rrect_stroke(r.0, r.1, r.2, r.3, 10, 1, rgb(255, 255, 255), 40, Corners::ALL);
+            c.rrect_stroke(
+                r.0,
+                r.1,
+                r.2,
+                r.3,
+                10,
+                1,
+                rgb(255, 255, 255),
+                40,
+                Corners::ALL,
+            );
         }
         let ty = r.1 + (r.3 - c.lh(f)) / 2;
         let mut end = r.0 + 14;
@@ -347,7 +671,13 @@ impl Desk {
                 let fit = ((r.2 - 28) / 12).max(1) as usize;
                 let shown = n.min(fit);
                 for i in 0..shown {
-                    c.disc16(f16(r.0 + 14 + 5 + i as i32 * 12), f16(r.1 + r.3 / 2), f16(4), TEXT, 255);
+                    c.disc16(
+                        f16(r.0 + 14 + 5 + i as i32 * 12),
+                        f16(r.1 + r.3 / 2),
+                        f16(4),
+                        TEXT,
+                        255,
+                    );
                 }
                 end = r.0 + 14 + shown as i32 * 12;
             }

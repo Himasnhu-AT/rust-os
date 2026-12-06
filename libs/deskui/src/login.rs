@@ -21,7 +21,9 @@ pub enum Notice {
     /// Wrong name or password (the two are not told apart).
     Denied,
     /// Too many recent failures for this name; the lock ends at this uptime (ms).
-    Locked { until_ms: u64 },
+    Locked {
+        until_ms: u64,
+    },
     /// The lockout table is full of locked names.
     TableFull,
     PasswordTooLong,
@@ -318,7 +320,9 @@ mod tests {
         let now = 10_000;
         let all = [
             AuthError::Denied,
-            AuthError::Locked { retry_after_ms: 2_500 },
+            AuthError::Locked {
+                retry_after_ms: 2_500,
+            },
             AuthError::Busy,
             AuthError::PasswordTooLong,
             AuthError::ScratchTooSmall,

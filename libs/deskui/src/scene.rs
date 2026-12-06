@@ -73,7 +73,10 @@ pub fn demo_desk_at(scale: i32) -> Desk {
     d.term.prompt = "alice@ferrite:~$ ".into();
     d.term.input = "uname -a".into();
     d.frames = 1_234;
-    d.adopt_session_unchecked("alice", perm::Cred::new(1000, 100, &[10]).expect("demo credential"));
+    d.adopt_session_unchecked(
+        "alice",
+        perm::Cred::new(1000, 100, &[10]).expect("demo credential"),
+    );
     d.tick(754_250, demo_stats);
     let (x, y, w, h) = d.dock_icon(1);
     d.pointer_to(x + w / 2, y + h / 2);
@@ -105,7 +108,7 @@ pub fn demo_checksum_2x() -> u64 {
 }
 
 /// The expected checksum, pinned by `libs/deskui/tests/render.rs` and checked at boot by `wm-demo`.
-pub const DESK_CHECKSUM: u64 = 12699787732881517089;
+pub const DESK_CHECKSUM: u64 = 11151975323139616209;
 
 /// The expected 2x checksum, pinned by `libs/deskui/tests/hidpi.rs`.
-pub const DESK_CHECKSUM_2X: u64 = 6154134468839155469;
+pub const DESK_CHECKSUM_2X: u64 = 7825058523928899269;

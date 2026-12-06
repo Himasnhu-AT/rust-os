@@ -1,2 +1,2 @@
-cargo:rustc-link-arg-bins=-T/Users/himanshu/codes/rust-os/.claude/worktrees/agent-af5c6c46b9ac44439/userland/user.ld
+cargo:rustc-link-arg-bins=-T/Users/himanshu/codes/rust-os/.claude/worktrees/agent-a12aaa44d9c641b56/userland/user.ld
 cargo:rerun-if-changed=user.ld

@@ -64,7 +64,11 @@ impl Win {
         self.minimized
     }
     fn contains(&self, px: i32, py: i32) -> bool {
-        !self.minimized && px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+        !self.minimized
+            && px >= self.x
+            && px < self.x + self.w
+            && py >= self.y
+            && py < self.y + self.h
     }
 }
 
@@ -112,7 +116,10 @@ pub enum Net {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Event {
     /// Someone signed in: start their session.
-    LoggedIn { name: String, cred: Cred },
+    LoggedIn {
+        name: String,
+        cred: Cred,
+    },
     /// The session ended (its Terminal must be dropped).
     LoggedOut,
     Locked,
@@ -440,8 +447,11 @@ impl Desk {
     }
 
     fn request_power(&mut self, restart: bool) {
-        self.events
-            .push(if restart { Event::Restart } else { Event::Shutdown });
+        self.events.push(if restart {
+            Event::Restart
+        } else {
+            Event::Shutdown
+        });
     }
 
     // ---- geometry ------------------------------------------------------------------------
@@ -614,7 +624,11 @@ impl Desk {
 
     /// Opens (or closes, when open) the quick-settings popup.
     pub fn toggle_quick(&mut self) {
-        let p = if self.popup == Popup::Quick { Popup::None } else { Popup::Quick };
+        let p = if self.popup == Popup::Quick {
+            Popup::None
+        } else {
+            Popup::Quick
+        };
         self.set_popup(p);
     }
 
@@ -623,7 +637,11 @@ impl Desk {
         if self.user.is_none() || self.mode != Mode::Desktop {
             return;
         }
-        let p = if self.popup == Popup::User { Popup::None } else { Popup::User };
+        let p = if self.popup == Popup::User {
+            Popup::None
+        } else {
+            Popup::User
+        };
         self.set_popup(p);
     }
 
@@ -832,7 +850,9 @@ impl Desk {
                     return true;
                 }
                 let bar = self.bar_layout();
-                if my < TOP_BAR && (contains(bar.tray, mx, my) || bar.user.is_some_and(|u| contains(u, mx, my))) {
+                if my < TOP_BAR
+                    && (contains(bar.tray, mx, my) || bar.user.is_some_and(|u| contains(u, mx, my)))
+                {
                     return false; // the toggles handle it
                 }
                 self.set_popup(Popup::None);
@@ -849,7 +869,9 @@ impl Desk {
                     return true;
                 }
                 let bar = self.bar_layout();
-                if my < TOP_BAR && (contains(bar.tray, mx, my) || bar.user.is_some_and(|u| contains(u, mx, my))) {
+                if my < TOP_BAR
+                    && (contains(bar.tray, mx, my) || bar.user.is_some_and(|u| contains(u, mx, my)))
+                {
                     return false;
                 }
                 self.set_popup(Popup::None);
@@ -866,7 +888,8 @@ impl Desk {
             self.mixer.toggle_mute().is_ok()
         } else if contains(q.slider, mx, my) {
             // the track spans the slider rectangle; the click position is the volume
-            let v = ((mx - q.slider.0).clamp(0, q.slider.2) * audio::MAX_VOLUME as i32 / q.slider.2.max(1)) as u8;
+            let v = ((mx - q.slider.0).clamp(0, q.slider.2) * audio::MAX_VOLUME as i32
+                / q.slider.2.max(1)) as u8;
             self.mixer.set_volume(v).is_ok()
         } else {
             false
@@ -1045,7 +1068,11 @@ impl Desk {
             (_, true) => {
                 self.damage_switcher();
                 if let Some(s) = &mut self.switcher {
-                    s.sel = if backwards { (s.sel + n - 1) % n } else { (s.sel + 1) % n };
+                    s.sel = if backwards {
+                        (s.sel + n - 1) % n
+                    } else {
+                        (s.sel + 1) % n
+                    };
                 }
                 self.damage_switcher();
             }
@@ -1108,7 +1135,10 @@ impl Desk {
     /// [`Desk::tick`], after the "signing in" state was painted.
     fn submit(&mut self) {
         let name = if self.mode == Mode::Locked {
-            self.user.as_ref().map(|u| u.name.clone()).unwrap_or_default()
+            self.user
+                .as_ref()
+                .map(|u| u.name.clone())
+                .unwrap_or_default()
         } else {
             self.login.name.clone()
         };
@@ -1213,7 +1243,11 @@ impl Desk {
                 }
                 Mode::Login | Mode::Locked => {
                     let l = self.login_layout();
-                    let f = if self.login.focus == Field::Name && self.mode == Mode::Login { l.name } else { l.pass };
+                    let f = if self.login.focus == Field::Name && self.mode == Mode::Login {
+                        l.name
+                    } else {
+                        l.pass
+                    };
                     self.damage.add(rr(f));
                 }
             }

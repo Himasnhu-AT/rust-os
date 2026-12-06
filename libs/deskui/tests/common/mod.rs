@@ -74,7 +74,6 @@ pub fn write_out(name: &str, bytes: &[u8]) {
         .unwrap();
 }
 
-
 use authd::argon2::{Params, ZERO_BLOCK};
 use authd::auth::Authenticator;
 use authd::defaults::{DEV_POLICY, render};

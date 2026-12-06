@@ -3,10 +3,10 @@
 //! Everything is drawn through the canvas clip, so painting with the clip set to a damaged
 //! rectangle gives exactly the pixels a full repaint would put there.
 use crate::desk::{DOCK, Desk, Kind, Mode, Stats, Win, fmt_mib, fmt_uptime};
+use crate::gx::Gx;
 use crate::icons;
 use crate::theme::*;
 use alloc::{format, string::String, vec::Vec};
-use crate::gx::Gx;
 use gfx::{Corners, Font, Fonts, Q6, rgb};
 
 const ABOUT_W: i32 = 440;
@@ -33,7 +33,11 @@ fn a_lines(f: &Font<'_>, scale: i32, text: &'static str, width: i32) -> Vec<&'st
 }
 
 /// The About rows laid out for a window `win_w` wide: label and the wrapped value lines.
-pub(crate) fn about_rows(f: &Fonts, scale: i32, win_w: i32) -> Vec<(&'static str, Vec<&'static str>)> {
+pub(crate) fn about_rows(
+    f: &Fonts,
+    scale: i32,
+    win_w: i32,
+) -> Vec<(&'static str, Vec<&'static str>)> {
     let vw = win_w - 2 * PAD - ABOUT_LABEL_W;
     ABOUT_ROWS
         .iter()

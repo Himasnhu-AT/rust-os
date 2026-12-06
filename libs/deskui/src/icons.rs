@@ -1,6 +1,6 @@
 //! Vector dock icons drawn from anti-aliased primitives (no bitmaps).
-use crate::theme::*;
 use crate::gx::Gx;
+use crate::theme::*;
 use gfx::{Corners, rgb};
 
 /// Pixels to 1/16 pixel units.

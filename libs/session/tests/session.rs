@@ -79,10 +79,16 @@ fn sign_in(d: &mut Desk, vfs: Vfs, who: &str, pw: &str, now: &mut u64) -> (Termi
     *now += 100;
     d.tick(*now, stats);
     let ev = d.take_events();
-    let Some(Event::LoggedIn { name, cred }) = ev.into_iter().find(|e| matches!(e, Event::LoggedIn { .. })) else {
+    let Some(Event::LoggedIn { name, cred }) =
+        ev.into_iter().find(|e| matches!(e, Event::LoggedIn { .. }))
+    else {
         panic!("{who} did not sign in: {:?}", d.login_notice());
     };
-    let home = if cred.is_root() { "/root".to_string() } else { format!("/home/{name}") };
+    let home = if cred.is_root() {
+        "/root".to_string()
+    } else {
+        format!("/home/{name}")
+    };
     let t = Terminal::open(vfs, &name, cred, &home);
     let mut term = TermBuf::new();
     t.sync(&mut term);
@@ -142,7 +148,9 @@ fn alice_works_in_her_home_and_cannot_touch_the_system() {
     ] {
         let o = run(&mut t, &mut term, cmd);
         assert!(
-            o.to_lowercase().contains("permission denied") || o.contains("not permitted") || o.contains("denied"),
+            o.to_lowercase().contains("permission denied")
+                || o.contains("not permitted")
+                || o.contains("denied"),
             "{cmd}: {o:?}"
         );
     }
@@ -190,14 +198,21 @@ fn sessions_do_not_leak_into_each_other_and_files_persist() {
     // alice's file is there but private
     let o = run(&mut b, &mut bterm, "cat /home/alice/private.txt");
     assert!(o.to_lowercase().contains("denied"), "{o}");
-    assert!(run(&mut b, &mut bterm, "ls /home/alice").to_lowercase().contains("denied"));
+    assert!(
+        run(&mut b, &mut bterm, "ls /home/alice")
+            .to_lowercase()
+            .contains("denied")
+    );
     run(&mut b, &mut bterm, "echo b > bob.txt");
     type_line(&mut b, &mut bterm, "exit");
     let vfs = b.close();
     d.logout();
     // root sees both
     let (mut r, mut rterm) = sign_in(&mut d, vfs, "root", "ferrite", &mut now);
-    assert_eq!(run(&mut r, &mut rterm, "cat /home/alice/private.txt"), "secret");
+    assert_eq!(
+        run(&mut r, &mut rterm, "cat /home/alice/private.txt"),
+        "secret"
+    );
     assert_eq!(run(&mut r, &mut rterm, "cat /home/bob/bob.txt"), "b");
 }
 

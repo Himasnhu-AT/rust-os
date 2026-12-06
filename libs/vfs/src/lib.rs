@@ -526,7 +526,11 @@ impl Vfs {
         };
         self.need_dir_write(dir)?;
         let d = self.node(dir)?;
-        if d.mode & 0o1000 != 0 && !c.is_root() && c.uid() != d.uid && c.uid() != self.node(child)?.uid {
+        if d.mode & 0o1000 != 0
+            && !c.is_root()
+            && c.uid() != d.uid
+            && c.uid() != self.node(child)?.uid
+        {
             return Err(Errno::Access);
         }
         Ok(())
@@ -1151,13 +1155,19 @@ mod tests {
         as_user(&mut v, 1000, 100);
         assert_eq!(v.read_file("/", "/etc/shadow"), Err(Errno::Access));
         assert_eq!(v.read_file("/", "/etc/passwd").unwrap(), b"x");
-        assert_eq!(v.write_file("/", "/etc/passwd", b"y", false), Err(Errno::Access));
+        assert_eq!(
+            v.write_file("/", "/etc/passwd", b"y", false),
+            Err(Errno::Access)
+        );
         assert_eq!(v.truncate("/", "/etc/passwd", 0), Err(Errno::Access));
         assert_eq!(v.touch("/", "/etc/passwd"), Err(Errno::Access));
         // search is denied on a 0700 directory of another user, also for stat and nested paths
         assert_eq!(v.resolve("/", "/root/x", true), Err(Errno::Access));
         assert_eq!(v.resolve("/", "/home/bob/file", true), Err(Errno::Access));
-        assert_eq!(v.write_file("/", "/home/bob/f", b"1", false), Err(Errno::Access));
+        assert_eq!(
+            v.write_file("/", "/home/bob/f", b"1", false),
+            Err(Errno::Access)
+        );
         let root_dir = v.resolve("/", "/root", true).unwrap();
         assert_eq!(v.readdir(root_dir), Err(Errno::Access));
     }
@@ -1166,10 +1176,14 @@ mod tests {
     fn creating_needs_write_on_the_parent_and_the_new_node_belongs_to_the_user() {
         let mut v = session_fs();
         as_user(&mut v, 1000, 100);
-        assert_eq!(v.write_file("/", "/etc/new", b"1", false), Err(Errno::Access));
+        assert_eq!(
+            v.write_file("/", "/etc/new", b"1", false),
+            Err(Errno::Access)
+        );
         assert_eq!(v.mkdir("/", "/new", 0o755), Err(Errno::Access));
         assert_eq!(v.symlink("/x", "/", "/etc/ln"), Err(Errno::Access));
-        v.write_file("/", "/home/alice/a.txt", b"hi", false).unwrap();
+        v.write_file("/", "/home/alice/a.txt", b"hi", false)
+            .unwrap();
         v.mkdir("/", "/home/alice/d", 0o755).unwrap();
         for p in ["/home/alice/a.txt", "/home/alice/d"] {
             let s = v.stat("/", p, true).unwrap();
@@ -1177,7 +1191,8 @@ mod tests {
         }
         // the owner can read back what they wrote (mode 0644 and owner rw)
         assert_eq!(v.read_file("/", "/home/alice/a.txt").unwrap(), b"hi");
-        v.write_file("/", "/home/alice/a.txt", b" there", true).unwrap();
+        v.write_file("/", "/home/alice/a.txt", b" there", true)
+            .unwrap();
     }
 
     #[test]
@@ -1185,7 +1200,10 @@ mod tests {
         let mut v = session_fs();
         as_user(&mut v, 1000, 100);
         assert_eq!(v.unlink("/", "/etc/data"), Err(Errno::Access));
-        assert_eq!(v.rename("/", "/etc/data", "/home/alice/p"), Err(Errno::Access));
+        assert_eq!(
+            v.rename("/", "/etc/data", "/home/alice/p"),
+            Err(Errno::Access)
+        );
         v.write_file("/", "/home/alice/a", b"1", false).unwrap();
         assert_eq!(v.rename("/", "/home/alice/a", "/etc/a"), Err(Errno::Access));
         v.rename("/", "/home/alice/a", "/home/alice/b").unwrap();
@@ -1203,7 +1221,10 @@ mod tests {
         as_user(&mut v, 1001, 100);
         v.write_file("/", "/tmp/bob", b"b", false).unwrap();
         assert_eq!(v.unlink("/", "/tmp/alice"), Err(Errno::Access));
-        assert_eq!(v.rename("/", "/tmp/alice", "/tmp/stolen"), Err(Errno::Access));
+        assert_eq!(
+            v.rename("/", "/tmp/alice", "/tmp/stolen"),
+            Err(Errno::Access)
+        );
         assert_eq!(v.rename("/", "/tmp/bob", "/tmp/alice"), Err(Errno::Access));
         v.unlink("/", "/tmp/bob").unwrap();
         // root may remove anything
@@ -1218,8 +1239,14 @@ mod tests {
         v.write_file("/", "/home/alice/a", b"1", false).unwrap();
         v.chmod("/", "/home/alice/a", 0o600).unwrap();
         assert_eq!(v.chmod("/", "/etc/passwd", 0o666), Err(Errno::Perm));
-        assert_eq!(v.chown("/", "/home/alice/a", Some(1001), None), Err(Errno::Perm));
-        assert_eq!(v.chown("/", "/etc/passwd", None, Some(100)), Err(Errno::Perm));
+        assert_eq!(
+            v.chown("/", "/home/alice/a", Some(1001), None),
+            Err(Errno::Perm)
+        );
+        assert_eq!(
+            v.chown("/", "/etc/passwd", None, Some(100)),
+            Err(Errno::Perm)
+        );
         v.cred = Some(Cred::ROOT);
         v.chown("/", "/home/alice/a", Some(1001), None).unwrap();
         v.chmod("/", "/etc/passwd", 0o640).unwrap();

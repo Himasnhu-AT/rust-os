@@ -97,6 +97,12 @@ fn tray_popups_and_switcher_are_written_for_inspection() {
     // minimise the monitor, then Alt-Tab
     d.key(Key::Escape, NOMODS);
     d.minimize(deskui::Kind::Monitor);
-    d.key(Key::Tab, Mods { alt: true, ..NOMODS });
+    d.key(
+        Key::Tab,
+        Mods {
+            alt: true,
+            ..NOMODS
+        },
+    );
     shot(&mut d, "alt-tab.png");
 }

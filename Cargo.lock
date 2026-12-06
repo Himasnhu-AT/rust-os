@@ -90,6 +90,7 @@ dependencies = [
 name = "kernel"
 version = "0.0.3"
 dependencies = [
+ "authd",
  "blkdev",
  "conin",
  "deskui",
@@ -100,7 +101,9 @@ dependencies = [
  "kvm",
  "linked_list_allocator",
  "net",
+ "perm",
  "psinfo",
+ "session",
  "spawnargs",
  "spin",
 ]

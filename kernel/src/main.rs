@@ -17,6 +17,7 @@ mod irq;
 mod mm;
 mod negtest;
 mod netdev;
+mod power;
 mod proc;
 mod sched;
 mod semihosting;

@@ -41,7 +41,12 @@ impl<'a, S: AsRef<[u32]> + AsMut<[u32]>> Gx<'a, S> {
     pub fn clip_rect(&self) -> (i32, i32, i32, i32) {
         let (x0, y0, x1, y1) = self.c.clip_rect();
         let s = self.s;
-        (x0.div_euclid(s), y0.div_euclid(s), (x1 + s - 1).div_euclid(s), (y1 + s - 1).div_euclid(s))
+        (
+            x0.div_euclid(s),
+            y0.div_euclid(s),
+            (x1 + s - 1).div_euclid(s),
+            (y1 + s - 1).div_euclid(s),
+        )
     }
 
     pub fn set_clip(&mut self, x: i32, y: i32, w: i32, h: i32) {
@@ -98,7 +103,8 @@ impl<'a, S: AsRef<[u32]> + AsMut<[u32]>> Gx<'a, S> {
         k: Corners,
     ) {
         let s = self.s;
-        self.c.rrect_grad_aa(x * s, y * s, w * s, h * s, r * s, c0, c1, a, k);
+        self.c
+            .rrect_grad_aa(x * s, y * s, w * s, h * s, r * s, c0, c1, a, k);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -115,20 +121,33 @@ impl<'a, S: AsRef<[u32]> + AsMut<[u32]>> Gx<'a, S> {
         k: Corners,
     ) {
         let s = self.s;
-        self.c.rrect_stroke(x * s, y * s, w * s, h * s, r * s, t * s, c, a, k);
+        self.c
+            .rrect_stroke(x * s, y * s, w * s, h * s, r * s, t * s, c, a, k);
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn shadow_soft(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, dy: i32, blur: i32, a: u32) {
+    pub fn shadow_soft(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        r: i32,
+        dy: i32,
+        blur: i32,
+        a: u32,
+    ) {
         let s = self.s;
-        self.c.shadow_soft(x * s, y * s, w * s, h * s, r * s, dy * s, blur * s, a);
+        self.c
+            .shadow_soft(x * s, y * s, w * s, h * s, r * s, dy * s, blur * s, a);
     }
 
     /// Capsule with all coordinates and the width in 1/16 logical pixels.
     #[allow(clippy::too_many_arguments)]
     pub fn capsule16(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, wd: i32, c: u32, a: u32) {
         let s = self.s;
-        self.c.capsule16(x0 * s, y0 * s, x1 * s, y1 * s, wd * s, c, a);
+        self.c
+            .capsule16(x0 * s, y0 * s, x1 * s, y1 * s, wd * s, c, a);
     }
 
     /// Disc with centre and radius in 1/16 logical pixels.
@@ -176,14 +195,31 @@ impl<'a, S: AsRef<[u32]> + AsMut<[u32]>> Gx<'a, S> {
     }
 
     /// Like [`Gx::draw_text`] with the start in logical q6 units; returns the pen in logical q6.
-    pub fn draw_text_q6(&mut self, f: &Font<'_>, x_q6: i32, y: i32, t: &str, col: u32, a: u32) -> i32 {
+    pub fn draw_text_q6(
+        &mut self,
+        f: &Font<'_>,
+        x_q6: i32,
+        y: i32,
+        t: &str,
+        col: u32,
+        a: u32,
+    ) -> i32 {
         let s = self.s;
         self.c.draw_text_q6(f, x_q6 * s, y * s, t, col, a) / s
     }
 
     /// Draws `t` into at most `max_w` logical pixels, ending in an ellipsis when it does not fit.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_text_fit(&mut self, f: &Font<'_>, x: i32, y: i32, max_w: i32, t: &str, col: u32, a: u32) -> i32 {
+    pub fn draw_text_fit(
+        &mut self,
+        f: &Font<'_>,
+        x: i32,
+        y: i32,
+        max_w: i32,
+        t: &str,
+        col: u32,
+        a: u32,
+    ) -> i32 {
         let s = self.s;
         let end = self.c.draw_text_fit(f, x * s, y * s, max_w * s, t, col, a);
         (end + s - 1) / s

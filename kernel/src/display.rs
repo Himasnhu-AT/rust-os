@@ -129,7 +129,11 @@ impl Display {
                 // lies inside the w*h pixels the screen uses, and src does not overlap the
                 // framebuffer (it is a separate heap allocation).
                 unsafe {
-                    core::ptr::copy_nonoverlapping(src.as_ptr(), self.fb.add(y * pw + x0), src.len());
+                    core::ptr::copy_nonoverlapping(
+                        src.as_ptr(),
+                        self.fb.add(y * pw + x0),
+                        src.len(),
+                    );
                 }
             }
             bounds = Some(match bounds {
@@ -138,7 +142,13 @@ impl Display {
             });
         }
         if let (Some((x0, y0, x1, y1)), Backend::Gpu(g)) = (bounds, &mut self.backend) {
-            g.flush_rect(x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32, self.w);
+            g.flush_rect(
+                x0 as u32,
+                y0 as u32,
+                (x1 - x0) as u32,
+                (y1 - y0) as u32,
+                self.w,
+            );
         }
     }
 }

@@ -30,8 +30,32 @@ pub fn unix_time() -> u64 {
 
 pub struct KernelHost {
     pub screen: (u32, u32),
+    /// The desktop's windows as processes; kernel threads are added when the list is asked for.
     pub procs: Vec<Proc>,
     pub killed: Vec<u32>,
+}
+
+/// Kernel threads as the processes `ps` shows (pid 500 + thread id), then the kernel itself.
+fn kernel_procs() -> Vec<Proc> {
+    crate::sched::snapshot()
+        .into_iter()
+        .map(|(id, name, st, ticks)| Proc {
+            pid: 500 + id,
+            name,
+            state: match st {
+                crate::sched::State::Running | crate::sched::State::Ready => 'R',
+                crate::sched::State::Sleeping(_) | crate::sched::State::Blocked => 'S',
+                crate::sched::State::Dead => 'Z',
+            },
+            mem_kib: 64 + ticks / 1000,
+        })
+        .chain(core::iter::once(Proc {
+            pid: 1,
+            name: "kernel".into(),
+            state: 'R',
+            mem_kib: 1024,
+        }))
+        .collect()
 }
 
 impl Host for KernelHost {
@@ -57,19 +81,26 @@ impl Host for KernelHost {
         crate::sched::without_irq(|| KLOG.lock().clone())
     }
     fn processes(&self) -> Vec<Proc> {
-        self.procs.clone()
+        let mut all = self.procs.clone();
+        all.extend(kernel_procs());
+        all
     }
     fn kill(&mut self, pid: u32) -> bool {
-        if pid > 1 && self.procs.iter().any(|p| p.pid == pid) {
+        if pid > 1 && self.processes().iter().any(|p| p.pid == pid) {
             self.killed.push(pid);
             true
         } else {
             false
         }
     }
-    fn power(&mut self, _reboot: bool) {
-        klog("power off requested");
-        crate::semihosting::exit(0);
+    fn power(&mut self, reboot: bool) {
+        // PSCI does not return on success; a failure is reported to the log and the shell goes on
+        let e = if reboot {
+            crate::power::restart()
+        } else {
+            crate::power::power_off()
+        };
+        klog(&alloc::format!("power request failed: {e}"));
     }
     fn spawn_demo(&mut self, name: &str) -> Result<u32, String> {
         crate::proc::spawn_demo(name)
@@ -128,6 +159,7 @@ pub fn probe_dtb(x0: usize) {
         .unwrap_or_else(|e| panic!("bad boot argument in '{bootargs}': {e:?}"));
     LOGIN_TEST.store(opts.login_test, core::sync::atomic::Ordering::Relaxed);
     LOGIN.store(opts.login, core::sync::atomic::Ordering::Relaxed);
+    crate::power::set_conduit(f.string("psci", "method"));
     let (base, size) = f.memory().expect("device tree has no memory node");
     crate::println!(
         "dtb: {} bytes at {:#x}, model '{}', {} cpu(s), memory {:?}",

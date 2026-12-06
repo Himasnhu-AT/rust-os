@@ -238,7 +238,12 @@ impl Desk {
                 x += w + 8;
             }
         }
-        let name = (ix, cy + 104 + if locked { 0 } else { 40 }, iw, if locked { 28 } else { FIELD_H });
+        let name = (
+            ix,
+            cy + 104 + if locked { 0 } else { 40 },
+            iw,
+            if locked { 28 } else { FIELD_H },
+        );
         let pass = (ix, cy + 188 - if locked { 44 } else { 0 }, iw, FIELD_H);
         let button = (ix, pass.1 + FIELD_H + 12, iw, FIELD_H);
         let logout = (ix, button.1 + FIELD_H + 8, iw, 32);
@@ -272,7 +277,9 @@ impl Desk {
         let h = 72;
         let x = (self.w - w) / 2;
         let y = (self.h - h) / 2;
-        let cells = (0..n).map(|i| (x + 8 + i * (cw + 8), y + 8, cw, h - 16)).collect();
+        let cells = (0..n)
+            .map(|i| (x + 8 + i * (cw + 8), y + 8, cw, h - 16))
+            .collect();
         ((x, y, w, h), cells)
     }
 }

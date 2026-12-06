@@ -139,7 +139,9 @@ mod tests {
 
     fn ymdhms(u: u64) -> (i64, u8, u8, u8, u8, u8, u8) {
         let c = Civil::from_unix(u);
-        (c.year, c.month, c.day, c.hour, c.minute, c.second, c.weekday)
+        (
+            c.year, c.month, c.day, c.hour, c.minute, c.second, c.weekday,
+        )
     }
 
     #[test]
@@ -198,7 +200,10 @@ mod tests {
     fn an_unset_clock_falls_back_and_says_so() {
         assert_eq!(Wall::pick(0, 754), Wall::Uptime(754));
         assert_eq!(Wall::pick(MIN_PLAUSIBLE_UNIX - 1, 5), Wall::Uptime(5));
-        assert_eq!(Wall::pick(MIN_PLAUSIBLE_UNIX, 5), Wall::Rtc(MIN_PLAUSIBLE_UNIX));
+        assert_eq!(
+            Wall::pick(MIN_PLAUSIBLE_UNIX, 5),
+            Wall::Rtc(MIN_PLAUSIBLE_UNIX)
+        );
         assert_eq!(Wall::Uptime(754).bar_text(), "up 00:12:34 (no RTC)");
         assert!(Wall::Uptime(1).source_label().contains("No usable RTC"));
         assert!(Wall::Uptime(1).big_text().1.contains("no usable RTC"));

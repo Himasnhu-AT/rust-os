@@ -212,7 +212,12 @@ impl Shell {
             v.write_file("/", path, text.as_bytes(), false)?;
             v.chmod("/", path, mode)?;
         }
-        v.chown("/", "/etc/shadow", Some(shadow_owner.0), Some(shadow_owner.1))?;
+        v.chown(
+            "/",
+            "/etc/shadow",
+            Some(shadow_owner.0),
+            Some(shadow_owner.1),
+        )?;
         for (home, uid, gid) in homes {
             v.mkdir_p("/", home, 0o755)?;
             v.chown("/", home, Some(*uid), Some(*gid))?;
@@ -247,7 +252,16 @@ impl Shell {
         for k in self.env.keys().cloned().collect::<Vec<_>>() {
             if !matches!(
                 k.as_str(),
-                "HOME" | "USER" | "LOGNAME" | "PWD" | "SHELL" | "PATH" | "HOSTNAME" | "TERM" | "COLUMNS" | "LANG"
+                "HOME"
+                    | "USER"
+                    | "LOGNAME"
+                    | "PWD"
+                    | "SHELL"
+                    | "PATH"
+                    | "HOSTNAME"
+                    | "TERM"
+                    | "COLUMNS"
+                    | "LANG"
             ) {
                 self.env.remove(&k);
             }

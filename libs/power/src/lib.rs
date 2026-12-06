@@ -190,10 +190,7 @@ mod tests {
             text(Fake(b(42, Charge::Discharging, Some(125))).status()),
             "Battery 42%, on battery, 2h 05m left"
         );
-        assert_eq!(
-            text(b(80, Charge::Charging, None)),
-            "Battery 80%, charging"
-        );
+        assert_eq!(text(b(80, Charge::Charging, None)), "Battery 80%, charging");
         assert_eq!(text(b(100, Charge::Full, None)), "Battery 100%, full");
         let none = |mains| Status {
             mains,
