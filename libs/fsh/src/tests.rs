@@ -122,3 +122,171 @@ fn system_commands_and_unknown() {
     assert!(out(&mut s, "help").contains("grep"));
     assert!(out(&mut s, "ps aux").contains("init"));
 }
+
+// ---- strict numeric arguments: invalid numbers are errors with a non-zero status, never defaults
+
+#[test]
+fn awk_nr_patterns_strict() {
+    let mut s = sh();
+    out(&mut s, "cd /tmp; printf 'a\\nb\\nc\\n' > n3");
+    assert_eq!(out(&mut s, "awk 'NR==2 {print $1}' n3"), "b\n");
+    assert_eq!(out(&mut s, "awk 'NR>1 {print $1}' n3"), "b\nc\n");
+    assert_eq!(out(&mut s, "awk 'NR<3 {print $1}' n3"), "a\nb\n");
+    for p in ["NR==x", "NR>", "NR<abc", "NR==-1"] {
+        let (o, e) = run(&mut s, &format!("awk '{p} {{print $1}}' n3"));
+        assert_eq!(o, "", "{p}");
+        assert!(e.contains("awk: invalid number"), "{p}: {e}");
+        assert_eq!(
+            out(
+                &mut s,
+                &format!("awk '{p} {{print $1}}' n3 2>/dev/null; echo $?")
+            ),
+            "1\n"
+        );
+    }
+    let (o, e) = run(&mut s, "awk 'foo {print $1}' n3");
+    assert_eq!(o, "");
+    assert!(e.contains("unsupported pattern"));
+    let (_, e) = run(&mut s, "awk '/(/ {print}' n3");
+    assert!(e.contains("awk: invalid regex"));
+    let (_, e) = run(&mut s, "awk '{print $x}' n3");
+    assert!(e.contains("unsupported field expression"));
+}
+
+#[test]
+fn sed_addresses_strict() {
+    let mut s = sh();
+    out(&mut s, "cd /tmp; printf '1\\n2\\n3\\n4\\n' > n4");
+    assert_eq!(out(&mut s, "sed -n '2,3p' n4"), "2\n3\n");
+    assert_eq!(out(&mut s, "sed -n '3,$p' n4"), "3\n4\n");
+    assert_eq!(out(&mut s, "sed -n '2p' n4"), "2\n");
+    for script in ["2,xp", "1,2,3p", "0p", "0,2p", "1$p", "$,2p"] {
+        let (o, e) = run(&mut s, &format!("sed -n '{script}' n4"));
+        assert_eq!(o, "", "{script}");
+        assert!(e.contains("sed: invalid"), "{script}: {e}");
+        assert_eq!(
+            out(
+                &mut s,
+                &format!("sed -n '{script}' n4 2>/dev/null; echo $?")
+            ),
+            "1\n"
+        );
+    }
+}
+
+#[test]
+fn xxd_length_strict() {
+    let mut s = sh();
+    out(&mut s, "cd /tmp; printf '0123456789abcdefXYZ' > hx");
+    assert_eq!(out(&mut s, "xxd -l 16 hx").lines().count(), 1);
+    assert_eq!(out(&mut s, "xxd hx").lines().count(), 2);
+    let (o, e) = run(&mut s, "xxd -l abc hx");
+    assert_eq!(o, "");
+    assert!(e.contains("invalid length: 'abc'"));
+    assert_eq!(out(&mut s, "xxd -l -4 hx 2>/dev/null; echo $?"), "2\n");
+}
+
+#[test]
+fn history_count_strict() {
+    let mut s = sh();
+    out(&mut s, "echo a; echo b; echo c");
+    assert_eq!(out(&mut s, "history 1").lines().count(), 1);
+    let (o, e) = run(&mut s, "history abc");
+    assert_eq!(o, "");
+    assert!(e.contains("history: abc: numeric argument required"));
+    assert_eq!(out(&mut s, "history abc 2>/dev/null; echo $?"), "1\n");
+}
+
+#[test]
+fn expr_substr_strict() {
+    let mut s = sh();
+    assert_eq!(out(&mut s, "expr substr hello 2 3"), "ell\n");
+    assert_eq!(out(&mut s, "expr substr hello 0 3; echo $?"), "\n1\n");
+    let (o, e) = run(&mut s, "expr substr hello x 3");
+    assert_eq!(o, "");
+    assert!(e.contains("expr: non-integer argument"));
+    assert_eq!(
+        out(&mut s, "expr substr hello 2 y 2>/dev/null; echo $?"),
+        "2\n"
+    );
+}
+
+#[test]
+fn printf_numeric_strict() {
+    let mut s = sh();
+    assert_eq!(
+        out(&mut s, "printf '%d %x %X %o %u|' 42 255 255 8 7"),
+        "42 ff FF 10 7|"
+    );
+    assert_eq!(out(&mut s, "printf '%d %d %d|' 0x10 010 -5"), "16 8 -5|");
+    assert_eq!(out(&mut s, "printf '%d|' \"'A\""), "65|");
+    assert_eq!(out(&mut s, "printf '%d|%x|' ; echo $?"), "0|0|0\n");
+    assert_eq!(out(&mut s, "printf '%.2f|' 3.14159"), "3.14|");
+    for fmt in ["%d", "%i", "%x", "%X", "%o", "%u", "%f"] {
+        let (o, e) = run(&mut s, &format!("printf '{fmt}|' abc"));
+        assert_eq!(o, if fmt == "%f" { "0.000000|" } else { "0|" }, "{fmt}");
+        assert!(e.contains("printf: abc: invalid number"), "{fmt}: {e}");
+        assert_eq!(
+            out(
+                &mut s,
+                &format!("printf '{fmt}|' abc 2>/dev/null >/dev/null; echo $?")
+            ),
+            "1\n"
+        );
+    }
+    let (_, e) = run(&mut s, "printf '%d' 12x");
+    assert!(e.contains("12x: invalid number"));
+    let (_, e) = run(&mut s, "printf '%d' 99999999999999999999");
+    assert!(e.contains("out of range"));
+}
+
+#[test]
+fn other_numeric_args_strict() {
+    let mut s = sh();
+    out(
+        &mut s,
+        "cd /tmp; printf 'b 2\\na 1\\n' > ks; printf 'a:b:c\\n' > cf",
+    );
+    // sort -k
+    assert_eq!(out(&mut s, "sort -k2 -n ks"), "a 1\nb 2\n");
+    for k in ["x", "0", "2,y", "1,"] {
+        let (o, e) = run(&mut s, &format!("sort -k {k} ks"));
+        assert_eq!(o, "", "{k}");
+        assert!(e.contains("sort: "), "{k}: {e}");
+    }
+    // cut lists
+    assert_eq!(out(&mut s, "cut -d: -f1,3 cf"), "a:c\n");
+    for f in ["x", "0", "1,,2", "-", "3-1", "1-z"] {
+        let (o, e) = run(&mut s, &format!("cut -d: -f {f} cf"));
+        assert_eq!(o, "", "{f}");
+        assert!(e.contains("cut: "), "{f}: {e}");
+    }
+    // grep -m
+    assert_eq!(out(&mut s, "grep -m 1 [ab] ks"), "b 2\n");
+    let (_, e) = run(&mut s, "grep -m x a ks");
+    assert!(e.contains("invalid max count: 'x'"));
+    // cal
+    assert!(out(&mut s, "cal 2 2024").contains("29"));
+    let (o, e) = run(&mut s, "cal 2 abc");
+    assert_eq!(o, "");
+    assert!(e.contains("illegal numeric value: 'abc'"));
+    assert_eq!(out(&mut s, "cal 1 2 3 2>/dev/null; echo $?"), "1\n");
+    // xargs -n
+    assert_eq!(out(&mut s, "echo a b c | xargs -n 2 echo"), "a b\nc\n");
+    for n in ["x", "0"] {
+        let (o, e) = run(&mut s, &format!("echo a b | xargs -n {n} echo"));
+        assert_eq!(o, "", "{n}");
+        assert!(e.contains("invalid number for -n option"), "{n}: {e}");
+    }
+    // find -type
+    out(&mut s, "mkdir -p /tmp/ft; touch /tmp/ft/f1");
+    assert_eq!(out(&mut s, "find /tmp/ft -type f"), "/tmp/ft/f1\n");
+    let (o, e) = run(&mut s, "find /tmp/ft -type z");
+    assert_eq!(o, "");
+    assert!(e.contains("unknown argument to -type"));
+    let (_, e) = run(&mut s, "find /tmp/ft -type");
+    assert!(e.contains("missing argument"));
+    // exit
+    let (_, e) = run(&mut s, "exit abc");
+    assert!(e.contains("exit: abc: numeric argument required"));
+}
