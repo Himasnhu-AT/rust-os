@@ -21,7 +21,12 @@ const SEND_MS: u64 = 10_000;
 const ANSWER_MS: u64 = 60_000;
 
 enum Answer {
-    Granted { session: u64, cap: u64, home: [u8; MAX_HOME], home_len: usize },
+    Granted {
+        session: u64,
+        cap: u64,
+        home: [u8; MAX_HOME],
+        home_len: usize,
+    },
     Denied,
     LoggedOut,
     Locked(u64),
@@ -69,7 +74,12 @@ fn ask(req: &Request) -> Answer {
             Status::Ok if cap >= 0 => {
                 let mut home = [0u8; MAX_HOME];
                 home[..r.home.len()].copy_from_slice(r.home.as_bytes());
-                return Answer::Granted { session: r.value, cap: cap as u64, home, home_len: r.home.len() };
+                return Answer::Granted {
+                    session: r.value,
+                    cap: cap as u64,
+                    home,
+                    home_len: r.home.len(),
+                };
             }
             Status::Ok => Answer::Garbled, // a granted login without its capability
             Status::Denied => Answer::Denied,
@@ -182,13 +192,21 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         let answer = match (user_len, pw_ok) {
             (Some(n), true) => {
                 let user = core::str::from_utf8(&user[..n]).unwrap_or("");
-                ask(&Request::Login { user, password: rd.line().as_bytes() })
+                ask(&Request::Login {
+                    user,
+                    password: rd.line().as_bytes(),
+                })
             }
             // a name or password that cannot be real is refused here, with the same answer
             _ => Answer::Denied,
         };
         match answer {
-            Answer::Granted { session, cap, home, home_len } => {
+            Answer::Granted {
+                session,
+                cap,
+                home,
+                home_len,
+            } => {
                 let user = core::str::from_utf8(&user[..user_len.unwrap_or(0)]).unwrap_or("");
                 let home = core::str::from_utf8(&home[..home_len]).unwrap_or("/");
                 run_session(user, session, cap, home);
@@ -200,11 +218,16 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             }
             Answer::Denied => print("Login incorrect\n"),
             Answer::Locked(ms) => {
-                uprintln!("Login locked: too many failed attempts, try again in {} seconds", wait_seconds(ms))
+                uprintln!(
+                    "Login locked: too many failed attempts, try again in {} seconds",
+                    wait_seconds(ms)
+                )
             }
             Answer::Busy => print("Login unavailable: too many failed attempts, try again later\n"),
             Answer::Failed => print("login: the login service could not start the session\n"),
-            Answer::Unavailable(e) => uprintln!("login: the login service did not answer (error {e})"),
+            Answer::Unavailable(e) => {
+                uprintln!("login: the login service did not answer (error {e})")
+            }
             Answer::Garbled | Answer::LoggedOut => {
                 print("login: unintelligible answer from the login service\n")
             }

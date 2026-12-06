@@ -86,4 +86,4 @@ pub fn demo_checksum() -> u64 {
 }
 
 /// The expected checksum, pinned by `libs/deskui/tests/render.rs` and checked at boot by `wm-demo`.
-pub const DESK_CHECKSUM: u64 = 2011790154491476199;
+pub const DESK_CHECKSUM: u64 = 12699787732881517089;

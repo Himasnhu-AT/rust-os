@@ -22,7 +22,10 @@ pub extern "C" fn _start() -> ! {
         &[],
         &["one"],
         &["empty-arg", "", "x", ""],
-        &["sixteen", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"],
+        &[
+            "sixteen", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14",
+            "15",
+        ],
         &["utf8", "h\u{e9}llo", "\u{65e5}\u{672c}"],
         &[max],
     ];
@@ -49,18 +52,62 @@ pub extern "C" fn _start() -> ! {
         }
     };
     // refused by the encoder before the kernel is involved
-    expect("17 arguments", spawn_args("argcheck", &["x"; 17], NO_CAP, 0), EINVAL);
+    expect(
+        "17 arguments",
+        spawn_args("argcheck", &["x"; 17], NO_CAP, 0),
+        EINVAL,
+    );
     // refused by the kernel
-    expect("unterminated", spawn_blob("argcheck", NO_CAP, 0, b"abc"), EINVAL);
-    expect("cut in the middle", spawn_blob("argcheck", NO_CAP, 0, b"a\0b"), EINVAL);
-    expect("invalid UTF-8", spawn_blob("argcheck", NO_CAP, 0, &[0xff, 0]), EINVAL);
-    expect("17 empty arguments", spawn_blob("argcheck", NO_CAP, 0, &[0u8; 17]), EINVAL);
-    expect("257 bytes", spawn_blob("argcheck", NO_CAP, 0, &[0u8; 257]), E2BIG);
-    expect("a huge length", spawn_raw("argcheck", NO_CAP, 0, 0x1_0000_0000, 1 << 40), E2BIG);
-    expect("kernel pointer", spawn_raw("argcheck", NO_CAP, 0, 0xFFFF_FF80_4008_0000, 8), EFAULT);
-    expect("unmapped pointer", spawn_raw("argcheck", NO_CAP, 0, 0x1_3000_0000, 8), EFAULT);
-    expect("wrapping pointer", spawn_raw("argcheck", NO_CAP, 0, u64::MAX - 3, 8), EFAULT);
-    expect("unknown program", spawn_args("nosuchprog", &["a"], NO_CAP, 0), ENOENT);
+    expect(
+        "unterminated",
+        spawn_blob("argcheck", NO_CAP, 0, b"abc"),
+        EINVAL,
+    );
+    expect(
+        "cut in the middle",
+        spawn_blob("argcheck", NO_CAP, 0, b"a\0b"),
+        EINVAL,
+    );
+    expect(
+        "invalid UTF-8",
+        spawn_blob("argcheck", NO_CAP, 0, &[0xff, 0]),
+        EINVAL,
+    );
+    expect(
+        "17 empty arguments",
+        spawn_blob("argcheck", NO_CAP, 0, &[0u8; 17]),
+        EINVAL,
+    );
+    expect(
+        "257 bytes",
+        spawn_blob("argcheck", NO_CAP, 0, &[0u8; 257]),
+        E2BIG,
+    );
+    expect(
+        "a huge length",
+        spawn_raw("argcheck", NO_CAP, 0, 0x1_0000_0000, 1 << 40),
+        E2BIG,
+    );
+    expect(
+        "kernel pointer",
+        spawn_raw("argcheck", NO_CAP, 0, 0xFFFF_FF80_4008_0000, 8),
+        EFAULT,
+    );
+    expect(
+        "unmapped pointer",
+        spawn_raw("argcheck", NO_CAP, 0, 0x1_3000_0000, 8),
+        EFAULT,
+    );
+    expect(
+        "wrapping pointer",
+        spawn_raw("argcheck", NO_CAP, 0, u64::MAX - 3, 8),
+        EFAULT,
+    );
+    expect(
+        "unknown program",
+        spawn_args("nosuchprog", &["a"], NO_CAP, 0),
+        ENOENT,
+    );
     // every started child must exit 0; the refused spawns above must not have started anything
     let mut seen = 0;
     while seen < children {

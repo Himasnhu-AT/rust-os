@@ -12,6 +12,8 @@ baked by tools/fontgen/gen.py:
 
 The SIL OFL permits embedding, including in a binary that is not itself under the OFL, as long as the
 copyright notice and licence text travel with it (this file and the two OFL-*.txt files) and the
-font is not sold on its own. The baked bitmaps are rasterisations of unmodified outlines; neither
-font declares a Reserved Font Name. The OFL covers the font data only: the Rust code of the
-workspace is under the licences in LICENSE and Cargo.toml.
+font is not sold on its own. The baked files are data derived from the fonts (instances of the
+variable fonts at fixed weights, rasterised at fixed sizes), distributed under the OFL 1.1 like the
+fonts themselves; neither copyright notice declares a Reserved Font Name. The inputs and tool
+versions are recorded in tools/fontgen/gen.py. The OFL covers the font-derived data only: the Rust
+code of the workspace is under the licences in LICENSE and Cargo.toml.

@@ -188,8 +188,9 @@ impl<S: AsRef<[u32]> + AsMut<[u32]>> Canvas<S> {
     }
 
     /// Soft drop shadow of the rounded rectangle (x, y, w, h, r) moved down by `dy`, fading over
-    /// `blur` pixels with peak opacity `a`. The part hidden behind the (opaque) rectangle itself is
-    /// not drawn, so the cost is proportional to the shadow's perimeter, not its area.
+    /// `blur` pixels with peak opacity `a`. The part under the rectangle itself is not drawn (it
+    /// stays correct under a translucent rectangle too), so the cost is proportional to the shadow's
+    /// perimeter, not its area.
     #[allow(clippy::too_many_arguments)]
     pub fn shadow_soft(
         &mut self,
@@ -220,8 +221,9 @@ impl<S: AsRef<[u32]> + AsMut<[u32]>> Canvas<S> {
         let (_, _, cx1, _) = self.clip;
         let (cx0, ..) = self.clip;
         for yy in self.visible_rows(top, bottom.saturating_sub(top)) {
-            // the window itself hides these columns on this row (its rounded corners are small, so
-            // the inset rows are treated as solid from x + r)
+            // columns fully covered by the casting shape itself on this row: the caller draws the shape
+            // over them (opaque, or translucent over the shadow-free surface), so no shadow goes there.
+            // Only rows inside the rounded corners need a scan for where full coverage begins.
             let wdy = yy.saturating_sub(y);
             let hidden = if (0..h).contains(&wdy) {
                 let rr = if wdy < rt {
@@ -231,7 +233,13 @@ impl<S: AsRef<[u32]> + AsMut<[u32]>> Canvas<S> {
                 } else {
                     0
                 };
-                (x.saturating_add(rr), x.saturating_add(w).saturating_sub(rr))
+                let inset = (0..=rr)
+                    .find(|&i| sdf16(x, y, w, h, rt, rb, x.saturating_add(i), yy) <= -8)
+                    .unwrap_or(rr);
+                (
+                    x.saturating_add(inset),
+                    x.saturating_add(w).saturating_sub(inset),
+                )
             } else {
                 (i32::MAX, i32::MAX)
             };

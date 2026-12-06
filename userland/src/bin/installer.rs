@@ -16,7 +16,7 @@ use authd::defaults::{self, AUTHD_GID, AUTHD_UID, DEV_PARAMS};
 use authd::phc::PasswordHash;
 use fsproto::wire::*;
 use linked_list_allocator::LockedHeap;
-use userland::fs::{FsError, Fs};
+use userland::fs::{Fs, FsError};
 use userland::*;
 
 /// 4 MiB of Argon2 memory plus the files and bookkeeping.
@@ -44,7 +44,8 @@ fn write_file(fs: &Fs, path: &str, text: &str, mode: u16, owner: Option<(u32, u3
     f.close().unwrap_or_else(|e| fail(path, e));
     fs.chmod(path, mode).unwrap_or_else(|e| fail(path, e));
     if let Some((uid, gid)) = owner {
-        fs.chown(path, Some(uid), Some(gid)).unwrap_or_else(|e| fail(path, e));
+        fs.chown(path, Some(uid), Some(gid))
+            .unwrap_or_else(|e| fail(path, e));
     }
 }
 
@@ -57,7 +58,9 @@ pub extern "C" fn _start() -> ! {
     match fs.whoami() {
         Ok((0, 0)) => {}
         Ok((uid, gid)) => {
-            print(&alloc::format!("installer: must run as root (this session is {uid}:{gid})\n"));
+            print(&alloc::format!(
+                "installer: must run as root (this session is {uid}:{gid})\n"
+            ));
             exit(1)
         }
         Err(e) => fail("whoami", e),
@@ -69,7 +72,9 @@ pub extern "C" fn _start() -> ! {
         PasswordHash::create(DEV_PARAMS, pw.as_bytes(), &u.salt, &mut scratch)
     })
     .unwrap_or_else(|e| {
-        print(&alloc::format!("installer: cannot render the account files: {e:?}\n"));
+        print(&alloc::format!(
+            "installer: cannot render the account files: {e:?}\n"
+        ));
         exit(1)
     });
     let hashed = uptime_ms() - t0;
@@ -77,19 +82,32 @@ pub extern "C" fn _start() -> ! {
     for dir in ["/etc", "/home", "/root"] {
         fs.mkdir(dir).unwrap_or_else(|e| fail(dir, e));
     }
-    fs.chmod("/root", 0o700).unwrap_or_else(|e| fail("/root", e));
-    for u in defaults::USERS.iter().filter(|u| u.home.starts_with("/home/")) {
+    fs.chmod("/root", 0o700)
+        .unwrap_or_else(|e| fail("/root", e));
+    for u in defaults::USERS
+        .iter()
+        .filter(|u| u.home.starts_with("/home/"))
+    {
         fs.mkdir(u.home).unwrap_or_else(|e| fail(u.home, e));
-        fs.chown(u.home, Some(u.uid), Some(u.gid)).unwrap_or_else(|e| fail(u.home, e));
+        fs.chown(u.home, Some(u.uid), Some(u.gid))
+            .unwrap_or_else(|e| fail(u.home, e));
     }
     write_file(&fs, "/etc/passwd", &files.passwd, 0o644, None);
     write_file(&fs, "/etc/group", &files.group, 0o644, None);
-    write_file(&fs, "/etc/shadow", &files.shadow, 0o600, Some((AUTHD_UID, AUTHD_GID)));
+    write_file(
+        &fs,
+        "/etc/shadow",
+        &files.shadow,
+        0o600,
+        Some((AUTHD_UID, AUTHD_GID)),
+    );
 
     let accounts = defaults::USERS.len();
     let mut msg = String::new();
     msg += "installer: created /etc/passwd, /etc/group and /etc/shadow for ";
-    msg += &alloc::format!("{accounts} accounts (development passwords, see README); hashing took {hashed} ms\n");
+    msg += &alloc::format!(
+        "{accounts} accounts (development passwords, see README); hashing took {hashed} ms\n"
+    );
     print(&msg);
     exit(0)
 }

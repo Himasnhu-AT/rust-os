@@ -27,7 +27,9 @@ pub extern "C" fn _start() -> ! {
     let mut ok = true;
     let got = wm::scene::demo_checksum();
     if got == wm::scene::DEMO_CHECKSUM {
-        print(&alloc::format!("wm-demo: compositor scene checksum {got:016x} OK\n"));
+        print(&alloc::format!(
+            "wm-demo: compositor scene checksum {got:016x} OK\n"
+        ));
     } else {
         print(&alloc::format!(
             "wm-demo: compositor scene checksum {got:016x} MISMATCH (expected {:016x})\n",
@@ -37,7 +39,9 @@ pub extern "C" fn _start() -> ! {
     }
     let got = deskui::scene::demo_checksum();
     if got == deskui::scene::DESK_CHECKSUM {
-        print(&alloc::format!("wm-demo: desktop scene checksum {got:016x} OK\n"));
+        print(&alloc::format!(
+            "wm-demo: desktop scene checksum {got:016x} OK\n"
+        ));
     } else {
         print(&alloc::format!(
             "wm-demo: desktop scene checksum {got:016x} MISMATCH (expected {:016x})\n",

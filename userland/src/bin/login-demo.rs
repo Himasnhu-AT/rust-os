@@ -51,7 +51,9 @@ fn wait_for(pid: i64, what: &str) -> i64 {
         if p < 0 {
             fail(what);
         }
-        uprintln!("login-demo: unexpected exit of process {p} (status {code}) while waiting for {what}");
+        uprintln!(
+            "login-demo: unexpected exit of process {p} (status {code}) while waiting for {what}"
+        );
         fail("a service died");
     }
 }
@@ -78,9 +80,17 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     let root_cap = cap_derive(ep, R_SEND | R_GRANT);
     check(root_cap >= 0, "cannot derive the control capability");
     let root_cap = root_cap as u64;
-    let control = Control::connect(root_cap).unwrap_or_else(|_| fail("cannot reach the file service control channel"));
-    for (badge, uid, gid) in [(INSTALLER_BADGE, 0, 0), (CHECKER_BADGE, 0, 0), (AUTHD_BADGE, AUTHD_UID, AUTHD_GID)] {
-        check(control.bind(badge, uid, gid, &[]).is_ok(), "cannot bind a service badge");
+    let control = Control::connect(root_cap)
+        .unwrap_or_else(|_| fail("cannot reach the file service control channel"));
+    for (badge, uid, gid) in [
+        (INSTALLER_BADGE, 0, 0),
+        (CHECKER_BADGE, 0, 0),
+        (AUTHD_BADGE, AUTHD_UID, AUTHD_GID),
+    ] {
+        check(
+            control.bind(badge, uid, gid, &[]).is_ok(),
+            "cannot bind a service badge",
+        );
     }
 
     // installer, as root
@@ -89,8 +99,14 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     let installer = spawn("installer", cap as u64, R_SEND);
     cap_close(cap as u64);
     check(installer >= 0, "cannot start the installer");
-    check(wait_for(installer, "the installer") == 0, "the installer failed");
-    check(control.unbind(INSTALLER_BADGE).is_ok(), "cannot retire the installer session");
+    check(
+        wait_for(installer, "the installer") == 0,
+        "the installer failed",
+    );
+    check(
+        control.unbind(INSTALLER_BADGE).is_ok(),
+        "cannot retire the installer session",
+    );
 
     // authd: its request endpoint is handle 0; the root capability follows as its first message
     let auth_ep = ep_create();
@@ -99,12 +115,19 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     let authd = spawn("authd", auth_ep, R_RECV);
     check(authd >= 0, "cannot start authd");
     SERVICES[1].store(authd, Ordering::Relaxed);
-    check(send_timeout(auth_ep, BOOT_MSG, root_cap, 10_000) == 0, "authd did not take its bootstrap message");
+    check(
+        send_timeout(auth_ep, BOOT_MSG, root_cap, 10_000) == 0,
+        "authd did not take its bootstrap message",
+    );
 
     // login
     let login_cap = cap_derive(auth_ep, R_SEND | R_GRANT); // spawn only passes on a capability it may grant
     check(login_cap >= 0, "cannot derive the login capability");
-    let login_args: &[&str] = if interactive { &[] } else { &["--sessions", "1"] };
+    let login_args: &[&str] = if interactive {
+        &[]
+    } else {
+        &["--sessions", "1"]
+    };
     let login = spawn_args("login", login_args, login_cap as u64, R_SEND);
     cap_close(login_cap as u64);
     check(login >= 0, "cannot start login");
@@ -120,18 +143,37 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     check(c >= 0, "cannot derive the checker capability");
     let fs = Fs::connect(c as u64).unwrap_or_else(|_| fail("cannot open the checker session"));
     check(fs.whoami() == Ok((0, 0)), "the checker session is not root");
-    let note = fs.open("/home/alice/session-note", O_READ).unwrap_or_else(|_| fail("the user's file is missing"));
+    let note = fs
+        .open("/home/alice/session-note", O_READ)
+        .unwrap_or_else(|_| fail("the user's file is missing"));
     let mut b = [0u8; 64];
     let n = note.read(0, &mut b).unwrap_or(0);
-    check(&b[..n] == b"written by alice\n", "the user's file has the wrong content");
+    check(
+        &b[..n] == b"written by alice\n",
+        "the user's file has the wrong content",
+    );
     drop(note);
-    check(fs.owner("/home/alice/session-note") == Ok((1000, 100)), "the user's file is not owned by the user");
+    check(
+        fs.owner("/home/alice/session-note") == Ok((1000, 100)),
+        "the user's file is not owned by the user",
+    );
     uprintln!("login-demo: /home/alice/session-note is owned by uid 1000 gid 100");
-    let st = fs.stat("/etc/shadow").unwrap_or_else(|_| fail("no /etc/shadow"));
-    check(st.mode == 0o600 && fs.owner("/etc/shadow") == Ok((AUTHD_UID, AUTHD_GID)), "/etc/shadow is not 0600 owned by authd");
+    let st = fs
+        .stat("/etc/shadow")
+        .unwrap_or_else(|_| fail("no /etc/shadow"));
+    check(
+        st.mode == 0o600 && fs.owner("/etc/shadow") == Ok((AUTHD_UID, AUTHD_GID)),
+        "/etc/shadow is not 0600 owned by authd",
+    );
     uprintln!("login-demo: /etc/shadow is mode 0600 owned by uid {AUTHD_UID} gid {AUTHD_GID}");
-    check(fs.stat("/etc/evil").is_err(), "the user created a file in /etc");
-    check(fs.stat("/home/bob/intruder").is_err(), "the user created a file in another home");
+    check(
+        fs.stat("/etc/evil").is_err(),
+        "the user created a file in /etc",
+    );
+    check(
+        fs.stat("/home/bob/intruder").is_err(),
+        "the user created a file in another home",
+    );
     uprintln!("login-demo: nothing was created where the user had no right");
     // the session's identity is gone: its badge is refused, not treated as anyone
     let old = cap_derive_badged(ep, R_SEND | R_GRANT, SESSION_BADGE_BASE);
@@ -142,7 +184,10 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     );
     uprintln!("login-demo: the closed session's badge is refused (EACCES)");
     drop(fs);
-    check(kill(authd) == 0 && kill(vfsd) == 0, "cannot stop the services");
+    check(
+        kill(authd) == 0 && kill(vfsd) == 0,
+        "cannot stop the services",
+    );
     for _ in 0..2 {
         // both were killed: they exit with 137 in either order
         let (p, code) = wait();

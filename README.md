@@ -47,8 +47,8 @@ Working and tested:
 - **Users:** `authd` (Argon2id verified against RFC 9106 vectors), lockout, `login`, `sh`, uid/gid permission checks.
 - **Storage:** `ffs` (checksummed, journaled, fsck-checked; crash-tested at every write) and a virtio-blk driver, as libraries; not yet mounted by `vfsd`.
 - **Network:** virtio-net, ARP, IPv4, ICMP, UDP, DHCP, DNS (host-tested, boot-tested against QEMU user networking). No TCP or sockets yet.
-- **GUI:** the compositor and widget toolkit exist as host-tested libraries and render a checksummed scene headlessly; the on-screen desktop still runs
-  the older in-kernel Terminal. They are not connected yet.
+- **GUI:** the compositor and widget toolkit exist as host-tested libraries and render a checksummed scene headlessly; the on-screen desktop (`libs/deskui`, host-tested, with anti-aliased fonts) still runs
+  the older in-kernel Terminal. The compositor and the desktop are not connected yet.
 
 Not done (see the roadmap for the plan): persistent root filesystem, TCP/sockets/TLS, SMP, graphical session on the new compositor and apps, memory
 quotas, KASLR/PAC/BTI, CI matrix with fuzzing and Miri. Known weak spot: the kernel scheduler is a single-CPU round-robin without priorities.

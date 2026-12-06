@@ -5,10 +5,16 @@ This is developer tooling: nothing here runs in the OS build, and the OS has no 
 rasteriser at run time. The kernel and the host tests only read the baked coverage bitmaps, with
 integer arithmetic, so a glyph is the same bit pattern on every machine.
 
-Inputs (SIL Open Font License 1.1, see NOTICE and libs/gfx/fonts/OFL-*.txt):
-  Inter            variable TTF, https://github.com/google/fonts/tree/main/ofl/inter
-  JetBrains Mono   variable TTF, https://github.com/google/fonts/tree/main/ofl/jetbrainsmono
-Requires Python 3 with Pillow (FreeType) and fontTools.
+Inputs (SIL Open Font License 1.1, see NOTICE and libs/gfx/fonts/OFL-*.txt), the variable TTFs from the
+google/fonts repository, at the commits and with the checksums the committed atlases were built from:
+  Inter            ofl/inter/Inter[opsz,wght].ttf           google/fonts dbfdcd6cf817c18d0ea706577a40d9c490f2d821
+                   sha256 29160a80ff49ddcab2c97711247e08b1fab27a484a329ce8b813d820dc559031
+  JetBrains Mono   ofl/jetbrainsmono/JetBrainsMono[wght].ttf  google/fonts 5b2a790a0441798066e4271b1052c4aa2237eeee
+                   sha256 48715a42ec242c21e9f02692891e147d022299a52e48d5e413e1a942193ffeda
+(the commits are the latest ones touching each directory when the atlases were built; fetch with
+https://raw.githubusercontent.com/google/fonts/<commit>/<path>). Built with Python 3, Pillow 12.3.0
+(FreeType 2.14.3) and fontTools 4.65.0; other versions may shift a few coverage values, which changes
+the pinned desktop checksum (libs/deskui/src/scene.rs) and means re-pinning it.
 
 Usage: gen.py INTER.ttf JETBRAINSMONO.ttf OUT_DIR
 
