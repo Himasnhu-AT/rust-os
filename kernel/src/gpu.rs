@@ -1,5 +1,5 @@
 //! virtio-gpu (2D) driver: lets the host window drive the guest resolution (resize / fullscreen).
-use crate::mm::frame;
+use crate::mm::{frame, phys_to_virt, virt_to_phys};
 use crate::virtio::{self, Transport};
 use core::sync::atomic::{Ordering, fence};
 
@@ -21,8 +21,9 @@ impl Gpu {
     pub fn init() -> Option<Gpu> {
         let base = *virtio::find(16).first()?;
         let t = Transport::begin(base)?;
-        let mem = frame::alloc_contig(3)?; // 2 pages of rings + 1 page of command buffers
-        if !t.setup_queue(0, QN, mem) {
+        let mem_pa = frame::alloc_contig(3)?; // 2 pages of rings + 1 page of command buffers
+        let mem = phys_to_virt(mem_pa);
+        if !t.setup_queue(0, QN, mem_pa) {
             return None;
         }
         t.driver_ok();
@@ -52,12 +53,12 @@ impl Gpu {
         unsafe {
             core::ptr::write_bytes(resp as *mut u8, 0, resp_len);
             let d0 = self.ring as *mut u8;
-            (d0 as *mut u64).write_volatile(self.cmd as u64);
+            (d0 as *mut u64).write_volatile(virt_to_phys(self.cmd) as u64);
             (d0.add(8) as *mut u32).write_volatile(req_len as u32);
             (d0.add(12) as *mut u16).write_volatile(1); // NEXT
             (d0.add(14) as *mut u16).write_volatile(1);
             let d1 = d0.add(16);
-            (d1 as *mut u64).write_volatile(resp as u64);
+            (d1 as *mut u64).write_volatile(virt_to_phys(resp) as u64);
             (d1.add(8) as *mut u32).write_volatile(resp_len as u32);
             (d1.add(12) as *mut u16).write_volatile(2); // WRITE
             (d1.add(14) as *mut u16).write_volatile(0);
@@ -103,7 +104,7 @@ impl Gpu {
         (enabled != 0 && w >= 320 && h >= 200).then_some((w, h))
     }
 
-    /// Creates a w*h resource backed by memory at addr and makes it the scanout.
+    /// Creates a w*h resource backed by memory at physical address `backing` and makes it the scanout.
     pub fn set_mode(&mut self, w: u32, h: u32, backing: usize) -> bool {
         let old = self.res;
         self.res += 1;

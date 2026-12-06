@@ -92,9 +92,9 @@ pub fn alloc_contig(n: usize) -> Option<usize> {
         }
         None
     })?;
-    // SAFETY: the frames were marked used above, so nothing else references them; identity-mapped RW.
-    // Zeroed outside the lock so large allocations do not keep interrupts masked.
-    unsafe { core::ptr::write_bytes(addr as *mut u8, 0, n * PAGE) };
+    // SAFETY: the frames were marked used above, so nothing else references them; RAM is mapped RW
+    // in the linear map. Zeroed outside the lock so large allocations do not keep interrupts masked.
+    unsafe { core::ptr::write_bytes(super::phys_to_virt(addr) as *mut u8, 0, n * PAGE) };
     Some(addr)
 }
 

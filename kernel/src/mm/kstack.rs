@@ -1,8 +1,9 @@
 //! Kernel thread stacks with guard pages.
 //!
 //! Every thread stack lives in a fixed arena at the top of RAM, carved into slots of one guard page
-//! plus STACK_PAGES stack pages. The arena is mapped with 4 KiB pages by `mmu::init` before the MMU is
-//! switched on, and the guard page of every slot is left unmapped there for good. A stack overflow
+//! plus STACK_PAGES stack pages. The arena is mapped with 4 KiB pages in the kernel's linear map before
+//! the MMU is switched on (`mmu::boot_map`), and the guard page of every slot is left unmapped there
+//! for good. Stack addresses are kernel virtual addresses; the arena geometry is in physical addresses. A stack overflow
 //! therefore ends in a translation fault on the guard page instead of silently overwriting the
 //! neighbouring slot or the heap.
 //!
@@ -13,7 +14,7 @@
 //!
 //! Limitation: a single frame larger than one page can step over the guard page without touching it
 //! (no stack probes); such a frame would land in the slot below.
-use super::{PAGE, RAM_BASE, RAM_SIZE};
+use super::{PAGE, RAM_BASE, RAM_SIZE, phys_to_virt};
 use spin::Mutex;
 
 /// Usable stack pages per thread (64 KiB).
@@ -24,11 +25,17 @@ const SLOT_BYTES: usize = SLOT_PAGES * PAGE;
 /// Number of slots; bounds the number of live threads (the scheduler allows at most as many).
 pub const SLOTS: usize = 128;
 const L2_SPAN: usize = 2 * 1024 * 1024;
-/// 2 MiB regions of the arena (the arena is mapped with 4 KiB pages, see `mmu::init`).
-pub const L2_ENTRIES: usize = (SLOTS * SLOT_BYTES).div_ceil(L2_SPAN);
-/// Physical (= virtual) start of the arena: the top of RAM, 2 MiB aligned.
-pub const ARENA_BASE: usize = RAM_BASE + RAM_SIZE - L2_ENTRIES * L2_SPAN;
-const ARENA_END: usize = ARENA_BASE + SLOTS * SLOT_BYTES;
+/// The arena as the host-tested layout crate sees it (physical addresses).
+pub const ARENA: kvm::Arena = kvm::Arena {
+    ram_base: RAM_BASE as u64,
+    ram_size: RAM_SIZE as u64,
+    slots: SLOTS as u64,
+    slot_pages: SLOT_PAGES as u64,
+};
+/// 2 MiB regions of the arena (the arena is mapped with 4 KiB pages, see `mmu::boot_map`).
+pub const L2_ENTRIES: usize = ARENA.l2_entries() as usize;
+/// Physical start of the arena: the top of RAM, 2 MiB aligned.
+pub const ARENA_BASE: usize = ARENA.base() as usize;
 
 const _: () = assert!(ARENA_BASE.is_multiple_of(L2_SPAN));
 const _: () = assert!(
@@ -39,19 +46,12 @@ const _: () = assert!(
 /// Frames the frame allocator must not hand out (the arena proper).
 pub const ARENA_FRAMES: usize = SLOTS * SLOT_PAGES;
 
-/// True when pa lies in a slot's guard page (the arena is identity mapped).
-pub const fn is_guard(pa: usize) -> bool {
-    pa >= ARENA_BASE && pa < ARENA_END && (pa - ARENA_BASE) % SLOT_BYTES < PAGE
-}
-
-/// True when pa lies in the 2 MiB regions that `mmu::init` maps with 4 KiB pages for the arena.
-pub const fn in_arena_window(pa: usize) -> bool {
-    pa >= ARENA_BASE && pa < ARENA_BASE + L2_ENTRIES * L2_SPAN
-}
-
-/// Slot whose guard page contains addr, if any.
+/// Slot whose guard page contains the kernel virtual address addr, if any.
 pub fn guard_slot(addr: usize) -> Option<usize> {
-    is_guard(addr).then(|| (addr - ARENA_BASE) / SLOT_BYTES)
+    let pa = kvm::virt_to_phys(addr as u64).ok()? as usize;
+    ARENA
+        .is_guard(pa as u64)
+        .then(|| (pa - ARENA_BASE) / SLOT_BYTES)
 }
 
 /// Bit i set = slot i in use.
@@ -84,15 +84,15 @@ impl KStack {
         unsafe { core::ptr::write_bytes(s.base() as *mut u8, 0, STACK_PAGES * PAGE) };
         Some(s)
     }
-    /// Lowest usable address (just above the guard page).
+    /// Lowest usable (virtual) address, just above the guard page.
     fn base(&self) -> usize {
-        ARENA_BASE + self.slot * SLOT_BYTES + PAGE
+        phys_to_virt(ARENA_BASE + self.slot * SLOT_BYTES + PAGE)
     }
-    /// One past the highest usable address; stacks grow down from here.
+    /// One past the highest usable (virtual) address; stacks grow down from here.
     pub fn top(&self) -> usize {
         self.base() + STACK_PAGES * PAGE
     }
-    /// Address of this stack's guard page.
+    /// Virtual address of this stack's guard page.
     pub fn guard(&self) -> usize {
         self.base() - PAGE
     }

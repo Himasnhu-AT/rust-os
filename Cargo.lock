@@ -59,6 +59,7 @@ dependencies = [
  "fdt",
  "fsh",
  "gfx",
+ "kvm",
  "linked_list_allocator",
  "spin",
 ]

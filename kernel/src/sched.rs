@@ -164,7 +164,7 @@ pub fn init() {
             sp: 0,
             _stack: None,
             space: None,
-            ttbr: mmu::kernel_root(),
+            ttbr: mmu::empty_root(),
             sp_el0: 0,
             user_entry: 0,
             user_sp: 0,
@@ -245,7 +245,7 @@ fn spawn_inner(
             ttbr: space
                 .as_ref()
                 .map(|s| s.root())
-                .unwrap_or_else(mmu::kernel_root),
+                .unwrap_or_else(mmu::empty_root),
             space,
             sp_el0: 0,
             user_entry,
