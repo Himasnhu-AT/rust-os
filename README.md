@@ -16,7 +16,7 @@ kernel tests; nothing else is needed.
 | Full headless boot test | `sh scripts/ktest.sh` | boots the kernel in QEMU and checks 100+ output lines: MMU audit, scheduler, IPC, file service, shell session, **scripted login**, virtio-blk, virtio-net (DHCP + ping), compositor checksum |
 | Same, without devices | `KTEST_NO_DISK=1 sh scripts/ktest.sh`, `KTEST_NO_NET=1 sh scripts/ktest.sh` | the explicit "device missing" paths |
 | Kernel fault tests | `sh scripts/fault-tests.sh` | W^X violation, kernel stack overflow (thread and boot stack), heap exhaustion each end in the expected diagnostic |
-| Desktop in a window | `cargo krun` | virtio-gpu desktop with mouse and keyboard, dock, Terminal running `fsh` |
+| Desktop in a window | `cargo krun` | virtio-gpu desktop with anti-aliased fonts, mouse and keyboard, dock, damage-region repaint, Terminal running `fsh` |
 | Build only | `cargo kbuild` | |
 
 Heavy commands are best run one at a time; the boot test takes about a minute after the first build.

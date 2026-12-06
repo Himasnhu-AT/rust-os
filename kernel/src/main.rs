@@ -116,7 +116,6 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     let (lw, lh) = disp.logical();
     let mut canvas = gfx::Canvas::new(lw, lh, (display::MAX_W * display::MAX_H) as usize);
     let mut desk = desktop::Desktop::new(lw, lh, disp.scale as i32);
-    let mut last_sec = 0;
     loop {
         for d in devs.iter_mut() {
             d.poll(|e| desk.handle(e));
@@ -125,14 +124,11 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
             canvas.resize(w, h);
             desk.resize(w, h, disp.scale as i32);
         }
-        let sec = desktop::uptime_ms() / 500;
-        if sec != last_sec {
-            last_sec = sec;
-            desk.dirty = true;
-        }
-        if desk.dirty {
-            desk.render(&mut canvas);
-            disp.present(&canvas);
+        desk.tick();
+        // repaint only what changed and present just those rectangles
+        let damaged = desk.render(&mut canvas);
+        if !damaged.is_empty() {
+            disp.present(&canvas, &damaged);
         }
         // sleep until the next timer tick (10 ms) or input interrupt
         irq::wait();

@@ -98,27 +98,54 @@ impl Display {
         Some(self.logical())
     }
 
-    /// Copies the canvas to the framebuffer (pixel-doubling when scale is 2) and flushes it.
-    pub fn present(&mut self, c: &Canvas) {
-        let (pw, lw) = (self.w as usize, c.w as usize);
-        // SAFETY: fb has MAX_W*MAX_H pixels; c.w*c.h*scale^2 never exceeds the physical size w*h.
-        unsafe {
-            if self.scale == 1 {
-                core::ptr::copy_nonoverlapping(c.px.as_ptr(), self.fb, lw * c.h as usize);
-            } else {
-                for y in 0..c.h as usize {
-                    let row = self.fb.add(y * 2 * pw);
-                    for x in 0..lw {
-                        let p = c.px[y * lw + x];
-                        row.add(x * 2).write(p);
-                        row.add(x * 2 + 1).write(p);
+    /// Copies the damaged rectangles of the canvas to the framebuffer (pixel-doubling when the scale
+    /// is 2) and tells the host to refresh their bounding box. Rectangles are clipped to the canvas.
+    pub fn present(&mut self, c: &Canvas, rects: &[deskui::Rect]) {
+        let (pw, lw, lh) = (self.w as usize, c.w as usize, c.h as usize);
+        let s = self.scale as usize;
+        let mut bounds: Option<(usize, usize, usize, usize)> = None; // x0, y0, x1, y1 in logical pixels
+        for r in rects {
+            let x0 = r.x.max(0) as usize;
+            let y0 = r.y.max(0) as usize;
+            let x1 = ((r.x as i64 + r.w as i64).clamp(0, lw as i64)) as usize;
+            let y1 = ((r.y as i64 + r.h as i64).clamp(0, lh as i64)) as usize;
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+            for y in y0..y1 {
+                let src = &c.px[y * lw + x0..y * lw + x1];
+                for dy in 0..s {
+                    let row = (y * s + dy) * pw + x0 * s;
+                    // SAFETY: fb has MAX_W*MAX_H pixels and the canvas is at most (w/scale) x (h/scale)
+                    // logical pixels, so every row written here (row + (x1 - x0) * s <= (y*s+dy+1)*pw)
+                    // lies inside the physical w*h area.
+                    unsafe {
+                        let dst = self.fb.add(row);
+                        if s == 1 {
+                            core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+                        } else {
+                            for (i, p) in src.iter().enumerate() {
+                                for k in 0..s {
+                                    dst.add(i * s + k).write(*p);
+                                }
+                            }
+                        }
                     }
-                    core::ptr::copy_nonoverlapping(row, row.add(pw), pw);
                 }
             }
+            bounds = Some(match bounds {
+                None => (x0, y0, x1, y1),
+                Some((a, b, c2, d)) => (a.min(x0), b.min(y0), c2.max(x1), d.max(y1)),
+            });
         }
-        if let Backend::Gpu(g) = &mut self.backend {
-            g.flush(self.w, self.h);
+        if let (Some((x0, y0, x1, y1)), Backend::Gpu(g)) = (bounds, &mut self.backend) {
+            g.flush_rect(
+                (x0 * s) as u32,
+                (y0 * s) as u32,
+                ((x1 - x0) * s) as u32,
+                ((y1 - y0) * s) as u32,
+                self.w,
+            );
         }
     }
 }

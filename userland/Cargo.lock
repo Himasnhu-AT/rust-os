@@ -15,6 +15,14 @@ name = "authproto"
 version = "0.1.0"
 
 [[package]]
+name = "deskui"
+version = "0.1.0"
+dependencies = [
+ "gfx",
+ "wm",
+]
+
+[[package]]
 name = "font8x8"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -160,6 +168,7 @@ dependencies = [
 name = "wmdemo"
 version = "0.1.0"
 dependencies = [
+ "deskui",
  "linked_list_allocator",
  "userland",
  "wm",
