@@ -4,10 +4,18 @@
 set -eu
 cd "$(dirname "$0")/.."
 cargo kbuild
-log=$(mktemp)
-trap 'rm -f "$log"' EXIT
+# A zeroed 8 MiB raw disk is attached as virtio-blk. KTEST_NO_DISK=1 boots without a disk instead and
+# then requires the kernel's explicit "virtio-blk SKIPPED" line; there is no other way to skip the disk test.
+dir=$(mktemp -d)
+log=$dir/log
+disk=$dir/disk.img
+trap 'rm -rf "$dir"' EXIT
+dd if=/dev/zero of="$disk" bs=1048576 count=8 2>/dev/null
+disk_args="-drive if=none,id=d0,file=$disk,format=raw -device virtio-blk-device,drive=d0"
+if [ "${KTEST_NO_DISK:-0}" = 1 ]; then disk_args=""; fi
 status=0
-timeout 120 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -nographic -semihosting \
+# shellcheck disable=SC2086
+timeout 120 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -nographic -semihosting $disk_args \
   -kernel target/aarch64-unknown-none-softfloat/debug/kernel >"$log" 2>&1 || status=$?
 out=$(cat "$log")
 echo "$out"
@@ -43,6 +51,13 @@ echo "$out" | grep -q "stress: 200 messages from 4 senders OK"
 echo "$out" | grep -q "capfill: table limits enforced"
 echo "$out" | grep -q "timeouts: recv/send/wait timeouts and kill rules OK"
 echo "$out" | grep -q "selftest: ipc OK"
+if [ "${KTEST_NO_DISK:-0}" = 1 ]; then
+  echo "$out" | grep -q "selftest: virtio-blk SKIPPED: no virtio-blk device attached"
+else
+  echo "$out" | grep -q "selftest: virtio-blk OK (.* sectors, first/last/middle patterned and restored"
+  # the self-test is non-destructive: the host image must be all zeros again
+  [ "$(cksum <"$disk")" = "$(head -c 8388608 /dev/zero | cksum)" ]
+fi
 echo "$out" | grep -q "selftest: user mode OK"
 echo "$out" | grep -q "dtb: .*memory (1073741824, 536870912)"
 echo "$out" | grep -q "Hello Ferrite"

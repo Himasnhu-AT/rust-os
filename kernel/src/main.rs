@@ -22,6 +22,7 @@ mod sys;
 mod syscall;
 mod trap;
 mod virtio;
+mod virtio_blk;
 
 use core::alloc::{GlobalAlloc, Layout};
 use linked_list_allocator::LockedHeap;
@@ -79,6 +80,7 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     irq_selftest();
     sched_selftest();
     user_selftest();
+    virtio_blk::selftest();
 
     #[cfg(feature = "fault-test")]
     {

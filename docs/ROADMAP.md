@@ -96,6 +96,14 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 ### M6 Storage & filesystem — OSTEP ch. 36-44
 | Edge case | Status |
 |---|---|
+| virtio-blk requests are validated before the device sees them: zero length, length not a multiple of 512, sector range past capacity or overflowing, write to a read-only device, FLUSH without VIRTIO_BLK_F_FLUSH are all errors | T (`libs/blkdev` host tests; kernel self-test checks 7 rejections on the real device) |
+| virtio-blk status byte maps to errors (IOERR, UNSUPP, unknown or never-written status are never treated as success) | T (`libs/blkdev` host tests); P for fault injection on a real device |
+| Transfers larger than the driver's bounce buffer are chunked correctly; data round-trips, first and last sector included, and the boot self-test restores every sector it touches | T (kernel self-test with a 35 KiB transfer, ktest checks the host image is all zero afterwards) |
+| virtio-blk request timeout: the device is marked broken and later requests fail with `DeviceBroken` (its DMA buffer is never reused) | P (code path exists, no test can make QEMU stall) |
+| 4096-byte block adapter: block n is sectors 8n..8n+8, a trailing partial block is not addressable, wrong buffer size is an error | T (`libs/blkdev` host tests, kernel self-test) |
+| Missing disk is explicit: kernel prints `virtio-blk SKIPPED`; ktest accepts that only with `KTEST_NO_DISK=1` | T (both ktest modes run in CI) |
+| virtio-blk is polled; interrupt-driven completion and more than one request in flight | P |
+| Read-only disk (`readonly=on`): writes return `ReadOnly`, reads work | P (logic T in host tests; no ktest boots a read-only disk) |
 | Crash consistency: kill QEMU at random points during writes, remount, replay the journal, run an offline check; metadata must be consistent (ch. 42) | P |
 | Journal write ordering: data/metadata blocks reach the disk before the commit record; flush (virtio-blk FLUSH) between them | P |
 | Torn and misdirected writes, bit rot: per-block checksums that include the block's own address (ch. 44) | P |
