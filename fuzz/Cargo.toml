@@ -1,0 +1,42 @@
+# Developer tooling, NOT part of the OS. Fuzz targets run on the host with cargo-fuzz (nightly).
+# libfuzzer-sys compiles LLVM's libFuzzer with a C++ toolchain; that is acceptable here only because
+# nothing in this directory is linked into the kernel or userland images. The empty [workspace] table
+# keeps this crate out of the root workspace, so `cargo hosttest`, cargo-deny and the no-C-build-chain
+# policy in deny.toml never see it (deny.toml documents the exclusion).
+[package]
+name = "ferrite-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+elf = { path = "../libs/elf" }
+fdt = { path = "../libs/fdt" }
+fsh = { path = "../libs/fsh" }
+
+[[bin]]
+name = "elf"
+path = "fuzz_targets/elf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fdt"
+path = "fuzz_targets/fdt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fsh"
+path = "fuzz_targets/fsh.rs"
+test = false
+doc = false
+bench = false

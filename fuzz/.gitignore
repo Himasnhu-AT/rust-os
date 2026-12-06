@@ -1,0 +1,5 @@
+target
+artifacts
+coverage
+# corpus/ holds the checked-in seed corpus that libs/*/tests/corpus.rs replays; keep it tracked.
+# libFuzzer-discovered inputs are written there too: only commit minimised, reviewed ones.

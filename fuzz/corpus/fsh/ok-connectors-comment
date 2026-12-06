@@ -1,0 +1,1 @@
+mkdir d && cd d || echo no; ls # trailing comment

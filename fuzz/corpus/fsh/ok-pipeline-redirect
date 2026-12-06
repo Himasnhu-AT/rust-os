@@ -1,0 +1,1 @@
+cat a.txt | grep -i foo > out.txt 2>&1
