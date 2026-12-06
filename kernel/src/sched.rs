@@ -4,7 +4,7 @@
 //! timer IRQ handler after the interrupt is acknowledged, so a preempted thread simply resumes
 //! inside its own handler and returns through the IRQ exit path.
 use crate::ipc::{Cap, CapTable};
-use crate::mm::{mmu, uspace::AddrSpace};
+use crate::mm::{kstack::KStack, mmu, uspace::AddrSpace};
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::arch::{asm, global_asm};
 use spin::Mutex;
@@ -49,8 +49,6 @@ unsafe extern "C" {
     fn thread_trampoline();
 }
 
-const STACK_BYTES: usize = 64 * 1024;
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
     Ready,
@@ -67,7 +65,7 @@ pub struct Thread {
     pub state: State,
     pub ticks: u64,
     sp: usize,
-    _stack: Option<Box<[u128]>>,
+    _stack: Option<KStack>,
     /// Address space of a user process (None for kernel threads).
     pub space: Option<Box<AddrSpace>>,
     ttbr: usize,
@@ -218,8 +216,8 @@ fn spawn_inner(
     user_sp: usize,
     boot_cap: Option<Cap>,
 ) -> Option<u32> {
-    let mut stack: Box<[u128]> = alloc::vec![0u128; STACK_BYTES / 16].into_boxed_slice();
-    let top = stack.as_mut_ptr() as usize + STACK_BYTES;
+    let stack = KStack::alloc()?; // guard-paged slot; released when the thread is reaped
+    let top = stack.top();
     let sp = top - 96;
     // SAFETY: sp..sp+96 lies inside the freshly allocated, 16-byte aligned stack; the frame layout
     // matches what switch_to pops (x19=entry, x20=arg, x29=0, x30=trampoline).
@@ -456,6 +454,20 @@ pub fn kill(id: u32) -> bool {
             _ => false,
         }
     })
+}
+
+/// Hands the running thread's id and name to f, for the fatal fault report. Never blocks and never
+/// allocates (the fault may have hit inside the scheduler or the heap); false when the scheduler lock
+/// is held and the thread cannot be named.
+pub fn with_current_ident(f: impl FnOnce(u32, &str)) -> bool {
+    let Some(s) = SCHED.try_lock() else {
+        return false;
+    };
+    let Some(t) = s.threads.get(s.current) else {
+        return false;
+    };
+    f(t.id, &t.name);
+    true
 }
 
 /// Runs f on the current thread's control block (IRQs masked while it runs).

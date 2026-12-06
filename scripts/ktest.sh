@@ -18,6 +18,7 @@ fi
 echo "$out" | grep -q "selftest: frame allocator + heap OK"
 echo "$out" | grep -q "selftest: timer IRQ OK"
 echo "$out" | grep -q "selftest: scheduler OK"
+echo "$out" | grep -q "selftest: kernel stack guard pages OK"
 echo "$out" | grep -q "hello from EL0!"
 echo "$out" | grep -q "hello from a real ELF in EL0!"
 echo "$out" | grep -q "data segment ok"

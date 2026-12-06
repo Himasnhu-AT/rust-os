@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["kernel", "libs/vfs", "libs/fsh", "libs/fdt", "libs/elf", "libs/gfx", "libs/fsproto", "libs/fsserver"]
+members = ["kernel", "libs/vfs", "libs/fsh", "libs/fdt", "libs/elf", "libs/gfx", "libs/ffs", "libs/fsproto", "libs/fsserver"]
 exclude = ["userland"]
 
 [workspace.package]

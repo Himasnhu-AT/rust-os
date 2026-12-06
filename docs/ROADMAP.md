@@ -39,8 +39,12 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 | Double free of a physical frame panics instead of corrupting the allocator | assert exists; no negative test yet (P) |
 | Write to a read-only kernel page faults cleanly (EC 0x25) | T (CI fault-test job) |
 | Writable+executable mappings are impossible (W^X, WXN) | T (ELF loader rejects W+X; kernel map built without it) |
-| Heap exhaustion, fragmentation under mixed sizes | P |
-| Guard pages under kernel and thread stacks (#4) | P |
+| Heap exhaustion is an explicit panic ("memory allocation of N bytes failed"), not silent | T (scripts/fault-tests.sh, heap-exhaust-test) |
+| Heap fragmentation under mixed sizes | P |
+| Guard pages under kernel thread stacks: overflow faults and is reported as "kernel stack overflow in thread N 'name'" on a dedicated exception stack | T (stack-overflow-test; boot-time probe in selftest: kernel stack guard pages) |
+| Guard page under the boot stack | T (stack-overflow-test-boot) |
+| Thread stack slots exhaust cleanly (spawn fails) and are recycled on reap | T (kstack::selftest) |
+| A single stack frame larger than a page can jump over the guard page (no stack probes) | P (known limitation, see mm/kstack.rs) |
 | Higher-half kernel mapping (#3) | P |
 | TLB: every address-space switch currently runs `tlbi vmalle1`; ASIDs would avoid the flush (ch. 19) | P |
 
@@ -107,6 +111,15 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 | `rename` is atomic: after a crash the old or the new name exists, never neither | P |
 | Directory cycles and `..` handling; path longer than limit; names with `/` or NUL | partial (VFS path normalisation T; limits P) |
 | Fuzzing the on-disk parser (`forbid(unsafe_code)`, cargo-fuzz) (#5) | partial (cargo-fuzz scaffolding and CI for the elf, fdt and fsh parsers, seed corpus replayed by `libs/*/tests/corpus.rs` T; the on-disk FS parser has no target until it exists) |
+| Crash consistency: kill QEMU at random points during writes, remount, replay the journal, run an offline check; metadata must be consistent (ch. 42) | T in `libs/ffs/tests/crash.rs`: power cut at every device write of an 18-operation workload (also torn writes and lost/reordered unflushed writes), then mount, replay, `check()` clean and the state equals an operation boundary; crash during the replay itself also tested. Kill-QEMU-at-random-points run P (needs the virtio-blk driver) |
+| Journal write ordering: data/metadata blocks reach the disk before the commit record; flush (virtio-blk FLUSH) between them | T in `libs/ffs` (journal, flush, commit record, flush, checkpoint, flush, idle, flush; flush count asserted, and the crash test fails when the pre-commit flush is removed); wiring to virtio-blk FLUSH P |
+| Torn and misdirected writes, bit rot: per-block checksums that include the block's own address (ch. 44) | T in `libs/ffs/tests/corruption.rs`: bit flip in every block at four bit positions, misdirected write (injected and copied), torn write: always `Checksum`, never wrong data |
+| Lost write detection (checksums on the parent pointer) | P (ffs detects torn and misdirected writes; a write that never happened leaves an old, validly sealed block, which is not yet caught) |
+| Out of space and out of inodes return errors and leave the filesystem consistent | T (`libs/ffs/tests/basic.rs`; failed copy-on-write overwrite keeps the old content) |
+| Unlink of an open file: data lives until the last close; link counts correct (ch. 39-40) | T at the `libs/ffs` API level (open-handle count; an unlinked-but-open file left by a crash is freed at mount); the in-memory VFS and the syscall layer do not model it yet P |
+| `rename` is atomic: after a crash the old or the new name exists, never neither | T (`libs/ffs`: single journal transaction; included in the crash-at-every-write workload, including replace-existing and directory moves across parents) |
+| Directory cycles and `..` handling; path longer than limit; names with `/` or NUL | T for `libs/ffs` (rename into own subtree, `..` at root, 59-byte names, 1024-byte paths, NUL and `/` rejected); VFS server enforcement P |
+| Fuzzing the on-disk parser (`forbid(unsafe_code)`, cargo-fuzz) (#5) | partial (cargo-fuzz scaffolding and CI for the elf, fdt and fsh parsers, seed corpus replayed by `libs/*/tests/corpus.rs` T; `libs/ffs/tests/fuzz.rs` mounts 4000 randomly mutated images (checksums re-sealed so the structural parser is reached) and exercises them without panics, T; found and fixed an unbounded allocation from a corrupt inode size; a cargo-fuzz target for ffs P) |
 
 ### M7 Shell & core utilities — POSIX utility behaviour, LFS for layout
 | Edge case | Status |
@@ -159,4 +172,4 @@ See DEPENDENCIES.md. Pure-Rust, `no_std`, minimal. No `-sys` crates, no libc, no
 ## Status notes
 
 Completed tasks (closed via PR): #6 frame allocator, #9 exception vectors + fault reporting, #10 GICv3 + timer tick, #19 virtio-input, #20 virtio-gpu.
-Partly done (kept open): #3 (identity map with W^X; higher-half still to do), #4 (heap done; guard pages still to do), #14/#18 (shell and utils run in-kernel as the `fsh` crate; userspace port comes with M4/M5), #21 (done: canvas + font are the host-tested `gfx` crate).
+Partly done (kept open): #3 (identity map with W^X; higher-half still to do), #4 (heap and guard pages done), #14/#18 (shell and utils run in-kernel as the `fsh` crate; userspace port comes with M4/M5), #21 (done: canvas + font are the host-tested `gfx` crate).

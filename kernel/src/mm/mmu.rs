@@ -1,5 +1,6 @@
 //! Identity-mapped page tables with W^X for the kernel image, then turns the MMU on.
 //! 0x0000_0000..0x4000_0000 = device memory (UART, fw_cfg, virtio-mmio), RAM above = normal WB.
+use super::{RAM_BASE, kstack};
 use core::{arch::asm, cell::UnsafeCell};
 
 #[repr(C, align(4096))]
@@ -18,6 +19,8 @@ impl Table {
 static L1: Table = Table::new();
 static L2: Table = Table::new();
 static L3: [Table; 4] = [Table::new(), Table::new(), Table::new(), Table::new()];
+/// 4 KiB-page tables for the kernel stack arena (guard pages stay unmapped, see mm::kstack).
+static ARENA_L3: [Table; kstack::L2_ENTRIES] = [const { Table::new() }; kstack::L2_ENTRIES];
 
 const BLOCK: u64 = 0b01;
 const TABLE: u64 = 0b11;
@@ -65,6 +68,29 @@ unsafe extern "C" {
     static __rodata_start: u8;
     static __rodata_end: u8;
     static __kernel_end: u8;
+    static __boot_guard: u8;
+}
+
+/// Address of the unmapped guard page below the boot stack.
+pub fn boot_guard() -> usize {
+    (&raw const __boot_guard) as usize
+}
+
+/// True when a kernel (EL1) read of va translates; probes the live page tables with AT.
+pub fn is_mapped(va: usize) -> bool {
+    let par: u64;
+    // SAFETY: AT only performs a translation and reports the result in PAR_EL1; it never faults.
+    unsafe {
+        asm!(
+            "at s1e1r, {va}",
+            "isb",
+            "mrs {par}, par_el1",
+            va = in(reg) va as u64,
+            par = out(reg) par,
+            options(nostack)
+        )
+    };
+    par & 1 == 0 // PAR_EL1.F = 1 means the translation aborted
 }
 
 /// Address of the first read-only data page (used by the W^X fault test).
@@ -97,6 +123,9 @@ pub fn init() {
             L2.ptr().add(b).write(L3[b].ptr() as u64 | TABLE);
             for j in 0..512 {
                 let pa = BASE + ((b * 512 + j) as u64) * 4096;
+                if pa as usize == boot_guard() {
+                    continue; // left invalid: a boot stack overflow faults here
+                }
                 let perm = if (ts..te).contains(&pa) {
                     AP_RO | UXN // kernel text: read + execute
                 } else if (rs..re).contains(&pa) {
@@ -110,7 +139,23 @@ pub fn init() {
                     .write(pa | TABLE | ATTR_NORMAL | SH_INNER | AF | perm);
             }
         }
+        let arena_first = (kstack::ARENA_BASE - RAM_BASE) / (2 * 1024 * 1024);
+        for (k, t) in ARENA_L3.iter().enumerate() {
+            L2.ptr().add(arena_first + k).write(t.ptr() as u64 | TABLE);
+            for j in 0..512 {
+                let pa = kstack::ARENA_BASE + (k * 512 + j) * 4096;
+                if kstack::is_guard(pa) {
+                    continue; // left invalid: a stack overflow faults here
+                }
+                t.ptr()
+                    .add(j)
+                    .write(pa as u64 | TABLE | ATTR_NORMAL | SH_INNER | AF | PXN | UXN);
+            }
+        }
         for i in 4..512 {
+            if kstack::in_arena_window(RAM_BASE + i * 2 * 1024 * 1024) {
+                continue;
+            }
             let pa = BASE + (i as u64) * 2 * 1024 * 1024;
             L2.ptr()
                 .add(i)
