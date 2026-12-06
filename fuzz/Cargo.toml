@@ -20,6 +20,7 @@ elf = { path = "../libs/elf" }
 fdt = { path = "../libs/fdt" }
 fsh = { path = "../libs/fsh" }
 net = { path = "../libs/net" }
+manifest = { path = "../libs/manifest" }
 
 [[bin]]
 name = "elf"
@@ -59,6 +60,13 @@ bench = false
 [[bin]]
 name = "net_dns"
 path = "fuzz_targets/net_dns.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest"
+path = "fuzz_targets/manifest.rs"
 test = false
 doc = false
 bench = false
