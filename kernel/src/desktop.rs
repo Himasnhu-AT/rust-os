@@ -4,6 +4,7 @@ use crate::gfx::{self, Canvas, rgb};
 use crate::input::{Event, key_char};
 use crate::mm::{self, frame};
 use alloc::{format, string::String, vec::Vec};
+use fsh::{Proc, Shell};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
@@ -19,6 +20,7 @@ pub struct Win {
     w: i32,
     h: i32,
     title: &'static str,
+    pid: u32,
     restore: Option<(i32, i32, i32, i32)>, // set while maximized
 }
 
@@ -37,8 +39,12 @@ pub struct Desktop {
     mx: i32,
     my: i32,
     grab: Grab,
-    lines: Vec<String>,
+    lines: Vec<(String, bool)>,
     input: String,
+    shell: Shell,
+    hist_pos: Option<usize>,
+    next_pid: u32,
+    ctrl: bool,
     shift: bool,
     pub dirty: bool,
     pub frames: u64,
@@ -80,13 +86,22 @@ impl Desktop {
             grab: Grab::None,
             lines: Vec::new(),
             input: String::new(),
+            shell: Shell::new(),
+            hist_pos: None,
+            next_pid: 100,
+            ctrl: false,
             shift: false,
             dirty: true,
             frames: 0,
         };
-        d.lines.push(format!(
-            "Ferrite OS {} - type 'help'",
-            env!("CARGO_PKG_VERSION")
+        crate::sys::klog("desktop started");
+        d.lines.push((
+            format!(
+                "Ferrite OS {} - fsh with {} commands. Type 'help'.",
+                env!("CARGO_PKG_VERSION"),
+                fsh::command_names().len()
+            ),
+            false,
         ));
         d.open(Kind::About);
         d.open(Kind::Monitor);
@@ -156,6 +171,10 @@ impl Desktop {
             w,
             h,
             title,
+            pid: {
+                self.next_pid += 1;
+                self.next_pid
+            },
             restore: None,
         });
         let i = self.wins.len() - 1;
@@ -195,6 +214,7 @@ impl Desktop {
                 }
             }
             (1, 42 | 54) => self.shift = e.value != 0,
+            (1, 29 | 97) => self.ctrl = e.value != 0,
             (1, code) if e.value != 0 => self.key(code),
             _ => {}
         }
@@ -274,15 +294,28 @@ impl Desktop {
         match code {
             28 => {
                 let cmd = core::mem::take(&mut self.input);
-                self.lines.push(format!("$ {cmd}"));
-                self.run(cmd.trim());
+                self.hist_pos = None;
+                let prompt = self.shell.prompt();
+                self.push_text(&format!("{prompt}{cmd}"), false);
+                self.run(&cmd);
             }
             14 => {
                 self.input.pop();
             }
+            15 => self.complete(),
+            103 | 108 => self.history(code == 103),
+            38 if self.ctrl => {
+                self.lines.clear();
+            }
+            46 if self.ctrl => {
+                self.push_text(&format!("{}{}^C", self.shell.prompt(), self.input), false);
+                self.input.clear();
+            }
+            22 if self.ctrl => self.input.clear(),
+            _ if self.ctrl => {}
             c => {
                 if let Some(ch) = key_char(c, self.shift)
-                    && self.input.len() < 200
+                    && self.input.len() < 400
                 {
                     self.input.push(ch);
                 }
@@ -290,36 +323,138 @@ impl Desktop {
         }
     }
 
-    fn run(&mut self, cmd: &str) {
-        let (name, arg) = cmd.split_once(' ').unwrap_or((cmd, ""));
-        match name {
-            "" => {}
-            "help" => self
-                .lines
-                .push("help clear uptime mem ver echo whoami ls shutdown".into()),
-            "clear" => self.lines.clear(),
-            "uptime" => self.lines.push(format!(
-                "up {}.{:01}s",
-                uptime_ms() / 1000,
-                uptime_ms() / 100 % 10
-            )),
-            "mem" => {
-                let used = crate::ALLOC.lock().used() / 1024;
-                let (free, total) = (frame::free_count(), frame::total());
-                self.lines
-                    .push(format!("frames free {free}/{total}  heap used {used} KiB"))
+    /// Terminal width in character cells (glyphs are 16 px wide at scale 2).
+    fn term_cols(&self) -> usize {
+        let w = self
+            .wins
+            .iter()
+            .rev()
+            .find(|w| w.kind == Kind::Terminal)
+            .map(|w| w.w)
+            .unwrap_or(700);
+        (((w - 28) / 16).max(20)) as usize
+    }
+
+    /// Appends text to the scrollback, expanding tabs and wrapping at the terminal width.
+    fn push_text(&mut self, text: &str, err: bool) {
+        let cols = self.term_cols();
+        for raw in text.split('\n') {
+            let line: String = raw.replace('\r', "").replace('\t', "    ");
+            let chars: Vec<char> = line.chars().collect();
+            if chars.is_empty() {
+                self.lines.push((String::new(), err));
             }
-            "ver" => self
-                .lines
-                .push(format!("Ferrite {} aarch64", env!("CARGO_PKG_VERSION"))),
-            "echo" => self.lines.push(arg.into()),
-            "whoami" => self.lines.push("root (login arrives in M8)".into()),
-            "ls" => self.lines.push("no filesystem yet (M6)".into()),
-            "shutdown" => crate::semihosting::exit(0),
-            _ => self.lines.push(format!("{name}: command not found")),
+            for ch in chars.chunks(cols) {
+                self.lines.push((ch.iter().collect(), err));
+            }
         }
-        if self.lines.len() > 500 {
-            self.lines.drain(..self.lines.len() - 500);
+        if self.lines.len() > 1000 {
+            self.lines.drain(..self.lines.len() - 1000);
+        }
+    }
+
+    fn history(&mut self, up: bool) {
+        let n = self.shell.history.len();
+        if n == 0 {
+            return;
+        }
+        let pos = match (self.hist_pos, up) {
+            (None, true) => Some(n - 1),
+            (Some(p), true) => Some(p.saturating_sub(1)),
+            (Some(p), false) if p + 1 < n => Some(p + 1),
+            _ => None,
+        };
+        self.hist_pos = pos;
+        self.input = pos
+            .map(|p| self.shell.history[p].clone())
+            .unwrap_or_default();
+    }
+
+    fn complete(&mut self) {
+        let (start, cands) = self.shell.complete(&self.input);
+        match cands.len() {
+            0 => {}
+            1 => {
+                self.input.truncate(start);
+                self.input.push_str(&cands[0]);
+                if !cands[0].ends_with('/') {
+                    self.input.push(' ');
+                }
+            }
+            _ => {
+                // extend to the longest common prefix, then list the candidates
+                let first: Vec<char> = cands[0].chars().collect();
+                let mut common = first.len();
+                for c in &cands[1..] {
+                    common = common.min(
+                        first
+                            .iter()
+                            .zip(c.chars())
+                            .take_while(|(a, b)| **a == *b)
+                            .count(),
+                    );
+                }
+                let prefix: String = first[..common].iter().collect();
+                let listing = cands.join("  ");
+                let prompt = self.shell.prompt();
+                self.push_text(&format!("{prompt}{}", self.input), false);
+                self.push_text(&listing, false);
+                self.input.truncate(start);
+                self.input.push_str(&prefix);
+            }
+        }
+    }
+
+    fn run(&mut self, cmd: &str) {
+        if cmd.trim().is_empty() {
+            return;
+        }
+        let cols = self.term_cols();
+        self.shell.env.insert("COLUMNS".into(), format!("{cols}"));
+        self.shell.vfs.now = crate::sys::unix_time();
+        let procs: Vec<Proc> = self
+            .wins
+            .iter()
+            .map(|w| Proc {
+                pid: w.pid,
+                name: w.title.into(),
+                state: 'S',
+                mem_kib: 256,
+            })
+            .chain(core::iter::once(Proc {
+                pid: 1,
+                name: "kernel".into(),
+                state: 'R',
+                mem_kib: 1024,
+            }))
+            .collect();
+        let mut host = crate::sys::KernelHost {
+            screen: ((self.w * self.scale) as u32, (self.h * self.scale) as u32),
+            procs,
+            killed: Vec::new(),
+        };
+        let out = self.shell.exec_line(&mut host, cmd);
+        if out.clear {
+            self.lines.clear();
+        }
+        let (o, e) = (
+            String::from_utf8_lossy(&out.out).into_owned(),
+            String::from_utf8_lossy(&out.err).into_owned(),
+        );
+        if !o.is_empty() {
+            self.push_text(o.strip_suffix('\n').unwrap_or(&o), false);
+        }
+        if !e.is_empty() {
+            self.push_text(e.strip_suffix('\n').unwrap_or(&e), true);
+        }
+        for pid in host.killed {
+            self.wins.retain(|w| w.pid != pid);
+        }
+        if out.exit.is_some() {
+            self.push_text(
+                "logout (the terminal stays open until login arrives in M8)",
+                false,
+            );
         }
     }
 
@@ -450,11 +585,16 @@ impl Desktop {
             Kind::Terminal => {
                 let rows = (((w.h - TITLE_H - 24) / 18).max(2)) as usize;
                 let shown = self.lines.len().min(rows - 1);
-                for (n, l) in self.lines[self.lines.len() - shown..].iter().enumerate() {
-                    c.text(cx, cy + n as i32 * 18, l, rgb(150, 230, 170), 2);
+                for (n, (l, err)) in self.lines[self.lines.len() - shown..].iter().enumerate() {
+                    let col = if *err {
+                        rgb(240, 120, 120)
+                    } else {
+                        rgb(150, 230, 170)
+                    };
+                    c.text(cx, cy + n as i32 * 18, l, col, 2);
                 }
                 let y = cy + shown as i32 * 18;
-                let prompt = format!("$ {}", self.input);
+                let prompt = format!("{}{}", self.shell.prompt(), self.input);
                 let end = c.text(cx, y, &prompt, fg, 2);
                 if (uptime_ms() / 500).is_multiple_of(2) {
                     c.rect(end, y, 10, 14, fg);

@@ -27,7 +27,7 @@ SECTIONS
     }
 
     . = ALIGN(4K);
-    . += 0x10000; /* 64 KiB boot stack */
+    . += 0x40000; /* 256 KiB boot stack */
     __stack_top = .;
     . = ALIGN(4K);
     __kernel_end = .;

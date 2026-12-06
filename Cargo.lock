@@ -9,10 +9,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "875488b8711a968268c7cf5d139578713097ca4635a76044e8fe8eedf831d07e"
 
 [[package]]
+name = "fsh"
+version = "0.1.0"
+dependencies = [
+ "vfs",
+]
+
+[[package]]
 name = "kernel"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "font8x8",
+ "fsh",
  "linked_list_allocator",
  "spin",
 ]
@@ -55,3 +63,7 @@ checksum = "5b9eb1a2f4c41445a3a0ff9abc5221c5fcd28e1f13cd7c0397706f9ac938ddb0"
 dependencies = [
  "lock_api",
 ]
+
+[[package]]
+name = "vfs"
+version = "0.1.0"

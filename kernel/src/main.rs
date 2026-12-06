@@ -1,4 +1,4 @@
-//! Ferrite kernel. M2: MMU + W^X, frame allocator, heap; plus a visual desktop on ramfb.
+//! Ferrite kernel. M3: traps, GICv3 + 100 Hz timer interrupt, wfi idle; plus the desktop and shell.
 #![no_std]
 #![no_main]
 
@@ -12,8 +12,10 @@ mod fwcfg;
 mod gfx;
 mod gpu;
 mod input;
+mod irq;
 mod mm;
 mod semihosting;
+mod sys;
 mod trap;
 mod virtio;
 
@@ -29,6 +31,9 @@ pub extern "C" fn kmain(_dtb: usize) -> ! {
     println!("  current EL = {}", boot::current_el());
     mm::init();
     selftest();
+    irq::init();
+    irq::enable();
+    irq_selftest();
 
     #[cfg(feature = "fault-test")]
     {
@@ -67,8 +72,25 @@ pub extern "C" fn kmain(_dtb: usize) -> ! {
             desk.render(&mut canvas);
             disp.present(&canvas);
         }
-        core::hint::spin_loop();
+        // sleep until the next timer tick (10 ms) or input interrupt
+        irq::wait();
     }
+}
+
+fn irq_selftest() {
+    let start = irq::ticks();
+    let t0 = desktop::uptime_ms();
+    while irq::ticks() < start + 10 {
+        irq::wait();
+        if desktop::uptime_ms() > t0 + 2000 {
+            panic!("timer interrupts are not firing");
+        }
+    }
+    println!(
+        "selftest: timer IRQ OK ({} ticks in {} ms)",
+        irq::ticks() - start,
+        desktop::uptime_ms() - t0
+    );
 }
 
 fn selftest() {

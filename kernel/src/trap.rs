@@ -1,4 +1,5 @@
-//! Exception vectors. M2: report any fault (ESR/ELR/FAR) and stop. Real handling comes in M3.
+//! Exception vectors: synchronous faults are reported (ESR/ELR/FAR + backtrace) and stop the kernel;
+//! IRQs save the caller-saved registers, run the handler and return with eret.
 use core::arch::{asm, global_asm};
 
 global_asm!(
@@ -9,8 +10,12 @@ global_asm!(
 exception_vectors:
     .macro ventry kind
     .balign 0x80
+    .if \kind == 5
+    b       irq_entry
+    .else
     mov     x0, #\kind
     b       exception_entry
+    .endif
     .endm
     .irp k, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
     ventry \k
@@ -19,6 +24,40 @@ exception_entry:
     bl      exception_handler
 1:  wfe
     b       1b
+
+irq_entry:
+    sub     sp, sp, #192
+    stp     x0, x1, [sp, #0]
+    stp     x2, x3, [sp, #16]
+    stp     x4, x5, [sp, #32]
+    stp     x6, x7, [sp, #48]
+    stp     x8, x9, [sp, #64]
+    stp     x10, x11, [sp, #80]
+    stp     x12, x13, [sp, #96]
+    stp     x14, x15, [sp, #112]
+    stp     x16, x17, [sp, #128]
+    stp     x18, x29, [sp, #144]
+    str     x30, [sp, #160]
+    mrs     x0, elr_el1
+    mrs     x1, spsr_el1
+    stp     x0, x1, [sp, #176]
+    bl      irq_handler
+    ldp     x0, x1, [sp, #176]
+    msr     elr_el1, x0
+    msr     spsr_el1, x1
+    ldp     x2, x3, [sp, #16]
+    ldp     x4, x5, [sp, #32]
+    ldp     x6, x7, [sp, #48]
+    ldp     x8, x9, [sp, #64]
+    ldp     x10, x11, [sp, #80]
+    ldp     x12, x13, [sp, #96]
+    ldp     x14, x15, [sp, #112]
+    ldp     x16, x17, [sp, #128]
+    ldp     x18, x29, [sp, #144]
+    ldr     x30, [sp, #160]
+    ldp     x0, x1, [sp, #0]
+    add     sp, sp, #192
+    eret
 "#
 );
 
@@ -53,5 +92,31 @@ extern "C" fn exception_handler(kind: u64) -> ! {
         elr,
         far
     );
+    backtrace();
     crate::semihosting::exit(2)
+}
+
+unsafe extern "C" {
+    static __stack_top: u8;
+}
+
+/// Prints return addresses by walking the frame-pointer chain (the kernel is built with frame pointers).
+pub fn backtrace() {
+    let mut fp: u64;
+    // SAFETY: reads the frame pointer register.
+    unsafe { asm!("mov {}, x29", out(reg) fp, options(nomem, nostack)) };
+    let top = core::ptr::addr_of!(__stack_top) as u64;
+    crate::println!("backtrace:");
+    for depth in 0..16 {
+        if fp == 0 || !fp.is_multiple_of(16) || fp + 16 > top {
+            break;
+        }
+        // SAFETY: fp points into the boot stack (bounded by __stack_top); each frame stores [prev fp, lr].
+        let (next, lr) = unsafe { (*(fp as *const u64), *((fp + 8) as *const u64)) };
+        crate::println!("  #{depth} {lr:#x}");
+        if next <= fp {
+            break;
+        }
+        fp = next;
+    }
 }

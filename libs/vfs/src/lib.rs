@@ -1,0 +1,745 @@
+//! In-memory POSIX-like filesystem used by the Ferrite shell until the on-disk FS (M6) lands.
+//! Pure safe Rust, no_std. Supports files, directories, symlinks, hard links, modes and owners.
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Errno {
+    NoEnt,
+    Exist,
+    NotDir,
+    IsDir,
+    NotEmpty,
+    Inval,
+    Perm,
+    Loop,
+    NameTooLong,
+    NoSpace,
+}
+
+impl Errno {
+    pub fn msg(self) -> &'static str {
+        match self {
+            Errno::NoEnt => "No such file or directory",
+            Errno::Exist => "File exists",
+            Errno::NotDir => "Not a directory",
+            Errno::IsDir => "Is a directory",
+            Errno::NotEmpty => "Directory not empty",
+            Errno::Inval => "Invalid argument",
+            Errno::Perm => "Permission denied",
+            Errno::Loop => "Too many levels of symbolic links",
+            Errno::NameTooLong => "File name too long",
+            Errno::NoSpace => "No space left on device",
+        }
+    }
+}
+
+pub type Res<T> = Result<T, Errno>;
+pub type Ino = usize;
+
+const MAX_NAME: usize = 255;
+const MAX_LINKS: u32 = 8;
+const DEFAULT_CAPACITY: usize = 32 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub enum Kind {
+    File(Vec<u8>),
+    Dir {
+        entries: BTreeMap<String, Ino>,
+        parent: Ino,
+    },
+    Symlink(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Node {
+    pub kind: Kind,
+    pub mode: u16,
+    pub uid: u32,
+    pub gid: u32,
+    pub mtime: u64,
+    pub ctime: u64,
+    pub nlink: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stat {
+    pub ino: Ino,
+    /// '-' file, 'd' directory, 'l' symlink
+    pub kind: char,
+    pub size: usize,
+    pub mode: u16,
+    pub uid: u32,
+    pub gid: u32,
+    pub mtime: u64,
+    pub ctime: u64,
+    pub nlink: u32,
+}
+
+pub struct Vfs {
+    nodes: Vec<Option<Node>>,
+    free: Vec<Ino>,
+    /// Current time (seconds), set by the caller; stamped on changes.
+    pub now: u64,
+    pub capacity: usize,
+    used: usize,
+}
+
+impl Default for Vfs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Lexically normalizes an absolute path ("/a/./b/../c" -> "/a/c").
+pub fn normalize(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for c in path.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
+    }
+    if parts.is_empty() {
+        return "/".to_string();
+    }
+    let mut s = String::new();
+    for p in parts {
+        s.push('/');
+        s.push_str(p);
+    }
+    s
+}
+
+/// Joins cwd and path, then normalizes.
+pub fn absolute(cwd: &str, path: &str) -> String {
+    if path.starts_with('/') {
+        normalize(path)
+    } else {
+        normalize(&alloc::format!("{cwd}/{path}"))
+    }
+}
+
+impl Vfs {
+    pub fn new() -> Self {
+        let root = Node {
+            kind: Kind::Dir {
+                entries: BTreeMap::new(),
+                parent: 0,
+            },
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            ctime: 0,
+            nlink: 2,
+        };
+        Vfs {
+            nodes: vec![Some(root)],
+            free: Vec::new(),
+            now: 0,
+            capacity: DEFAULT_CAPACITY,
+            used: 0,
+        }
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.used
+    }
+
+    pub fn node(&self, ino: Ino) -> Res<&Node> {
+        self.nodes
+            .get(ino)
+            .and_then(|n| n.as_ref())
+            .ok_or(Errno::NoEnt)
+    }
+    fn node_mut(&mut self, ino: Ino) -> Res<&mut Node> {
+        self.nodes
+            .get_mut(ino)
+            .and_then(|n| n.as_mut())
+            .ok_or(Errno::NoEnt)
+    }
+
+    fn alloc(&mut self, kind: Kind, mode: u16) -> Ino {
+        let nlink = if matches!(kind, Kind::Dir { .. }) {
+            2
+        } else {
+            1
+        };
+        let node = Node {
+            kind,
+            mode,
+            uid: 0,
+            gid: 0,
+            mtime: self.now,
+            ctime: self.now,
+            nlink,
+        };
+        if let Some(i) = self.free.pop() {
+            self.nodes[i] = Some(node);
+            i
+        } else {
+            self.nodes.push(Some(node));
+            self.nodes.len() - 1
+        }
+    }
+
+    fn entries(&self, ino: Ino) -> Res<&BTreeMap<String, Ino>> {
+        match &self.node(ino)?.kind {
+            Kind::Dir { entries, .. } => Ok(entries),
+            _ => Err(Errno::NotDir),
+        }
+    }
+    fn entries_mut(&mut self, ino: Ino) -> Res<&mut BTreeMap<String, Ino>> {
+        match &mut self.node_mut(ino)?.kind {
+            Kind::Dir { entries, .. } => Ok(entries),
+            _ => Err(Errno::NotDir),
+        }
+    }
+
+    /// Resolves a path to an inode. follow_last=false is lstat semantics.
+    pub fn resolve(&self, cwd: &str, path: &str, follow_last: bool) -> Res<Ino> {
+        if path.is_empty() {
+            return Err(Errno::NoEnt);
+        }
+        let mut stack: Vec<Ino> = vec![0];
+        let mut queue: VecDeque<String> = VecDeque::new();
+        if !path.starts_with('/') {
+            for c in cwd.split('/') {
+                queue.push_back(c.to_string());
+            }
+        }
+        for c in path.split('/') {
+            queue.push_back(c.to_string());
+        }
+        let mut links = 0;
+        while let Some(c) = queue.pop_front() {
+            match c.as_str() {
+                "" | "." => continue,
+                ".." => {
+                    if stack.len() > 1 {
+                        stack.pop();
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            if c.len() > MAX_NAME {
+                return Err(Errno::NameTooLong);
+            }
+            let cur = *stack.last().ok_or(Errno::Inval)?;
+            let ino = *self.entries(cur)?.get(&c).ok_or(Errno::NoEnt)?;
+            let is_last = queue.iter().all(|x| x.is_empty() || x == ".");
+            if let Kind::Symlink(t) = &self.node(ino)?.kind
+                && (!is_last || follow_last)
+            {
+                links += 1;
+                if links > MAX_LINKS {
+                    return Err(Errno::Loop);
+                }
+                if t.starts_with('/') {
+                    stack = vec![0];
+                }
+                for comp in t.rsplit('/') {
+                    queue.push_front(comp.to_string());
+                }
+                continue;
+            }
+            stack.push(ino);
+        }
+        stack.last().copied().ok_or(Errno::Inval)
+    }
+
+    /// Splits a path into (parent directory inode, final name) for creation/removal.
+    pub fn split_parent(&self, cwd: &str, path: &str) -> Res<(Ino, String)> {
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Err(if path.is_empty() {
+                Errno::NoEnt
+            } else {
+                Errno::Exist
+            });
+        }
+        let (dir, name) = match trimmed.rfind('/') {
+            Some(0) => ("/", &trimmed[1..]),
+            Some(i) => (&trimmed[..i], &trimmed[i + 1..]),
+            None => (".", trimmed),
+        };
+        if name == "." || name == ".." {
+            return Err(Errno::Inval);
+        }
+        if name.len() > MAX_NAME {
+            return Err(Errno::NameTooLong);
+        }
+        let parent = self.resolve(cwd, dir, true)?;
+        self.entries(parent)?;
+        Ok((parent, name.to_string()))
+    }
+
+    pub fn stat_ino(&self, ino: Ino) -> Res<Stat> {
+        let n = self.node(ino)?;
+        let (kind, size) = match &n.kind {
+            Kind::File(d) => ('-', d.len()),
+            Kind::Dir { .. } => ('d', 4096),
+            Kind::Symlink(t) => ('l', t.len()),
+        };
+        Ok(Stat {
+            ino,
+            kind,
+            size,
+            mode: n.mode,
+            uid: n.uid,
+            gid: n.gid,
+            mtime: n.mtime,
+            ctime: n.ctime,
+            nlink: n.nlink,
+        })
+    }
+
+    pub fn stat(&self, cwd: &str, path: &str, follow: bool) -> Res<Stat> {
+        self.stat_ino(self.resolve(cwd, path, follow)?)
+    }
+
+    pub fn exists(&self, cwd: &str, path: &str) -> bool {
+        self.resolve(cwd, path, true).is_ok()
+    }
+    pub fn is_dir(&self, cwd: &str, path: &str) -> bool {
+        self.stat(cwd, path, true)
+            .map(|s| s.kind == 'd')
+            .unwrap_or(false)
+    }
+
+    pub fn readdir(&self, ino: Ino) -> Res<Vec<(String, Ino)>> {
+        Ok(self
+            .entries(ino)?
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect())
+    }
+
+    fn insert(&mut self, parent: Ino, name: &str, kind: Kind, mode: u16) -> Res<Ino> {
+        if self.entries(parent)?.contains_key(name) {
+            return Err(Errno::Exist);
+        }
+        let is_dir = matches!(kind, Kind::Dir { .. });
+        let size = match &kind {
+            Kind::File(d) => d.len(),
+            Kind::Symlink(t) => t.len(),
+            _ => 0,
+        };
+        self.reserve(size)?;
+        let kind = if is_dir {
+            Kind::Dir {
+                entries: BTreeMap::new(),
+                parent,
+            }
+        } else {
+            kind
+        };
+        let ino = self.alloc(kind, mode);
+        self.entries_mut(parent)?.insert(name.to_string(), ino);
+        let now = self.now;
+        let p = self.node_mut(parent)?;
+        p.mtime = now;
+        if is_dir {
+            p.nlink += 1;
+        }
+        Ok(ino)
+    }
+
+    fn reserve(&mut self, extra: usize) -> Res<()> {
+        if self.used + extra > self.capacity {
+            return Err(Errno::NoSpace);
+        }
+        self.used += extra;
+        Ok(())
+    }
+    fn release(&mut self, n: usize) {
+        self.used = self.used.saturating_sub(n);
+    }
+
+    pub fn mkdir(&mut self, cwd: &str, path: &str, mode: u16) -> Res<Ino> {
+        let (p, name) = self.split_parent(cwd, path)?;
+        self.insert(
+            p,
+            &name,
+            Kind::Dir {
+                entries: BTreeMap::new(),
+                parent: p,
+            },
+            mode,
+        )
+    }
+
+    /// mkdir -p: creates missing parents, succeeds if the directory exists.
+    pub fn mkdir_p(&mut self, cwd: &str, path: &str, mode: u16) -> Res<Ino> {
+        let abs = absolute(cwd, path);
+        let mut cur = String::new();
+        let mut last = 0;
+        for c in abs.split('/').filter(|c| !c.is_empty()) {
+            cur.push('/');
+            cur.push_str(c);
+            last = match self.resolve("/", &cur, true) {
+                Ok(i) => {
+                    self.entries(i)?;
+                    i
+                }
+                Err(Errno::NoEnt) => self.mkdir("/", &cur, mode)?,
+                Err(e) => return Err(e),
+            };
+        }
+        Ok(last)
+    }
+
+    pub fn create_file(&mut self, cwd: &str, path: &str, mode: u16) -> Res<Ino> {
+        let (p, name) = self.split_parent(cwd, path)?;
+        self.insert(p, &name, Kind::File(Vec::new()), mode)
+    }
+
+    /// Writes (or appends) a file, creating it when missing.
+    pub fn write_file(&mut self, cwd: &str, path: &str, data: &[u8], append: bool) -> Res<()> {
+        let ino = match self.resolve(cwd, path, true) {
+            Ok(i) => i,
+            Err(Errno::NoEnt) => self.create_file(cwd, path, 0o644)?,
+            Err(e) => return Err(e),
+        };
+        let now = self.now;
+        let (old, new_len) = match &self.node(ino)?.kind {
+            Kind::File(d) => (
+                d.len(),
+                if append {
+                    d.len() + data.len()
+                } else {
+                    data.len()
+                },
+            ),
+            Kind::Dir { .. } => return Err(Errno::IsDir),
+            Kind::Symlink(_) => return Err(Errno::Inval),
+        };
+        if new_len > old {
+            self.reserve(new_len - old)?;
+        } else {
+            self.release(old - new_len);
+        }
+        let n = self.node_mut(ino)?;
+        if let Kind::File(d) = &mut n.kind {
+            if !append {
+                d.clear();
+            }
+            d.extend_from_slice(data);
+        }
+        n.mtime = now;
+        Ok(())
+    }
+
+    pub fn read_file(&self, cwd: &str, path: &str) -> Res<Vec<u8>> {
+        match &self.node(self.resolve(cwd, path, true)?)?.kind {
+            Kind::File(d) => Ok(d.clone()),
+            Kind::Dir { .. } => Err(Errno::IsDir),
+            Kind::Symlink(_) => Err(Errno::Inval),
+        }
+    }
+
+    pub fn truncate(&mut self, cwd: &str, path: &str, len: usize) -> Res<()> {
+        let ino = self.resolve(cwd, path, true)?;
+        let old = match &self.node(ino)?.kind {
+            Kind::File(d) => d.len(),
+            Kind::Dir { .. } => return Err(Errno::IsDir),
+            _ => return Err(Errno::Inval),
+        };
+        if len > old {
+            self.reserve(len - old)?;
+        } else {
+            self.release(old - len);
+        }
+        let now = self.now;
+        let n = self.node_mut(ino)?;
+        if let Kind::File(d) = &mut n.kind {
+            d.resize(len, 0);
+        }
+        n.mtime = now;
+        Ok(())
+    }
+
+    /// Creates the file or updates its modification time.
+    pub fn touch(&mut self, cwd: &str, path: &str) -> Res<()> {
+        let now = self.now;
+        match self.resolve(cwd, path, true) {
+            Ok(i) => {
+                self.node_mut(i)?.mtime = now;
+                Ok(())
+            }
+            Err(Errno::NoEnt) => self.create_file(cwd, path, 0o644).map(|_| ()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn symlink(&mut self, target: &str, cwd: &str, path: &str) -> Res<()> {
+        let (p, name) = self.split_parent(cwd, path)?;
+        self.insert(p, &name, Kind::Symlink(target.to_string()), 0o777)
+            .map(|_| ())
+    }
+
+    pub fn readlink(&self, cwd: &str, path: &str) -> Res<String> {
+        match &self.node(self.resolve(cwd, path, false)?)?.kind {
+            Kind::Symlink(t) => Ok(t.clone()),
+            _ => Err(Errno::Inval),
+        }
+    }
+
+    /// Hard link (files only).
+    pub fn link(&mut self, cwd: &str, existing: &str, newpath: &str) -> Res<()> {
+        let src = self.resolve(cwd, existing, false)?;
+        if matches!(self.node(src)?.kind, Kind::Dir { .. }) {
+            return Err(Errno::Perm);
+        }
+        let (p, name) = self.split_parent(cwd, newpath)?;
+        if self.entries(p)?.contains_key(&name) {
+            return Err(Errno::Exist);
+        }
+        self.entries_mut(p)?.insert(name, src);
+        self.node_mut(src)?.nlink += 1;
+        Ok(())
+    }
+
+    fn drop_node(&mut self, ino: Ino) {
+        if let Ok(n) = self.node_mut(ino) {
+            n.nlink = n.nlink.saturating_sub(1);
+            if n.nlink == 0 || matches!(n.kind, Kind::Dir { .. }) {
+                let size = match &n.kind {
+                    Kind::File(d) => d.len(),
+                    Kind::Symlink(t) => t.len(),
+                    _ => 0,
+                };
+                self.nodes[ino] = None;
+                self.free.push(ino);
+                self.release(size);
+            }
+        }
+    }
+
+    pub fn unlink(&mut self, cwd: &str, path: &str) -> Res<()> {
+        let (p, name) = self.split_parent(cwd, path)?;
+        let ino = *self.entries(p)?.get(&name).ok_or(Errno::NoEnt)?;
+        if matches!(self.node(ino)?.kind, Kind::Dir { .. }) {
+            return Err(Errno::IsDir);
+        }
+        self.entries_mut(p)?.remove(&name);
+        let now = self.now;
+        self.node_mut(p)?.mtime = now;
+        self.drop_node(ino);
+        Ok(())
+    }
+
+    pub fn rmdir(&mut self, cwd: &str, path: &str) -> Res<()> {
+        let (p, name) = self.split_parent(cwd, path)?;
+        let ino = *self.entries(p)?.get(&name).ok_or(Errno::NoEnt)?;
+        if !self.entries(ino)?.is_empty() {
+            return Err(Errno::NotEmpty);
+        }
+        self.entries_mut(p)?.remove(&name);
+        let now = self.now;
+        let pn = self.node_mut(p)?;
+        pn.nlink = pn.nlink.saturating_sub(1);
+        pn.mtime = now;
+        self.drop_node(ino);
+        Ok(())
+    }
+
+    pub fn rename(&mut self, cwd: &str, from: &str, to: &str) -> Res<()> {
+        let (fp, fname) = self.split_parent(cwd, from)?;
+        let ino = *self.entries(fp)?.get(&fname).ok_or(Errno::NoEnt)?;
+        let (tp, tname) = self.split_parent(cwd, to)?;
+        let is_dir = matches!(self.node(ino)?.kind, Kind::Dir { .. });
+        if is_dir {
+            // refuse to move a directory into itself
+            let mut cur = tp;
+            loop {
+                if cur == ino {
+                    return Err(Errno::Inval);
+                }
+                match &self.node(cur)?.kind {
+                    Kind::Dir { parent, .. } if *parent != cur => cur = *parent,
+                    _ => break,
+                }
+            }
+        }
+        if let Some(&existing) = self.entries(tp)?.get(&tname) {
+            if existing == ino {
+                return Ok(());
+            }
+            let ex_dir = matches!(self.node(existing)?.kind, Kind::Dir { .. });
+            match (is_dir, ex_dir) {
+                (true, false) => return Err(Errno::NotDir),
+                (false, true) => return Err(Errno::IsDir),
+                (true, true) if !self.entries(existing)?.is_empty() => return Err(Errno::NotEmpty),
+                _ => {}
+            }
+            self.entries_mut(tp)?.remove(&tname);
+            if ex_dir {
+                let t = self.node_mut(tp)?;
+                t.nlink = t.nlink.saturating_sub(1);
+            }
+            self.drop_node(existing);
+        }
+        self.entries_mut(fp)?.remove(&fname);
+        self.entries_mut(tp)?.insert(tname, ino);
+        if is_dir {
+            if let Kind::Dir { parent, .. } = &mut self.node_mut(ino)?.kind {
+                *parent = tp;
+            }
+            let f = self.node_mut(fp)?;
+            f.nlink = f.nlink.saturating_sub(1);
+            self.node_mut(tp)?.nlink += 1;
+        }
+        let now = self.now;
+        self.node_mut(fp)?.mtime = now;
+        self.node_mut(tp)?.mtime = now;
+        Ok(())
+    }
+
+    pub fn chmod(&mut self, cwd: &str, path: &str, mode: u16) -> Res<()> {
+        let ino = self.resolve(cwd, path, true)?;
+        let now = self.now;
+        let n = self.node_mut(ino)?;
+        n.mode = mode & 0o7777;
+        n.ctime = now;
+        Ok(())
+    }
+
+    pub fn chown(&mut self, cwd: &str, path: &str, uid: Option<u32>, gid: Option<u32>) -> Res<()> {
+        let ino = self.resolve(cwd, path, true)?;
+        let now = self.now;
+        let n = self.node_mut(ino)?;
+        if let Some(u) = uid {
+            n.uid = u;
+        }
+        if let Some(g) = gid {
+            n.gid = g;
+        }
+        n.ctime = now;
+        Ok(())
+    }
+
+    /// Permission check: want is a bitmask of 4 (read), 2 (write), 1 (execute). uid 0 bypasses.
+    pub fn access(&self, ino: Ino, uid: u32, gid: u32, want: u16) -> bool {
+        let Ok(n) = self.node(ino) else { return false };
+        if uid == 0 {
+            return want & 1 == 0 || n.mode & 0o111 != 0 || matches!(n.kind, Kind::Dir { .. });
+        }
+        let bits = if uid == n.uid {
+            n.mode >> 6
+        } else if gid == n.gid {
+            n.mode >> 3
+        } else {
+            n.mode
+        } & 7;
+        bits & want == want
+    }
+
+    /// Total bytes used by a subtree (file contents only).
+    pub fn du(&self, ino: Ino) -> Res<usize> {
+        match &self.node(ino)?.kind {
+            Kind::File(d) => Ok(d.len()),
+            Kind::Symlink(t) => Ok(t.len()),
+            Kind::Dir { entries, .. } => {
+                let mut sum = 0;
+                for &c in entries.values() {
+                    sum += self.du(c)?;
+                }
+                Ok(sum)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_read_write() {
+        let mut v = Vfs::new();
+        v.mkdir("/", "/home", 0o755).unwrap();
+        v.write_file("/home", "a.txt", b"hello", false).unwrap();
+        v.write_file("/home", "a.txt", b" world", true).unwrap();
+        assert_eq!(v.read_file("/", "/home/a.txt").unwrap(), b"hello world");
+        assert_eq!(v.read_file("/", "/home").unwrap_err(), Errno::IsDir);
+        assert_eq!(v.read_file("/", "/nope").unwrap_err(), Errno::NoEnt);
+    }
+
+    #[test]
+    fn dotdot_and_normalize() {
+        let mut v = Vfs::new();
+        v.mkdir_p("/", "/a/b/c", 0o755).unwrap();
+        assert!(v.resolve("/a/b", "../b/./c", true).is_ok());
+        assert_eq!(v.resolve("/", "/..", true).unwrap(), 0);
+        assert_eq!(normalize("/a/./b/../c//d/"), "/a/c/d");
+    }
+
+    #[test]
+    fn symlinks_and_loops() {
+        let mut v = Vfs::new();
+        v.mkdir("/", "/d", 0o755).unwrap();
+        v.write_file("/", "/d/f", b"x", false).unwrap();
+        v.symlink("/d", "/", "/ln").unwrap();
+        assert_eq!(v.read_file("/", "/ln/f").unwrap(), b"x");
+        assert_eq!(v.stat("/", "/ln", false).unwrap().kind, 'l');
+        assert_eq!(v.stat("/", "/ln", true).unwrap().kind, 'd');
+        v.symlink("/b", "/", "/a").unwrap();
+        v.symlink("/a", "/", "/b").unwrap();
+        assert_eq!(v.resolve("/", "/a", true).unwrap_err(), Errno::Loop);
+    }
+
+    #[test]
+    fn rename_and_rmdir() {
+        let mut v = Vfs::new();
+        v.mkdir_p("/", "/a/b", 0o755).unwrap();
+        v.write_file("/", "/a/b/f", b"1", false).unwrap();
+        assert_eq!(v.rmdir("/", "/a").unwrap_err(), Errno::NotEmpty);
+        assert_eq!(v.rename("/", "/a", "/a/b/x").unwrap_err(), Errno::Inval);
+        v.rename("/", "/a/b", "/c").unwrap();
+        assert_eq!(v.read_file("/", "/c/f").unwrap(), b"1");
+        v.unlink("/", "/c/f").unwrap();
+        v.rmdir("/", "/c").unwrap();
+        assert!(!v.exists("/", "/c"));
+    }
+
+    #[test]
+    fn hard_links_and_space() {
+        let mut v = Vfs::new();
+        v.write_file("/", "/a", b"data", false).unwrap();
+        v.link("/", "/a", "/b").unwrap();
+        v.unlink("/", "/a").unwrap();
+        assert_eq!(v.read_file("/", "/b").unwrap(), b"data");
+        v.capacity = 10;
+        assert_eq!(
+            v.write_file("/", "/big", &[0; 100], false).unwrap_err(),
+            Errno::NoSpace
+        );
+    }
+
+    #[test]
+    fn permissions() {
+        let mut v = Vfs::new();
+        let f = v.create_file("/", "/f", 0o640).unwrap();
+        v.chown("/", "/f", Some(1000), Some(100)).unwrap();
+        assert!(v.access(f, 1000, 0, 6));
+        assert!(v.access(f, 5, 100, 4));
+        assert!(!v.access(f, 5, 100, 2));
+        assert!(!v.access(f, 7, 7, 4));
+        assert!(v.access(f, 0, 0, 6));
+    }
+}
