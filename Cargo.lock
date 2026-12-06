@@ -143,3 +143,18 @@ version = "0.1.0"
 dependencies = [
  "perm",
 ]
+
+[[package]]
+name = "widget"
+version = "0.1.0"
+dependencies = [
+ "gfx",
+ "wm",
+]
+
+[[package]]
+name = "wm"
+version = "0.1.0"
+dependencies = [
+ "gfx",
+]

@@ -163,9 +163,14 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 | Display follows host window size; scale chosen by size | manual only (P) |
 | Drawing with zero-size, negative-size, huge or fully off-canvas rects/text/cursor never panics and never writes outside the pixel buffer; clipping correct at all four edges and corners | T (`libs/gfx/tests/draw.rs`) |
 | Alpha blend is exact at 0/255, monotone, and alpha > 255 is opaque (no overflow); invalid canvas geometry (negative size, short buffer, small stride) is a `BufferError` | T (`libs/gfx/tests/draw.rs`) |
-| Clients cannot draw outside their window or read other windows' buffers (shared memory with read-only mappings for the compositor) | P |
-| Frozen client does not freeze the compositor (IPC timeouts) | P |
-| Input focus: keystrokes go only to the focused window | P |
+| Clients cannot draw outside their window or read other windows' buffers (shared memory with read-only mappings for the compositor) | partial: T on the host (`libs/wm/tests/comp.rs`: a client only gets its own bounds-checked surface, every request on another client's window is `NotOwner`, damage rectangles outside the surface are `BadRect`, extreme-coordinate drawing leaves neighbours byte-identical). The shared-memory mapping with read-only compositor mappings does not exist yet P |
+| Frozen client does not freeze the compositor (IPC timeouts) | partial: T for the logic (per-client event queue bounded at 64, pointer moves coalesced, overflow dropped and counted, never blocks). IPC send timeouts in a compositor server do not exist yet P |
+| Input focus: keystrokes go only to the focused window | T (`libs/wm/tests/comp.rs`: focus on create/click/close, raise and client requests never steal it, keys reach only the focused owner, pointer capture while a button is held) |
+| Window protocol decoding is strict: unknown opcodes, truncation, trailing bytes, bad titles/keys/flags are errors; no panic on arbitrary bytes | T (`libs/wm/tests/proto.rs`: every truncation, 200k random messages round-trip canonically; not yet a cargo-fuzz target) |
+| Geometry and damage math never overflow (extreme origins, sizes up to `u32::MAX`); damage region stays disjoint, never loses a pixel and collapses to its bounding box past the cap | T (`libs/wm/tests/geom.rs`, bitmap-model comparison); partial repaint equals full repaint after move/raise/lower/resize/close/cursor moves, scene checksum pinned (`libs/wm/tests/comp.rs`, headless in-memory framebuffer) |
+| Widget toolkit: layout never overflows or leaves its container, focus ring wraps/skips disabled/survives removal, hit-test topmost with clip and disabled | T (`libs/widget/tests/layout_focus_hit.rs`, `ui.rs`) |
+| Text input: caret and selection always on char boundaries (multi-byte, emoji), byte limit all-or-nothing, control characters rejected, word movement, scrolling, zero-width field | T (`libs/widget/tests/text.rs`, 50k random edits). Caret moves by scalar value, not grapheme cluster; the 8x8 font draws non-ASCII as `?` |
+| Compositor user program wired into the kernel display path and boot-tested headlessly | not done: only the host crates `libs/wm` and `libs/widget` exist; there is no userland compositor binary, no input/framebuffer capability hand-off and no shared-memory surfaces yet P |
 
 ### M12 Networking
 | Edge case | Status |
