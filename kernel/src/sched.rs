@@ -79,6 +79,8 @@ pub struct Thread {
     /// Set by kill(): a user thread exits at its next kernel exit boundary (syscall return or IRQ
     /// return), after its kernel stack has unwound so every Arc and lock it held was released.
     pub killed: bool,
+    /// Tick at which a Blocked thread is woken even if nobody woke it (IPC and wait timeouts).
+    pub deadline: Option<u64>,
     /// Process that spawned this one (it can collect the exit status with wait()).
     pub parent: Option<u32>,
     pub exit_code: u64,
@@ -171,6 +173,7 @@ pub fn init() {
             kstack_top: 0,
             caps: CapTable::default(),
             killed: false,
+            deadline: None,
             parent: None,
             exit_code: 0,
             mailbox: None,
@@ -258,6 +261,7 @@ fn spawn_inner(
                 })
                 .unwrap_or_default(),
             killed: false,
+            deadline: None,
             parent: None,
             exit_code: 0,
             mailbox: None,
@@ -273,10 +277,10 @@ fn schedule() {
         assert!(s.ready, "scheduler invoked before sched::init");
         let now = crate::irq::ticks();
         for t in s.threads.iter_mut() {
-            if let State::Sleeping(until) = t.state
-                && until <= now
-            {
-                t.state = State::Ready;
+            match t.state {
+                State::Sleeping(until) if until <= now => t.state = State::Ready,
+                State::Blocked if t.deadline.is_some_and(|d| d <= now) => t.state = State::Ready,
+                _ => {}
             }
         }
         // reap finished threads (never the current one: we are running on its stack)
@@ -469,6 +473,18 @@ pub fn exit_current(code: u64) -> ! {
     thread_exit()
 }
 
+/// Kills a child of `parent` (a process may only kill processes it spawned).
+pub fn kill_child(parent: u32, child: u32) -> bool {
+    let is_child = without_irq(|| {
+        SCHED
+            .lock()
+            .threads
+            .iter()
+            .any(|t| t.id == child && t.parent == Some(parent))
+    });
+    is_child && kill(child)
+}
+
 /// Records who spawned a process. Call right after spawn, before the child can run.
 pub fn set_parent(child: u32, parent: u32) {
     without_irq(|| {
@@ -483,10 +499,11 @@ pub enum WaitError {
     /// The caller has no children left (alive or uncollected).
     NoChild,
     Killed,
+    Timeout,
 }
 
 /// Blocks until a child of the calling process exits; returns (child id, exit status).
-pub fn wait_child() -> Result<(u32, u64), WaitError> {
+pub fn wait_child(deadline: Option<u64>) -> Result<(u32, u64), WaitError> {
     let d = irq_save();
     let r = loop {
         let mut s = SCHED.lock();
@@ -506,9 +523,14 @@ pub fn wait_child() -> Result<(u32, u64), WaitError> {
         if s.threads[c].killed {
             break Err(WaitError::Killed);
         }
+        if deadline_passed(deadline) {
+            break Err(WaitError::Timeout);
+        }
         s.threads[c].state = State::Blocked;
+        s.threads[c].deadline = deadline;
         drop(s);
         schedule();
+        with_current(|t| t.deadline = None);
     };
     irq_restore(d);
     r
@@ -516,11 +538,12 @@ pub fn wait_child() -> Result<(u32, u64), WaitError> {
 
 /// Marks the calling thread Blocked. Call while holding the lock of the object it waits on (lock
 /// order is always object lock, then SCHED), so a wake cannot slip in before the state change.
-pub fn set_blocked() {
+pub fn set_blocked(deadline: Option<u64>) {
     without_irq(|| {
         let mut s = SCHED.lock();
         let c = s.current;
         s.threads[c].state = State::Blocked;
+        s.threads[c].deadline = deadline;
     })
 }
 
@@ -530,7 +553,19 @@ pub fn block() {
     let d = irq_save();
     schedule();
     irq_restore(d);
-    debug_assert!(with_current(|t| t.state == State::Running));
+    with_current(|t| {
+        debug_assert!(t.state == State::Running);
+        t.deadline = None;
+    });
+}
+
+/// Tick count at which a timeout of ms milliseconds expires (rounded up, plus one tick of slack).
+pub fn deadline_after_ms(ms: u64) -> u64 {
+    crate::irq::ticks() + ms.div_ceil(1000 / crate::irq::HZ) + 1
+}
+
+pub fn deadline_passed(deadline: Option<u64>) -> bool {
+    deadline.is_some_and(|d| crate::irq::ticks() >= d)
 }
 
 /// Makes a blocked thread runnable (no effect if it is not blocked).

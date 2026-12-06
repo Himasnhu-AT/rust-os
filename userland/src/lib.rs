@@ -17,6 +17,8 @@ pub const SYS_CAP_CLOSE: u64 = 11;
 pub const SYS_CAP_DERIVE: u64 = 12;
 pub const SYS_SPAWN: u64 = 13;
 pub const SYS_WAIT: u64 = 14;
+pub const SYS_SLEEP: u64 = 15;
+pub const SYS_KILL: u64 = 16;
 
 pub const R_SEND: u64 = 1;
 pub const R_RECV: u64 = 2;
@@ -76,24 +78,66 @@ pub fn ep_create() -> i64 {
     syscall(SYS_EP_CREATE, 0, 0, 0)
 }
 
+/// Raw syscall with up to five arguments, returning x0 and x1.
+pub fn syscall5(n: u64, a: [u64; 5]) -> (i64, i64) {
+    let (r0, r1): (u64, u64);
+    // SAFETY: as in syscall(); the kernel validates all arguments.
+    unsafe {
+        asm!("svc #0", in("x8") n, inlateout("x0") a[0] => r0, inlateout("x1") a[1] => r1,
+             in("x2") a[2], in("x3") a[3], in("x4") a[4], options(nostack));
+    }
+    (r0 as i64, r1 as i64)
+}
+
+pub const FOREVER: u64 = u64::MAX;
+pub const ETIMEDOUT: i64 = -110;
+pub const ECHILD: i64 = -10;
+
 /// Sends a message (and optionally transfers a capability); blocks until received.
 pub fn send(ep: u64, msg: &[u8], xfer: u64) -> i64 {
-    let r: u64;
-    // SAFETY: svc into the kernel with four arguments; the kernel validates the buffer.
-    unsafe {
-        asm!("svc #0", in("x8") SYS_SEND, inlateout("x0") ep => r, in("x1") msg.as_ptr() as u64, in("x2") msg.len() as u64, in("x3") xfer, options(nostack));
-    }
-    r as i64
+    send_timeout(ep, msg, xfer, FOREVER)
 }
 
-/// Receives a message into buf: returns (length or negative error, received capability handle or -1).
+/// Like send, but gives up with ETIMEDOUT after timeout_ms.
+pub fn send_timeout(ep: u64, msg: &[u8], xfer: u64, timeout_ms: u64) -> i64 {
+    syscall5(SYS_SEND, [ep, msg.as_ptr() as u64, msg.len() as u64, xfer, timeout_ms]).0
+}
+
+/// Receives a message into buf (at least 256 bytes): returns (length or negative error, received
+/// capability handle or -1).
 pub fn recv(ep: u64, buf: &mut [u8]) -> (i64, i64) {
-    syscall2(SYS_RECV, ep, buf.as_mut_ptr() as u64, buf.len() as u64)
+    recv_timeout(ep, buf, FOREVER)
 }
 
-/// Waits for any child to exit: returns (pid or negative error, exit status). -10 means no children.
+pub fn recv_timeout(ep: u64, buf: &mut [u8], timeout_ms: u64) -> (i64, i64) {
+    syscall5(SYS_RECV, [ep, buf.as_mut_ptr() as u64, buf.len() as u64, timeout_ms, 0])
+}
+
+/// Waits for any child to exit: returns (pid or negative error, exit status). ECHILD means no
+/// children are left.
 pub fn wait() -> (i64, i64) {
-    syscall2(SYS_WAIT, 0, 0, 0)
+    wait_timeout(FOREVER)
+}
+
+/// Like wait, but returns ETIMEDOUT if no child exits within timeout_ms.
+pub fn wait_timeout(timeout_ms: u64) -> (i64, i64) {
+    syscall5(SYS_WAIT, [timeout_ms, 0, 0, 0, 0])
+}
+
+pub fn sleep_ms(ms: u64) {
+    syscall(SYS_SLEEP, ms, 0, 0);
+}
+
+/// Kills a process this one spawned.
+pub fn kill(pid: i64) -> i64 {
+    syscall(SYS_KILL, pid as u64, 0, 0)
+}
+
+/// Tells the supervisor (handle 0, a send-only endpoint passed by init) that this service is ready.
+/// The message is the sender's pid, so init can match it to the service it started.
+pub fn signal_ready() {
+    let pid = getpid().to_le_bytes();
+    send(0, &pid, NO_CAP);
 }
 
 pub fn shm_create(pages: u64) -> i64 {

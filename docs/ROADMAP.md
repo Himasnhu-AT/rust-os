@@ -64,7 +64,8 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 | Thread limit: spawn beyond `MAX_THREADS` fails with an error | P (limit exists, not exercised) |
 | The scheduler always has a runnable target (idle thread) | T (every blocking test depends on it) |
 | Kill of a user process while blocked in IPC | T (blocker-recv, blocker-send) |
-| Kill of a user process while running or ready (torn down at the next IRQ/syscall return) | P (code path exists, not exercised) |
+| Kill of a user process while running or ready (torn down at the next IRQ/syscall return) | T (spin) |
+| A process can only kill processes it spawned | P (implemented, no negative test) |
 | Kernel threads cannot be killed (a preempted lock holder would deadlock the kernel) | T (kmain kill refused) |
 | Fork/exec-style process API (ch. 5): not planned; processes are spawned from a named program with an explicit capability set | n/a (design decision) |
 
@@ -82,14 +83,14 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 | A killed sender's undelivered message is removed from the queue | T (blocker-send) |
 | Shared memory freed only when the last mapping and capability are gone; no double free | T (frame double-free assert + live counters) |
 | Capability revocation | P |
-| IPC timeouts | P |
+| IPC timeouts: recv, send and wait take a timeout and return ETIMEDOUT | T (wait and recv timeouts used by init; send timeout P) |
 | Priority inversion through a server (ch. 32 / Mars Pathfinder): a low-priority client holding a server blocks a high-priority one | P (needs priorities first) |
 | Many-to-one fairness: one flooding sender must not starve the others (FIFO queue) | P |
 | init starts services in order, collects exit status with `wait`, restarts a failing service a bounded number of times, then reports it as failed | T (init + crasher: 3 restarts then give up) |
-| Exit status distinguishes normal exit, kill (137) and fault (139) | partly T (fault/kill paths run, codes not asserted) (P) |
+| Exit status distinguishes normal exit, kill (137) and fault (139) | T (segv, spin, svc-late statuses asserted in ktest) |
 | Uncollected exit records are bounded (oldest dropped per parent) | P |
-| Readiness protocol: init waits until a service is ready before starting its dependents (LFS-style ordered start) | P |
-| Restart backoff (needs a user sleep syscall) | P |
+| Readiness protocol: a service sends its pid to init's ready endpoint; dependents start only after it, a service that is not ready in time is killed and its dependents skipped | T (svc-ok/svc-dep/svc-late/svc-orphan) |
+| Restart backoff (10, 20, 40 ms) without blocking supervision of other services | T (crasher) |
 | init survives and keeps supervising when a service floods it with exits | P |
 
 ### M6 Storage & filesystem — OSTEP ch. 36-44

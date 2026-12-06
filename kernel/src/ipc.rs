@@ -122,9 +122,14 @@ impl CapTable {
     }
 }
 
-/// The calling thread was killed while waiting; its message (if any) was not delivered.
-#[derive(Debug)]
-pub struct Killed;
+/// Why a blocking IPC call did not complete.
+#[derive(Debug, PartialEq, Eq)]
+pub enum IpcError {
+    /// The calling thread was killed while waiting; its message (if any) was not delivered.
+    Killed,
+    /// The deadline passed first; nothing was delivered or received.
+    Timeout,
+}
 
 /// Blocks until a receiver has taken the message (rendezvous).
 pub fn send(
@@ -132,9 +137,10 @@ pub fn send(
     me: u32,
     mut data: Vec<u8>,
     mut cap: Option<Cap>,
-) -> Result<(), Killed> {
+    deadline: Option<u64>,
+) -> Result<(), IpcError> {
     let d = sched::irq_save();
-    let r = send_masked(ep, me, &mut data, &mut cap);
+    let r = send_masked(ep, me, &mut data, &mut cap, deadline);
     sched::irq_restore(d);
     r
 }
@@ -144,7 +150,8 @@ fn send_masked(
     me: u32,
     data: &mut Vec<u8>,
     cap: &mut Option<Cap>,
-) -> Result<(), Killed> {
+    deadline: Option<u64>,
+) -> Result<(), IpcError> {
     let mut e = ep.lock();
     // hand over directly if a receiver is already waiting (skipping receivers that are gone)
     while let Some(r) = e.receivers.pop_front() {
@@ -162,7 +169,7 @@ fn send_masked(
         cap: cap.take(),
     });
     loop {
-        sched::set_blocked(); // under the endpoint lock: no wake-up can be lost
+        sched::set_blocked(deadline); // under the endpoint lock: no wake-up can be lost
         drop(e);
         sched::block();
         e = ep.lock();
@@ -170,7 +177,11 @@ fn send_masked(
             None => return Ok(()), // a receiver took the message
             Some(i) if sched::killed_user() => {
                 e.senders.remove(i);
-                return Err(Killed);
+                return Err(IpcError::Killed);
+            }
+            Some(i) if sched::deadline_passed(deadline) => {
+                e.senders.remove(i);
+                return Err(IpcError::Timeout);
             }
             Some(_) => {} // spurious wake-up: wait again
         }
@@ -178,14 +189,22 @@ fn send_masked(
 }
 
 /// Blocks until a message arrives. The caller must have checked that a capability slot is free.
-pub fn recv(ep: &Arc<Mutex<Endpoint>>, me: u32) -> Result<(Vec<u8>, Option<Cap>), Killed> {
+pub fn recv(
+    ep: &Arc<Mutex<Endpoint>>,
+    me: u32,
+    deadline: Option<u64>,
+) -> Result<(Vec<u8>, Option<Cap>), IpcError> {
     let d = sched::irq_save();
-    let r = recv_masked(ep, me);
+    let r = recv_masked(ep, me, deadline);
     sched::irq_restore(d);
     r
 }
 
-fn recv_masked(ep: &Arc<Mutex<Endpoint>>, me: u32) -> Result<(Vec<u8>, Option<Cap>), Killed> {
+fn recv_masked(
+    ep: &Arc<Mutex<Endpoint>>,
+    me: u32,
+    deadline: Option<u64>,
+) -> Result<(Vec<u8>, Option<Cap>), IpcError> {
     let mut e = ep.lock();
     if let Some(s) = e.senders.pop_front() {
         drop(e);
@@ -194,7 +213,7 @@ fn recv_masked(ep: &Arc<Mutex<Endpoint>>, me: u32) -> Result<(Vec<u8>, Option<Ca
     }
     e.receivers.push_back(me);
     loop {
-        sched::set_blocked();
+        sched::set_blocked(deadline);
         drop(e);
         sched::block();
         e = ep.lock();
@@ -205,7 +224,11 @@ fn recv_masked(ep: &Arc<Mutex<Endpoint>>, me: u32) -> Result<(Vec<u8>, Option<Ca
         }
         if sched::killed_user() {
             e.receivers.retain(|&r| r != me);
-            return Err(Killed);
+            return Err(IpcError::Killed);
+        }
+        if sched::deadline_passed(deadline) {
+            e.receivers.retain(|&r| r != me);
+            return Err(IpcError::Timeout);
         }
         // spurious wake-up: we are still queued (deliver pops us), wait again
     }
