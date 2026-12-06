@@ -31,6 +31,12 @@ pub struct Shm {
     pub frames: Vec<usize>,
 }
 
+static LIVE_SHM: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub fn live_shm() -> usize {
+    LIVE_SHM.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 impl Shm {
     pub fn new(pages: usize) -> Option<Shm> {
         let mut frames = Vec::new();
@@ -45,12 +51,14 @@ impl Shm {
                 }
             }
         }
+        LIVE_SHM.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         Some(Shm { frames })
     }
 }
 
 impl Drop for Shm {
     fn drop(&mut self) {
+        LIVE_SHM.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
         for &f in &self.frames {
             frame::free(f);
         }

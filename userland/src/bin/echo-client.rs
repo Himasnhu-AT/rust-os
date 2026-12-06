@@ -7,7 +7,7 @@ use userland::*;
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start() -> ! {
     // capability checks: handle 0 is send-only
-    let mut buf = [0u8; 64];
+    let mut buf = [0u8; 256];
     if recv(0, &mut buf).0 != -1 {
         exit(20); // no RECV right
     }
@@ -20,6 +20,10 @@ pub extern "C" fn _start() -> ! {
     let widened = cap_derive(0, 0xff);
     if widened < 0 || recv(widened as u64, &mut buf).0 != -1 {
         exit(23); // deriving can never add rights
+    }
+
+    if recv(widened as u64, &mut buf[..8]).0 != -1 {
+        exit(29);
     }
 
     // request 1: hand the server a send-only reply endpoint

@@ -3,9 +3,15 @@
 //! A process can only touch kernel objects through handles in its own capability table. Handles are
 //! small integers handed out by the kernel; rights can only be reduced when a capability is copied
 //! (derived, passed in a message or given to a child at spawn).
+//!
+//! Lock order: an endpoint lock is always taken before the scheduler lock, never the reverse.
+//! Waiting follows the usual condition-variable discipline: the waiter changes its state to Blocked
+//! while still holding the endpoint lock, and after every wake-up it re-checks its condition under
+//! the lock instead of assuming why it was woken.
 use crate::mm::uspace::Shm;
 use crate::sched;
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use spin::Mutex;
 
 pub const R_SEND: u8 = 1;
@@ -17,10 +23,41 @@ pub const R_WRITE: u8 = 16;
 pub const MAX_MSG: usize = 256;
 const MAX_CAPS: usize = 64;
 
-#[derive(Default)]
+static LIVE_ENDPOINTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Live kernel objects (endpoints, shared memory); both are 0 once every process is gone.
+pub fn live_objects() -> (usize, usize) {
+    (
+        LIVE_ENDPOINTS.load(Ordering::Relaxed),
+        crate::mm::uspace::live_shm(),
+    )
+}
+
+struct Sender {
+    id: u32,
+    data: Vec<u8>,
+    cap: Option<Cap>,
+}
+
 pub struct Endpoint {
-    senders: VecDeque<(u32, Vec<u8>, Option<Cap>)>,
+    senders: VecDeque<Sender>,
     receivers: VecDeque<u32>,
+}
+
+impl Endpoint {
+    fn new() -> Endpoint {
+        LIVE_ENDPOINTS.fetch_add(1, Ordering::Relaxed);
+        Endpoint {
+            senders: VecDeque::new(),
+            receivers: VecDeque::new(),
+        }
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        LIVE_ENDPOINTS.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 #[derive(Clone)]
@@ -38,7 +75,7 @@ pub struct Cap {
 impl Cap {
     pub fn new_endpoint() -> Cap {
         Cap {
-            obj: Obj::Endpoint(Arc::new(Mutex::new(Endpoint::default()))),
+            obj: Obj::Endpoint(Arc::new(Mutex::new(Endpoint::new()))),
             rights: R_SEND | R_RECV | R_GRANT,
         }
     }
@@ -57,6 +94,9 @@ pub struct CapTable {
 }
 
 impl CapTable {
+    pub fn has_free(&self) -> bool {
+        self.slots.len() < MAX_CAPS || self.slots.iter().any(|s| s.is_none())
+    }
     pub fn insert(&mut self, cap: Cap) -> Option<usize> {
         if let Some(i) = self.slots.iter().position(|s| s.is_none()) {
             self.slots[i] = Some(cap);
@@ -72,7 +112,7 @@ impl CapTable {
         self.slots.get(usize::try_from(h).ok()?)?.as_ref()
     }
     pub fn remove(&mut self, h: u64) -> bool {
-        match self.slots.get_mut(usize::try_from(h).unwrap_or(usize::MAX)) {
+        match usize::try_from(h).ok().and_then(|i| self.slots.get_mut(i)) {
             Some(s) if s.is_some() => {
                 *s = None;
                 true
@@ -82,48 +122,91 @@ impl CapTable {
     }
 }
 
+/// The calling thread was killed while waiting; its message (if any) was not delivered.
+#[derive(Debug)]
+pub struct Killed;
+
 /// Blocks until a receiver has taken the message (rendezvous).
-pub fn send(ep: &Arc<Mutex<Endpoint>>, me: u32, data: Vec<u8>, cap: Option<Cap>) {
-    let mut data = data;
-    let mut cap = cap;
+pub fn send(
+    ep: &Arc<Mutex<Endpoint>>,
+    me: u32,
+    mut data: Vec<u8>,
+    mut cap: Option<Cap>,
+) -> Result<(), Killed> {
+    let d = sched::irq_save();
+    let r = send_masked(ep, me, &mut data, &mut cap);
+    sched::irq_restore(d);
+    r
+}
+
+fn send_masked(
+    ep: &Arc<Mutex<Endpoint>>,
+    me: u32,
+    data: &mut Vec<u8>,
+    cap: &mut Option<Cap>,
+) -> Result<(), Killed> {
+    let mut e = ep.lock();
+    // hand over directly if a receiver is already waiting (skipping receivers that are gone)
+    while let Some(r) = e.receivers.pop_front() {
+        match sched::deliver(r, core::mem::take(data), cap.take()) {
+            Ok(()) => return Ok(()),
+            Err((d, c)) => {
+                *data = d;
+                *cap = c;
+            }
+        }
+    }
+    e.senders.push_back(Sender {
+        id: me,
+        data: core::mem::take(data),
+        cap: cap.take(),
+    });
     loop {
-        let mut e = ep.lock();
-        match e.receivers.pop_front() {
-            Some(r) => {
-                drop(e);
-                match sched::deliver(r, data, cap) {
-                    Ok(()) => return,
-                    Err((d, c)) => {
-                        // receiver died while waiting: try the next one
-                        data = d;
-                        cap = c;
-                    }
-                }
+        sched::set_blocked(); // under the endpoint lock: no wake-up can be lost
+        drop(e);
+        sched::block();
+        e = ep.lock();
+        match e.senders.iter().position(|s| s.id == me) {
+            None => return Ok(()), // a receiver took the message
+            Some(i) if sched::killed_user() => {
+                e.senders.remove(i);
+                return Err(Killed);
             }
-            None => {
-                e.senders.push_back((me, data, cap));
-                drop(e);
-                sched::block();
-                return;
-            }
+            Some(_) => {} // spurious wake-up: wait again
         }
     }
 }
 
-/// Blocks until a message arrives.
-pub fn recv(ep: &Arc<Mutex<Endpoint>>, me: u32) -> (Vec<u8>, Option<Cap>) {
+/// Blocks until a message arrives. The caller must have checked that a capability slot is free.
+pub fn recv(ep: &Arc<Mutex<Endpoint>>, me: u32) -> Result<(Vec<u8>, Option<Cap>), Killed> {
+    let d = sched::irq_save();
+    let r = recv_masked(ep, me);
+    sched::irq_restore(d);
+    r
+}
+
+fn recv_masked(ep: &Arc<Mutex<Endpoint>>, me: u32) -> Result<(Vec<u8>, Option<Cap>), Killed> {
+    let mut e = ep.lock();
+    if let Some(s) = e.senders.pop_front() {
+        drop(e);
+        sched::wake(s.id);
+        return Ok((s.data, s.cap));
+    }
+    e.receivers.push_back(me);
     loop {
-        let mut e = ep.lock();
-        if let Some((sid, data, cap)) = e.senders.pop_front() {
-            drop(e);
-            sched::wake(sid);
-            return (data, cap);
-        }
-        e.receivers.push_back(me);
+        sched::set_blocked();
         drop(e);
         sched::block();
+        e = ep.lock();
         if let Some(m) = sched::take_mailbox() {
-            return m;
+            // a sender may have delivered just before we were killed: keep the message
+            e.receivers.retain(|&r| r != me);
+            return Ok(m);
         }
+        if sched::killed_user() {
+            e.receivers.retain(|&r| r != me);
+            return Err(Killed);
+        }
+        // spurious wake-up: we are still queued (deliver pops us), wait again
     }
 }
