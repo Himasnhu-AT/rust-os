@@ -35,8 +35,7 @@ pub fn live_objects() -> (usize, usize) {
 
 struct Sender {
     id: u32,
-    data: Vec<u8>,
-    cap: Option<Cap>,
+    msg: Msg,
 }
 
 pub struct Endpoint {
@@ -70,6 +69,9 @@ pub enum Obj {
 pub struct Cap {
     pub obj: Obj,
     pub rights: u8,
+    /// Identity stamped by whoever minted this capability; a receiver sees the badge of the
+    /// capability a message was sent through, so one endpoint can serve many distinguishable clients.
+    pub badge: u64,
 }
 
 impl Cap {
@@ -77,15 +79,39 @@ impl Cap {
         Cap {
             obj: Obj::Endpoint(Arc::new(Mutex::new(Endpoint::new()))),
             rights: R_SEND | R_RECV | R_GRANT,
+            badge: 0,
         }
     }
     /// A copy with at most the given rights (never more than this capability has).
-    pub fn derive(&self, mask: u8) -> Cap {
-        Cap {
+    /// A copy with at most the given rights (never more than this capability has) and, if requested,
+    /// a badge. A badge can be set only once: an already badged capability cannot be re-badged.
+    pub fn derive(&self, mask: u8, badge: Option<u64>) -> Result<Cap, BadgeError> {
+        let badge = match badge {
+            None => self.badge,
+            Some(_) if self.badge != 0 => return Err(BadgeError::AlreadyBadged),
+            Some(0) => return Err(BadgeError::Zero),
+            Some(b) => b,
+        };
+        Ok(Cap {
             obj: self.obj.clone(),
             rights: self.rights & mask,
-        }
+            badge,
+        })
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum BadgeError {
+    AlreadyBadged,
+    /// Badge 0 means "unbadged" and cannot be assigned.
+    Zero,
+}
+
+/// A message in flight: payload, an optional transferred capability and the sender's badge.
+pub struct Msg {
+    pub data: Vec<u8>,
+    pub cap: Option<Cap>,
+    pub badge: u64,
 }
 
 #[derive(Default)]
@@ -135,12 +161,11 @@ pub enum IpcError {
 pub fn send(
     ep: &Arc<Mutex<Endpoint>>,
     me: u32,
-    mut data: Vec<u8>,
-    mut cap: Option<Cap>,
+    msg: Msg,
     deadline: Option<u64>,
 ) -> Result<(), IpcError> {
     let d = sched::irq_save();
-    let r = send_masked(ep, me, &mut data, &mut cap, deadline);
+    let r = send_masked(ep, me, msg, deadline);
     sched::irq_restore(d);
     r
 }
@@ -148,26 +173,18 @@ pub fn send(
 fn send_masked(
     ep: &Arc<Mutex<Endpoint>>,
     me: u32,
-    data: &mut Vec<u8>,
-    cap: &mut Option<Cap>,
+    mut msg: Msg,
     deadline: Option<u64>,
 ) -> Result<(), IpcError> {
     let mut e = ep.lock();
     // hand over directly if a receiver is already waiting (skipping receivers that are gone)
     while let Some(r) = e.receivers.pop_front() {
-        match sched::deliver(r, core::mem::take(data), cap.take()) {
+        match sched::deliver(r, msg) {
             Ok(()) => return Ok(()),
-            Err((d, c)) => {
-                *data = d;
-                *cap = c;
-            }
+            Err(back) => msg = back,
         }
     }
-    e.senders.push_back(Sender {
-        id: me,
-        data: core::mem::take(data),
-        cap: cap.take(),
-    });
+    e.senders.push_back(Sender { id: me, msg });
     loop {
         sched::set_blocked(deadline); // under the endpoint lock: no wake-up can be lost
         drop(e);
@@ -189,27 +206,19 @@ fn send_masked(
 }
 
 /// Blocks until a message arrives. The caller must have checked that a capability slot is free.
-pub fn recv(
-    ep: &Arc<Mutex<Endpoint>>,
-    me: u32,
-    deadline: Option<u64>,
-) -> Result<(Vec<u8>, Option<Cap>), IpcError> {
+pub fn recv(ep: &Arc<Mutex<Endpoint>>, me: u32, deadline: Option<u64>) -> Result<Msg, IpcError> {
     let d = sched::irq_save();
     let r = recv_masked(ep, me, deadline);
     sched::irq_restore(d);
     r
 }
 
-fn recv_masked(
-    ep: &Arc<Mutex<Endpoint>>,
-    me: u32,
-    deadline: Option<u64>,
-) -> Result<(Vec<u8>, Option<Cap>), IpcError> {
+fn recv_masked(ep: &Arc<Mutex<Endpoint>>, me: u32, deadline: Option<u64>) -> Result<Msg, IpcError> {
     let mut e = ep.lock();
     if let Some(s) = e.senders.pop_front() {
         drop(e);
         sched::wake(s.id);
-        return Ok((s.data, s.cap));
+        return Ok(s.msg);
     }
     e.receivers.push_back(me);
     loop {

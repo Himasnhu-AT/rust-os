@@ -21,6 +21,7 @@ fn main() {
         .args([
             "build",
             "--release",
+            "--workspace",
             "--bins",
             "--target",
             "aarch64-unknown-none-softfloat",
@@ -55,6 +56,10 @@ fn main() {
         "svc-orphan",
         "spin",
         "timeouts",
+        "vfsd",
+        "vfs-demo",
+        "vfs-client",
+        "vfs-client2",
         "segv",
         "echo-server",
         "echo-client",

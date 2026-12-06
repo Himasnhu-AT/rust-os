@@ -247,6 +247,22 @@ pub static PROGRAMS: &[(&str, &[u8])] = &[
         include_bytes!(concat!(env!("OUT_DIR"), "/timeouts.elf")),
     ),
     (
+        "vfsd",
+        include_bytes!(concat!(env!("OUT_DIR"), "/vfsd.elf")),
+    ),
+    (
+        "vfs-demo",
+        include_bytes!(concat!(env!("OUT_DIR"), "/vfs-demo.elf")),
+    ),
+    (
+        "vfs-client",
+        include_bytes!(concat!(env!("OUT_DIR"), "/vfs-client.elf")),
+    ),
+    (
+        "vfs-client2",
+        include_bytes!(concat!(env!("OUT_DIR"), "/vfs-client2.elf")),
+    ),
+    (
         "segv",
         include_bytes!(concat!(env!("OUT_DIR"), "/segv.elf")),
     ),

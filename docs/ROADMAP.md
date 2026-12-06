@@ -113,6 +113,9 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 | Torn and misdirected writes, bit rot: per-block checksums that include the block's own address (ch. 44) | P |
 | Lost write detection (checksums on the parent pointer) | P |
 | Out of space and out of inodes return errors and leave the filesystem consistent | P |
+| Unlink of an open file: data lives until the last close; link counts correct (ch. 39-40) | T (vfs pins + fsserver tests; boot-tested through vfsd) |
+| File service (vfsd): badge-identified sessions, per-session handle tables (bounded), access modes enforced, shared-buffer transfers with bounds checks, strict wire decoding, timeouts on every call, dead client dropped and its files released | T (host: fsproto/fsserver tests incl. random-request run; boot: vfs-demo with two clients) |
+| vfsd storage is in memory only; persistence arrives with the ffs/virtio-blk work | P |
 | Unlink of an open file: data lives until the last close; link counts correct (ch. 39-40) | P (in-memory VFS has link/unlink; open-file semantics not modelled) |
 | `rename` is atomic: after a crash the old or the new name exists, never neither | P |
 | Directory cycles and `..` handling; path longer than limit; names with `/` or NUL | partial (VFS path normalisation T; limits P) |

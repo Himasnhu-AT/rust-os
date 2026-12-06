@@ -6,6 +6,10 @@ license = "MIT OR Apache-2.0"
 
 # Standalone workspace: built for aarch64-unknown-none by kernel/build.rs and embedded in the kernel image.
 [workspace]
+members = ["vfsd"]
+
+[dependencies]
+fsproto = { path = "../libs/fsproto", version = "0.1.0" }
 
 [profile.dev]
 panic = "abort"

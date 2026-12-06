@@ -1,0 +1,518 @@
+use fsproto::wire::*;
+use fsserver::*;
+
+const A: u64 = 1;
+const B: u64 = 2;
+
+struct T {
+    s: Server,
+    buf: Vec<u8>,
+}
+
+impl T {
+    fn new() -> T {
+        T {
+            s: Server::new(1 << 20),
+            buf: vec![0; BUF_SIZE],
+        }
+    }
+    fn call(&mut self, badge: u64, r: Request) -> Reply {
+        let slot = self.s.open_session(badge).unwrap();
+        // through the wire format, as the real server sees it
+        let mut m = [0u8; MAX_MSG];
+        let n = r.encode(&mut m).unwrap();
+        let req = Request::decode(&m[..n]).unwrap();
+        self.s.handle(slot, req, &mut self.buf)
+    }
+    fn open(&mut self, badge: u64, path: &str, flags: u32) -> u32 {
+        let r = self.call(badge, Request::Open { flags, path });
+        assert_eq!(r.status, OK, "open {path}");
+        r.a as u32
+    }
+    fn put(&mut self, badge: u64, h: u32, off: u64, data: &[u8]) -> Reply {
+        self.buf[..data.len()].copy_from_slice(data);
+        self.call(
+            badge,
+            Request::Write {
+                handle: h,
+                offset: off,
+                len: data.len() as u32,
+            },
+        )
+    }
+    fn get(&mut self, badge: u64, h: u32, off: u64, len: u32) -> Vec<u8> {
+        let r = self.call(
+            badge,
+            Request::Read {
+                handle: h,
+                offset: off,
+                len,
+            },
+        );
+        assert_eq!(r.status, OK);
+        self.buf[..r.a as usize].to_vec()
+    }
+}
+
+#[test]
+fn create_write_read_stat() {
+    let mut t = T::new();
+    assert_eq!(t.call(A, Request::Mkdir { path: "/d" }).status, OK);
+    let h = t.open(A, "/d/f", O_READ | O_WRITE | O_CREATE);
+    assert_eq!(t.put(A, h, 0, b"hello world").a, 11);
+    assert_eq!(t.get(A, h, 6, 100), b"world");
+    assert_eq!(t.get(A, h, 11, 10), b"", "EOF");
+    let st = StatInfo::from_reply(&t.call(A, Request::Fstat { handle: h }));
+    assert_eq!((st.size, st.kind), (11, b'-'));
+    let st = StatInfo::from_reply(&t.call(A, Request::Stat { path: "/d" }));
+    assert_eq!(st.kind, b'd');
+    assert_eq!(t.call(A, Request::Close { handle: h }).status, OK);
+    assert_eq!(
+        t.call(A, Request::Close { handle: h }).status,
+        EBADF,
+        "double close"
+    );
+}
+
+#[test]
+fn full_buffer_transfers_and_oversize_is_rejected() {
+    let mut t = T::new();
+    let h = t.open(A, "/big", O_READ | O_WRITE | O_CREATE);
+    let data: Vec<u8> = (0..BUF_SIZE).map(|i| (i * 7) as u8).collect();
+    assert_eq!(t.put(A, h, 0, &data).a, BUF_SIZE as u64);
+    assert_eq!(t.get(A, h, 0, BUF_SIZE as u32), data);
+    assert_eq!(
+        t.call(
+            A,
+            Request::Read {
+                handle: h,
+                offset: 0,
+                len: BUF_SIZE as u32 + 1
+            }
+        )
+        .status,
+        EINVAL
+    );
+    assert_eq!(
+        t.call(
+            A,
+            Request::Write {
+                handle: h,
+                offset: 0,
+                len: u32::MAX
+            }
+        )
+        .status,
+        EINVAL
+    );
+}
+
+#[test]
+fn open_flag_rules() {
+    let mut t = T::new();
+    assert_eq!(
+        t.call(
+            A,
+            Request::Open {
+                flags: 0,
+                path: "/x"
+            }
+        )
+        .status,
+        EINVAL,
+        "no access mode"
+    );
+    assert_eq!(
+        t.call(
+            A,
+            Request::Open {
+                flags: O_READ,
+                path: "/missing"
+            }
+        )
+        .status,
+        ENOENT
+    );
+    assert_eq!(
+        t.call(
+            A,
+            Request::Open {
+                flags: O_READ | O_EXCL,
+                path: "/x"
+            }
+        )
+        .status,
+        EINVAL,
+        "EXCL needs CREATE"
+    );
+    assert_eq!(
+        t.call(
+            A,
+            Request::Open {
+                flags: O_READ | O_TRUNC,
+                path: "/x"
+            }
+        )
+        .status,
+        EINVAL,
+        "TRUNC needs WRITE"
+    );
+    assert_eq!(
+        t.call(
+            A,
+            Request::Open {
+                flags: O_READ,
+                path: "relative"
+            }
+        )
+        .status,
+        EINVAL
+    );
+    let h = t.open(A, "/x", O_WRITE | O_CREATE);
+    t.put(A, h, 0, b"data");
+    assert_eq!(
+        t.call(
+            A,
+            Request::Open {
+                flags: O_WRITE | O_CREATE | O_EXCL,
+                path: "/x"
+            }
+        )
+        .status,
+        EEXIST
+    );
+    let h2 = t.open(A, "/x", O_READ | O_WRITE | O_TRUNC);
+    assert_eq!(
+        StatInfo::from_reply(&t.call(A, Request::Fstat { handle: h2 })).size,
+        0
+    );
+    t.call(A, Request::Mkdir { path: "/dir" });
+    assert_eq!(
+        t.call(
+            A,
+            Request::Open {
+                flags: O_READ,
+                path: "/dir"
+            }
+        )
+        .status,
+        EISDIR
+    );
+}
+
+#[test]
+fn access_mode_is_enforced_per_handle() {
+    let mut t = T::new();
+    let w = t.open(A, "/f", O_WRITE | O_CREATE);
+    t.put(A, w, 0, b"abc");
+    assert_eq!(
+        t.call(
+            A,
+            Request::Read {
+                handle: w,
+                offset: 0,
+                len: 3
+            }
+        )
+        .status,
+        EBADF,
+        "write-only"
+    );
+    let r = t.open(A, "/f", O_READ);
+    assert_eq!(t.put(A, r, 0, b"x").status, EBADF, "read-only");
+    assert_eq!(
+        t.call(A, Request::Truncate { handle: r, len: 0 }).status,
+        EBADF
+    );
+    assert_eq!(t.get(A, r, 0, 3), b"abc");
+}
+
+#[test]
+fn append_ignores_the_offset() {
+    let mut t = T::new();
+    let h = t.open(A, "/log", O_WRITE | O_READ | O_CREATE | O_APPEND);
+    t.put(A, h, 0, b"one");
+    t.put(A, h, 0, b"two");
+    assert_eq!(t.get(A, h, 0, 10), b"onetwo");
+}
+
+#[test]
+fn sessions_are_isolated() {
+    let mut t = T::new();
+    let h = t.open(A, "/secret", O_READ | O_WRITE | O_CREATE);
+    t.put(A, h, 0, b"mine");
+    // B has no handles: A's handle number means nothing to B
+    t.call(B, Request::Mkdir { path: "/b" });
+    assert_eq!(
+        t.call(
+            B,
+            Request::Read {
+                handle: h,
+                offset: 0,
+                len: 4
+            }
+        )
+        .status,
+        EBADF
+    );
+    assert_eq!(t.call(B, Request::Close { handle: h }).status, EBADF);
+    // but both see the same filesystem by path
+    let hb = t.open(B, "/secret", O_READ);
+    assert_eq!(t.get(B, hb, 0, 4), b"mine");
+    // out-of-range handle numbers are errors, not panics
+    for bad in [16, 17, 1000, u32::MAX] {
+        assert_eq!(t.call(A, Request::Close { handle: bad }).status, EBADF);
+    }
+}
+
+#[test]
+fn badge_zero_and_session_limit() {
+    let mut s = Server::new(1 << 20);
+    assert_eq!(s.open_session(0).err(), Some(EPERM));
+    for b in 1..=MAX_SESSIONS as u64 {
+        assert!(s.open_session(b).is_ok());
+    }
+    assert_eq!(s.open_session(99).err(), Some(EMFILE));
+    assert_eq!(
+        s.open_session(3).unwrap(),
+        s.slot(3).unwrap(),
+        "same badge, same session"
+    );
+    s.close_session(3);
+    assert!(s.open_session(99).is_ok(), "slot reusable after close");
+    // a request for a slot without a session is a protocol error
+    let mut s = Server::new(1 << 20);
+    let mut buf = vec![0u8; 16];
+    assert_eq!(
+        s.handle(0, Request::Stat { path: "/" }, &mut buf).status,
+        EPROTO
+    );
+    assert_eq!(
+        s.handle(1000, Request::Stat { path: "/" }, &mut buf).status,
+        EPROTO
+    );
+}
+
+#[test]
+fn handle_table_is_bounded_and_close_frees_a_slot() {
+    let mut t = T::new();
+    let mut hs = vec![];
+    for i in 0..MAX_HANDLES {
+        hs.push(
+            t.open(A, "/f", O_READ | O_WRITE | O_CREATE)
+                .max(i as u32 * 0),
+        );
+    }
+    assert_eq!(
+        t.call(
+            A,
+            Request::Open {
+                flags: O_READ,
+                path: "/f"
+            }
+        )
+        .status,
+        EMFILE
+    );
+    t.call(A, Request::Close { handle: hs[5] });
+    let h = t.open(A, "/f", O_READ);
+    assert_eq!(h, hs[5], "lowest free slot is reused");
+}
+
+#[test]
+fn unlink_while_open_and_inode_reuse() {
+    let mut t = T::new();
+    let h = t.open(A, "/gone", O_READ | O_WRITE | O_CREATE);
+    t.put(A, h, 0, b"still here");
+    assert_eq!(t.call(B, Request::Unlink { path: "/gone" }).status, OK);
+    assert_eq!(t.call(B, Request::Stat { path: "/gone" }).status, ENOENT);
+    assert_eq!(t.get(A, h, 0, 20), b"still here");
+    // a new file must not alias the unlinked-but-open one
+    let h2 = t.open(B, "/new", O_READ | O_WRITE | O_CREATE);
+    t.put(B, h2, 0, b"other");
+    assert_eq!(t.get(A, h, 0, 20), b"still here");
+    t.call(A, Request::Close { handle: h });
+    assert_eq!(t.get(B, h2, 0, 20), b"other");
+}
+
+#[test]
+fn closing_a_session_releases_its_open_files() {
+    let mut t = T::new();
+    let h = t.open(A, "/tmp", O_READ | O_WRITE | O_CREATE);
+    t.put(A, h, 0, b"12345678");
+    t.call(A, Request::Unlink { path: "/tmp" });
+    let used = t.s.vfs().used_bytes();
+    t.s.close_session(A);
+    assert_eq!(t.s.vfs().used_bytes(), used - 8);
+}
+
+#[test]
+fn directory_operations_and_errors() {
+    let mut t = T::new();
+    assert_eq!(t.call(A, Request::Mkdir { path: "/d" }).status, OK);
+    assert_eq!(t.call(A, Request::Mkdir { path: "/d" }).status, EEXIST);
+    assert_eq!(t.call(A, Request::Mkdir { path: "/nope/x" }).status, ENOENT);
+    assert_eq!(t.call(A, Request::Mkdir { path: "rel" }).status, EINVAL);
+    let h = t.open(A, "/d/a", O_WRITE | O_CREATE);
+    t.put(A, h, 0, b"1");
+    let h = t.open(A, "/d/b", O_WRITE | O_CREATE);
+    t.put(A, h, 0, b"2");
+    assert_eq!(t.call(A, Request::Rmdir { path: "/d" }).status, ENOTEMPTY);
+    assert_eq!(t.call(A, Request::Unlink { path: "/d" }).status, EISDIR);
+    let mut names = vec![];
+    for i in 0.. {
+        let r = t.call(
+            A,
+            Request::ReadDir {
+                path: "/d",
+                index: i,
+            },
+        );
+        if r.status == END {
+            break;
+        }
+        assert_eq!(r.status, OK);
+        names.push(r.name().to_string());
+    }
+    assert_eq!(names, ["a", "b"]);
+    assert_eq!(
+        t.call(
+            A,
+            Request::ReadDir {
+                path: "/d/a",
+                index: 0
+            }
+        )
+        .status,
+        ENOTDIR
+    );
+    assert_eq!(
+        t.call(
+            A,
+            Request::Rename {
+                from: "/d/a",
+                to: "/d/c"
+            }
+        )
+        .status,
+        OK
+    );
+    assert_eq!(t.call(A, Request::Stat { path: "/d/a" }).status, ENOENT);
+    assert_eq!(
+        t.call(
+            A,
+            Request::Rename {
+                from: "/d",
+                to: "/d/sub"
+            }
+        )
+        .status,
+        EINVAL,
+        "into itself"
+    );
+    assert_eq!(t.call(A, Request::Unlink { path: "/d/b" }).status, OK);
+    assert_eq!(t.call(A, Request::Unlink { path: "/d/c" }).status, OK);
+    assert_eq!(t.call(A, Request::Rmdir { path: "/d" }).status, OK);
+}
+
+#[test]
+fn disk_full_is_an_error_and_leaves_the_file_intact() {
+    let mut t = T {
+        s: Server::new(10_000),
+        buf: vec![0; BUF_SIZE],
+    };
+    let h = t.open(A, "/f", O_READ | O_WRITE | O_CREATE);
+    t.put(A, h, 0, &[1u8; 6000]);
+    assert_eq!(t.put(A, h, 6000, &[2u8; 6000]).status, ENOSPC);
+    assert_eq!(
+        StatInfo::from_reply(&t.call(A, Request::Fstat { handle: h })).size,
+        6000
+    );
+    assert_eq!(
+        t.call(
+            A,
+            Request::Truncate {
+                handle: h,
+                len: 1 << 40
+            }
+        )
+        .status,
+        ENOSPC
+    );
+    assert_eq!(
+        t.call(A, Request::Truncate { handle: h, len: 10 }).status,
+        OK
+    );
+    assert_eq!(
+        t.put(A, h, 3000, &[2u8; 6000]).status,
+        OK,
+        "space was released by the truncate"
+    );
+}
+
+#[test]
+fn attach_requests_are_not_handled_by_the_state_machine() {
+    let mut t = T::new();
+    assert_eq!(t.call(A, Request::AttachReply).status, EPROTO);
+    assert_eq!(t.call(A, Request::AttachShm { pages: 4 }).status, EPROTO);
+}
+
+#[test]
+fn random_request_sequences_never_panic() {
+    // xorshift-driven mix of valid-looking and hostile requests
+    let mut t = T::new();
+    let mut x = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let paths = [
+        "/", "/a", "/a/b", "/a/../b", "/x/y/z", "//", "/a/", "rel", "/d",
+    ];
+    for _ in 0..3000 {
+        let p = paths[(next() % paths.len() as u64) as usize];
+        let q = paths[(next() % paths.len() as u64) as usize];
+        let h = (next() % 20) as u32;
+        let off = if next() % 4 == 0 {
+            u64::MAX - next() % 8
+        } else {
+            next() % 100_000
+        };
+        let len = (next() % (BUF_SIZE as u64 + 100)) as u32;
+        let req = match next() % 12 {
+            0 => Request::Open {
+                flags: (next() % 64) as u32,
+                path: p,
+            },
+            1 => Request::Close { handle: h },
+            2 => Request::Read {
+                handle: h,
+                offset: off,
+                len,
+            },
+            3 => Request::Write {
+                handle: h,
+                offset: off,
+                len,
+            },
+            4 => Request::Truncate {
+                handle: h,
+                len: off,
+            },
+            5 => Request::Fstat { handle: h },
+            6 => Request::Stat { path: p },
+            7 => Request::Mkdir { path: p },
+            8 => Request::Unlink { path: p },
+            9 => Request::Rmdir { path: p },
+            10 => Request::Rename { from: p, to: q },
+            _ => Request::ReadDir {
+                path: p,
+                index: (next() % 5) as u32,
+            },
+        };
+        let badge = 1 + next() % 3;
+        let _ = t.call(badge, req);
+    }
+}

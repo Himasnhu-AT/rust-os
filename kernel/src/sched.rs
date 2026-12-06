@@ -82,7 +82,7 @@ pub struct Thread {
     /// Process that spawned this one (it can collect the exit status with wait()).
     pub parent: Option<u32>,
     pub exit_code: u64,
-    pub mailbox: Option<(Vec<u8>, Option<Cap>)>,
+    pub mailbox: Option<crate::ipc::Msg>,
 }
 
 struct Sched {
@@ -593,22 +593,21 @@ pub fn wake(id: u32) {
 }
 
 /// Hands a message to a blocked receiver; gives the message back if the receiver is gone.
-#[allow(clippy::type_complexity)]
-pub fn deliver(id: u32, data: Vec<u8>, cap: Option<Cap>) -> Result<(), (Vec<u8>, Option<Cap>)> {
+pub fn deliver(id: u32, msg: crate::ipc::Msg) -> Result<(), crate::ipc::Msg> {
     without_irq(|| {
         let mut s = SCHED.lock();
         match s.threads.iter_mut().find(|t| t.id == id) {
             Some(t) if t.state == State::Blocked => {
-                t.mailbox = Some((data, cap));
+                t.mailbox = Some(msg);
                 t.state = State::Ready;
                 Ok(())
             }
-            _ => Err((data, cap)),
+            _ => Err(msg),
         }
     })
 }
 
 /// Takes the message delivered to the current thread, if any.
-pub fn take_mailbox() -> Option<(Vec<u8>, Option<Cap>)> {
+pub fn take_mailbox() -> Option<crate::ipc::Msg> {
     with_current(|t| t.mailbox.take())
 }

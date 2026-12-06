@@ -128,6 +128,7 @@ fn dispatch(f: &mut Frame) {
             let Some(Cap {
                 obj: Obj::Endpoint(ep),
                 rights,
+                badge,
             }) = cap_of(a0)
             else {
                 return f.x[0] = EBADF;
@@ -154,17 +155,24 @@ fn dispatch(f: &mut Frame) {
                 Ok(d) => d,
                 Err(e) => return f.x[0] = e,
             };
-            match ipc::send(&ep, current_id(), data, xfer, deadline) {
+            let msg = ipc::Msg {
+                data,
+                cap: xfer,
+                badge,
+            };
+            match ipc::send(&ep, current_id(), msg, deadline) {
                 Ok(()) => 0,
                 Err(ipc::IpcError::Killed) => EINTR,
                 Err(ipc::IpcError::Timeout) => ETIMEDOUT,
             }
         }
         SYS_RECV => {
-            // a0 = endpoint, a1/a2 = buffer; returns length in x0, received capability handle (or -1) in x1
+            // a0 = endpoint, a1/a2 = buffer; returns length in x0, received capability handle (or -1) in
+            // x1 and the badge of the capability the sender used in x2
             let Some(Cap {
                 obj: Obj::Endpoint(ep),
                 rights,
+                ..
             }) = cap_of(a0)
             else {
                 return f.x[0] = EBADF;
@@ -188,7 +196,7 @@ fn dispatch(f: &mut Frame) {
                 Ok(d) => d,
                 Err(e) => return f.x[0] = e,
             };
-            let (data, cap) = match ipc::recv(&ep, current_id(), deadline) {
+            let ipc::Msg { data, cap, badge } = match ipc::recv(&ep, current_id(), deadline) {
                 Ok(m) => m,
                 Err(ipc::IpcError::Killed) => return f.x[0] = EINTR,
                 Err(ipc::IpcError::Timeout) => return f.x[0] = ETIMEDOUT,
@@ -200,6 +208,7 @@ fn dispatch(f: &mut Frame) {
                 Some(c) => add_cap(c),
                 None => NONE,
             };
+            f.x[2] = badge;
             data.len() as u64
         }
         SYS_SHM_CREATE => {
@@ -210,6 +219,7 @@ fn dispatch(f: &mut Frame) {
                 Some(s) => add_cap(Cap {
                     obj: Obj::Shm(Arc::new(s)),
                     rights: ipc::R_MAP | ipc::R_WRITE | ipc::R_GRANT,
+                    badge: 0,
                 }),
                 None => ENOMEM,
             }
@@ -218,6 +228,7 @@ fn dispatch(f: &mut Frame) {
             let Some(Cap {
                 obj: Obj::Shm(shm),
                 rights,
+                ..
             }) = cap_of(a0)
             else {
                 return f.x[0] = EBADF;
@@ -240,10 +251,17 @@ fn dispatch(f: &mut Frame) {
                 EBADF
             }
         }
-        SYS_CAP_DERIVE => match cap_of(a0) {
-            Some(c) => add_cap(c.derive(a1 as u8)),
-            None => EBADF,
-        },
+        SYS_CAP_DERIVE => {
+            // a0 = capability, a1 = rights mask, a2 = badge to stamp (NONE = keep the current badge)
+            let Some(c) = cap_of(a0) else {
+                return f.x[0] = EBADF;
+            };
+            let badge = if a2 == NONE { None } else { Some(a2) };
+            match c.derive(a1 as u8, badge) {
+                Ok(d) => add_cap(d),
+                Err(_) => EPERM,
+            }
+        }
         SYS_SPAWN => {
             // a0/a1 = program name, a2 = capability to give the child as handle 0 (or -1), a3 = rights mask
             if a1 > 64 {
@@ -262,7 +280,7 @@ fn dispatch(f: &mut Frame) {
                 None
             } else {
                 match cap_of(a2) {
-                    Some(c) if c.rights & ipc::R_GRANT != 0 => Some(c.derive(a3 as u8)),
+                    Some(c) if c.rights & ipc::R_GRANT != 0 => c.derive(a3 as u8, None).ok(),
                     Some(_) => return f.x[0] = EPERM,
                     None => return f.x[0] = EBADF,
                 }
