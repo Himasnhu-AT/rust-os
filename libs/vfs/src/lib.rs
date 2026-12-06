@@ -5,6 +5,8 @@
 
 extern crate alloc;
 
+use perm::{Access, Cred, Meta};
+
 use alloc::{
     collections::{BTreeMap, VecDeque},
     string::{String, ToString},
@@ -20,7 +22,10 @@ pub enum Errno {
     IsDir,
     NotEmpty,
     Inval,
+    /// Operation not permitted (EPERM): the operation is refused whatever the credentials.
     Perm,
+    /// Permission denied (EACCES): the credentials lack the needed mode bits.
+    Access,
     Loop,
     NameTooLong,
     NoSpace,
@@ -35,7 +40,8 @@ impl Errno {
             Errno::IsDir => "Is a directory",
             Errno::NotEmpty => "Directory not empty",
             Errno::Inval => "Invalid argument",
-            Errno::Perm => "Permission denied",
+            Errno::Perm => "Operation not permitted",
+            Errno::Access => "Permission denied",
             Errno::Loop => "Too many levels of symbolic links",
             Errno::NameTooLong => "File name too long",
             Errno::NoSpace => "No space left on device",
@@ -212,8 +218,26 @@ impl Vfs {
         }
     }
 
-    /// Resolves a path to an inode. follow_last=false is lstat semantics.
+    /// Resolves a path to an inode. follow_last=false is lstat semantics. No permission checks: for
+    /// trusted in-kernel callers; services acting for a user use resolve_as.
     pub fn resolve(&self, cwd: &str, path: &str, follow_last: bool) -> Res<Ino> {
+        self.resolve_with(None, cwd, path, follow_last)
+    }
+
+    /// Like resolve, but cred needs search (execute) permission on every directory a component is
+    /// looked up in, symlink targets and ".." included; denial is Errno::Access. The final node
+    /// itself needs no permission to be found.
+    pub fn resolve_as(&self, cred: &Cred, cwd: &str, path: &str, follow_last: bool) -> Res<Ino> {
+        self.resolve_with(Some(cred), cwd, path, follow_last)
+    }
+
+    fn resolve_with(
+        &self,
+        cred: Option<&Cred>,
+        cwd: &str,
+        path: &str,
+        follow_last: bool,
+    ) -> Res<Ino> {
         if path.is_empty() {
             return Err(Errno::NoEnt);
         }
@@ -229,6 +253,13 @@ impl Vfs {
         }
         let mut links = 0;
         while let Some(c) = queue.pop_front() {
+            if let Some(cred) = cred
+                && !c.is_empty()
+            {
+                // looking up "." or ".." or a name inside the current directory needs search on it
+                let cur = *stack.last().ok_or(Errno::Inval)?;
+                self.check_access(cred, cur, Access::X)?;
+            }
             match c.as_str() {
                 "" | "." => continue,
                 ".." => {
@@ -267,6 +298,15 @@ impl Vfs {
 
     /// Splits a path into (parent directory inode, final name) for creation/removal.
     pub fn split_parent(&self, cwd: &str, path: &str) -> Res<(Ino, String)> {
+        self.split_parent_with(None, cwd, path)
+    }
+
+    /// split_parent with search permission checked on the way to the parent (see resolve_as).
+    pub fn split_parent_as(&self, cred: &Cred, cwd: &str, path: &str) -> Res<(Ino, String)> {
+        self.split_parent_with(Some(cred), cwd, path)
+    }
+
+    fn split_parent_with(&self, cred: Option<&Cred>, cwd: &str, path: &str) -> Res<(Ino, String)> {
         let trimmed = path.trim_end_matches('/');
         if trimmed.is_empty() {
             return Err(if path.is_empty() {
@@ -286,7 +326,7 @@ impl Vfs {
         if name.len() > MAX_NAME {
             return Err(Errno::NameTooLong);
         }
-        let parent = self.resolve(cwd, dir, true)?;
+        let parent = self.resolve_with(cred, cwd, dir, true)?;
         self.entries(parent)?;
         Ok((parent, name.to_string()))
     }
@@ -732,20 +772,56 @@ impl Vfs {
         Ok(())
     }
 
-    /// Permission check: want is a bitmask of 4 (read), 2 (write), 1 (execute). uid 0 bypasses.
-    pub fn access(&self, ino: Ino, uid: u32, gid: u32, want: u16) -> bool {
-        let Ok(n) = self.node(ino) else { return false };
-        if uid == 0 {
-            return want & 1 == 0 || n.mode & 0o111 != 0 || matches!(n.kind, Kind::Dir { .. });
+    fn meta(&self, ino: Ino) -> Res<Meta> {
+        let n = self.node(ino)?;
+        Ok(Meta {
+            uid: n.uid,
+            gid: n.gid,
+            mode: n.mode,
+            is_dir: matches!(n.kind, Kind::Dir { .. }),
+        })
+    }
+
+    /// Whether cred may do want to the inode (owner/group/other bits, root rules: see the perm crate).
+    pub fn check_access(&self, cred: &Cred, ino: Ino, want: Access) -> Res<()> {
+        perm::check(cred, &self.meta(ino)?, want).map_err(|_| Errno::Access)
+    }
+
+    /// Sets owner and group without any check (the creator of a new node, trusted setup code).
+    pub fn set_owner(&mut self, ino: Ino, uid: u32, gid: u32) -> Res<()> {
+        let now = self.now;
+        let n = self.node_mut(ino)?;
+        n.uid = uid;
+        n.gid = gid;
+        n.ctime = now;
+        Ok(())
+    }
+
+    /// chmod as a user: owner or root only, permission bits 0o777 only (anything else is Errno::Inval).
+    pub fn chmod_as(&mut self, cred: &Cred, ino: Ino, mode: u16) -> Res<()> {
+        if mode & !perm::MODE_MASK != 0 {
+            return Err(Errno::Inval);
         }
-        let bits = if uid == n.uid {
-            n.mode >> 6
-        } else if gid == n.gid {
-            n.mode >> 3
-        } else {
-            n.mode
-        } & 7;
-        bits & want == want
+        perm::may_chmod(cred, &self.meta(ino)?, mode).map_err(|_| Errno::Perm)?;
+        let now = self.now;
+        let n = self.node_mut(ino)?;
+        n.mode = mode;
+        n.ctime = now;
+        Ok(())
+    }
+
+    /// chown as a user: see perm::may_chown. None leaves that id unchanged.
+    pub fn chown_as(
+        &mut self,
+        cred: &Cred,
+        ino: Ino,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Res<()> {
+        let m = self.meta(ino)?;
+        let (u, g) = (uid.unwrap_or(m.uid), gid.unwrap_or(m.gid));
+        perm::may_chown(cred, &m, u, g).map_err(|_| Errno::Perm)?;
+        self.set_owner(ino, u, g)
     }
 
     /// Total bytes used by a subtree (file contents only).
@@ -835,10 +911,11 @@ mod tests {
         let mut v = Vfs::new();
         let f = v.create_file("/", "/f", 0o640).unwrap();
         v.chown("/", "/f", Some(1000), Some(100)).unwrap();
-        assert!(v.access(f, 1000, 0, 6));
-        assert!(v.access(f, 5, 100, 4));
-        assert!(!v.access(f, 5, 100, 2));
-        assert!(!v.access(f, 7, 7, 4));
-        assert!(v.access(f, 0, 0, 6));
+        let c = |u, g| Cred::new(u, g, &[]).unwrap();
+        assert!(v.check_access(&c(1000, 0), f, Access::RW).is_ok());
+        assert!(v.check_access(&c(5, 100), f, Access::R).is_ok());
+        assert_eq!(v.check_access(&c(5, 100), f, Access::W), Err(Errno::Access));
+        assert_eq!(v.check_access(&c(7, 7), f, Access::R), Err(Errno::Access));
+        assert!(v.check_access(&Cred::ROOT, f, Access::RW).is_ok());
     }
 }
