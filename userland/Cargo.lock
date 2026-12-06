@@ -129,6 +129,7 @@ dependencies = [
  "fsproto",
  "psinfo",
  "spawnargs",
+ "vfs",
 ]
 
 [[package]]

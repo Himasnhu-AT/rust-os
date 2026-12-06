@@ -279,6 +279,24 @@ impl Server {
         Ok((parent, name))
     }
 
+    /// parent_for_change for a path about to be removed or replaced. "/", "." and ".." forms have
+    /// no parent entry to check permissions on (EEXIST / EINVAL); when they name a protected
+    /// system path the answer is the protection's EPERM, not those. Everything else keeps its
+    /// permission error, and the Vfs itself refuses protected entries afterwards.
+    fn parent_for_removal(
+        &self,
+        cred: &Cred,
+        path: &str,
+    ) -> Result<(Ino, alloc::string::String), Reply> {
+        match self.parent_for_change(cred, path) {
+            Err(r) if r.status == EEXIST || r.status == EINVAL => {
+                self.vfs.check_removable("/", path).map_err(fail)?;
+                Err(r)
+            }
+            other => other,
+        }
+    }
+
     fn handle_of(&self, slot: usize, h: u32, need: u32) -> Result<Handle, Reply> {
         let s = self.sessions[slot].as_ref().ok_or(Reply::err(EPROTO))?;
         let h = s
@@ -416,20 +434,20 @@ impl Server {
             }
             Request::Unlink { path } => {
                 let cred = self.cred_of(slot)?;
-                self.parent_for_change(&cred, abs(path)?)?;
+                self.parent_for_removal(&cred, abs(path)?)?;
                 self.vfs.unlink("/", abs(path)?).map_err(fail)?;
                 Ok(Reply::new(OK, 0, 0))
             }
             Request::Rmdir { path } => {
                 let cred = self.cred_of(slot)?;
-                self.parent_for_change(&cred, abs(path)?)?;
+                self.parent_for_removal(&cred, abs(path)?)?;
                 self.vfs.rmdir("/", abs(path)?).map_err(fail)?;
                 Ok(Reply::new(OK, 0, 0))
             }
             Request::Rename { from, to } => {
                 let cred = self.cred_of(slot)?;
-                let (from_parent, _) = self.parent_for_change(&cred, abs(from)?)?;
-                let (to_parent, _) = self.parent_for_change(&cred, abs(to)?)?;
+                let (from_parent, _) = self.parent_for_removal(&cred, abs(from)?)?;
+                let (to_parent, _) = self.parent_for_removal(&cred, abs(to)?)?;
                 if from_parent != to_parent {
                     // moving a directory to another parent rewrites its ".." entry: needs write on it
                     let src = self

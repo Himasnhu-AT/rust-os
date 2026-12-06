@@ -290,3 +290,280 @@ fn other_numeric_args_strict() {
     let (_, e) = run(&mut s, "exit abc");
     assert!(e.contains("exit: abc: numeric argument required"));
 }
+
+/// Runs a line; returns (exit status, stderr).
+fn rc(s: &mut Shell, line: &str) -> (i32, String) {
+    let (_, e) = run(s, line);
+    (s.status, e)
+}
+
+/// The stock shell plus an /etc/shadow (the stock image has none) so every protected file exists.
+fn sys_shell() -> Shell {
+    let mut s = sh();
+    s.vfs
+        .write_file("/", "/etc/shadow", b"root:*:0:0\n", false)
+        .unwrap();
+    s
+}
+
+fn assert_system_intact(s: &mut Shell) {
+    for p in vfs::SYSTEM_PATHS {
+        assert!(s.vfs.exists("/", p), "{p} was removed");
+    }
+    assert!(out(s, "cat /etc/passwd").starts_with("root:x:0:0:"));
+    assert!(s.vfs.exists("/", "/home/root/README.txt"));
+}
+
+#[test]
+fn the_reported_wipe_leaves_the_system_standing() {
+    let mut s = sys_shell();
+    out(&mut s, "cd /");
+    for line in [
+        "rm -rf root",
+        "rm -rf ./**",
+        "rm -rf /*",
+        "rm -rf /",
+        "rm -rf /.",
+        "rm -rf /..",
+        "rm -rf ./*/",
+        "rm -rf /home/root",
+    ] {
+        let (st, e) = rc(&mut s, line);
+        assert_ne!(st, 0, "{line}");
+        assert!(!e.is_empty(), "{line} must say why");
+    }
+    assert_system_intact(&mut s);
+    // the glob refusals name each path
+    let (st, e) = rc(&mut s, "rm -rf ./**");
+    assert_eq!(st, 1);
+    for p in [
+        "/bin", "/etc", "/home", "/tmp", "/usr", "/var", "/dev", "/mnt", "/opt", "/root",
+    ] {
+        assert!(
+            e.contains(&format!("protected system path '{p}'")),
+            "{p} not named in {e}"
+        );
+    }
+    // the prompt and cd still work
+    assert_eq!(s.prompt(), "root@ferrite:/ # ".replace("/ #", "/#"));
+    out(&mut s, "cd; pwd");
+    assert_eq!(out(&mut s, "cd; pwd"), "/home/root\n");
+}
+
+#[test]
+fn rm_spellings_and_modes_are_all_refused() {
+    let mut s = sys_shell();
+    let cases = [
+        "rm -rf /etc",
+        "rm -rf /etc/",
+        "rm -rf /etc//",
+        "rm -rf /etc/.",
+        "rm -rf /home/../etc",
+        "rm -f /etc/passwd",
+        "rm -f /etc/group /etc/shadow",
+        "rm -rf /etc/passwd",
+        "rm -d /mnt",
+        "rm -d /opt",
+        "rmdir /mnt /opt /dev /root /home/root",
+        "unlink /etc/passwd",
+        "rm -rfv /usr",
+        "rm -fr /var",
+        "rm -R /tmp",
+    ];
+    for line in cases {
+        let (st, e) = rc(&mut s, line);
+        assert_eq!(st, 1, "{line}: {e}");
+        assert!(e.contains("protected system path"), "{line}: {e}");
+    }
+    // relative and chroot-like forms from inside a protected directory
+    for (cwd, line) in [
+        ("/etc", "rm -rf ."),
+        ("/etc", "rm -rf ../etc"),
+        ("/etc", "rm -rf ../../etc"),
+        ("/etc", "rm -rf passwd"),
+        ("/etc", "rm -f ./passwd ../etc/shadow"),
+        ("/etc", "rm -rf *"),
+        ("/home/root", "rm -rf ../root"),
+        ("/home/root", "rm -rf ../../"),
+        ("/home/root", "rm -rf ../.."),
+        ("/home/root", "rm -rf ."),
+        ("/home/root", "rm -rf /home/root/.."),
+        ("/usr/bin", "rm -rf ../../usr"),
+    ] {
+        out(&mut s, &format!("cd {cwd}"));
+        let (st, e) = rc(&mut s, line);
+        assert_eq!(st, 1, "{cwd}: {line}: {e}");
+        assert!(
+            e.contains("protected system path") || e.contains("passwd"),
+            "{cwd}: {line}: {e}"
+        );
+    }
+    out(&mut s, "cd /");
+    assert_system_intact(&mut s);
+    // -f does not turn a refusal into success
+    assert_eq!(rc(&mut s, "rm -f /etc/passwd").0, 1);
+}
+
+#[test]
+fn rm_through_symlinks_cannot_reach_system_paths() {
+    let mut s = sys_shell();
+    out(
+        &mut s,
+        "mkdir /tmp/w; ln -s /etc /tmp/w/e; ln -s / /tmp/w/r; ln -s /etc/passwd /tmp/w/p",
+    );
+    for line in [
+        "rm -rf /tmp/w/e/passwd",
+        "rm -rf /tmp/w/e/shadow /tmp/w/e/group",
+        "rm -rf /tmp/w/r/etc",
+        "rm -rf /tmp/w/r/home/root",
+        "rm -rf /tmp/w/r/bin",
+    ] {
+        let (st, e) = rc(&mut s, line);
+        assert_eq!(st, 1, "{line}: {e}");
+        assert!(e.contains("protected system path"), "{line}: {e}");
+    }
+    assert_system_intact(&mut s);
+    // removing the links themselves (also with a trailing slash) must not touch their targets
+    rc(&mut s, "rm -rf /tmp/w/e/");
+    rc(&mut s, "rm /tmp/w/p");
+    out(&mut s, "rm -rf /tmp/w");
+    assert_system_intact(&mut s);
+    assert!(!s.vfs.exists("/", "/tmp/w"));
+}
+
+#[test]
+fn rm_glob_removes_unprotected_matches_and_reports_protected_ones() {
+    let mut s = sys_shell();
+    out(
+        &mut s,
+        "mkdir -p /tmp/g; cd /tmp/g; touch a1 a2 b1; mkdir d; touch d/x",
+    );
+    out(&mut s, "rm -rf a* d");
+    assert_eq!(out(&mut s, "ls"), "b1\n");
+    // a glob that mixes removable and protected paths: the removable ones go, the rest is reported
+    out(&mut s, "cd /; touch /scratch1 /scratch2");
+    let (st, e) = rc(&mut s, "rm -rf /scratch* /e*");
+    assert_eq!(st, 1);
+    assert!(e.contains("protected system path '/etc'"), "{e}");
+    assert!(!s.vfs.exists("/", "/scratch1") && !s.vfs.exists("/", "/scratch2"));
+    assert_system_intact(&mut s);
+}
+
+#[test]
+fn recursive_rm_removes_what_it_may_and_reports_each_refusal() {
+    let mut s = sys_shell();
+    out(
+        &mut s,
+        "mkdir -p /srv/data/keep/inner /srv/data/other; touch /srv/data/a /srv/data/keep/f /srv/data/other/y",
+    );
+    s.vfs.protect("/srv/data/keep/f").unwrap();
+    // /srv/data is an ancestor of a protected path, hence protected itself
+    let (st, e) = rc(&mut s, "rm -rf /srv");
+    assert_eq!(st, 1);
+    assert!(e.contains("protected system path '/srv'"), "{e}");
+    // a deletable directory that holds a protected child: every other child goes, each refusal
+    // is reported and the status is non-zero
+    out(
+        &mut s,
+        "mkdir -p /work/sub; touch /work/a /work/sub/b /work/sub/keep /work/z",
+    );
+    s.vfs.protect("/work/sub/keep").unwrap();
+    // protect() also guards the ancestors, so the whole of /work is refused up front ...
+    let (st, e) = rc(&mut s, "rm -rf /work");
+    assert_eq!(st, 1);
+    assert!(e.contains("protected system path '/work'"), "{e}");
+    // ... but an unprotected parent of a deeper walk is handled child by child
+    out(
+        &mut s,
+        "mkdir -p /walk/p/q; touch /walk/p/q/f /walk/p/g /walk/h",
+    );
+    s.vfs.protect("/walk/p/q/f").unwrap();
+    let (st, e) = rc(&mut s, "rm -rf /walk/h /walk/p/g /walk/p/q/f");
+    assert_eq!(st, 1);
+    assert!(e.contains("'/walk/p/q/f'"), "{e}");
+    assert!(!s.vfs.exists("/", "/walk/h") && !s.vfs.exists("/", "/walk/p/g"));
+    assert!(s.vfs.exists("/", "/walk/p/q/f"));
+}
+
+#[test]
+fn mv_and_ln_cannot_move_or_replace_system_paths() {
+    let mut s = sys_shell();
+    out(&mut s, "touch /tmp/evil; mkdir /tmp/d");
+    for line in [
+        "mv /etc /tmp/etc",
+        "mv /etc/passwd /tmp/p",
+        "mv /home/root /tmp/h",
+        "mv /bin /tmp/bin",
+        "mv /tmp/evil /etc/passwd",
+        "mv /tmp/evil /etc/shadow",
+        "mv -f /tmp/evil /etc/group",
+        "mv / /tmp/d",
+        "mv /tmp /tmp/d/t",
+        "mv /mnt /opt",
+        "ln -sf /tmp/evil /etc/passwd",
+        "ln -f /tmp/evil /etc/passwd",
+        "ln -sf /tmp/evil /etc/shadow",
+    ] {
+        let (st, e) = rc(&mut s, line);
+        assert_ne!(st, 0, "{line}");
+        assert!(
+            e.contains("protected system path")
+                || e.contains("subdirectory of itself")
+                || e.contains("same"),
+            "{line}: {e}"
+        );
+    }
+    assert_system_intact(&mut s);
+    // a hard link to a system file is an ordinary name; the protected one still stays
+    out(
+        &mut s,
+        "ln /etc/passwd /tmp/pw; mv /tmp/pw /tmp/pw2; rm /tmp/pw2",
+    );
+    assert_system_intact(&mut s);
+    // moving things into protected directories is fine
+    out(&mut s, "mv /tmp/evil /home/root/fine");
+    assert!(s.vfs.exists("/", "/home/root/fine"));
+}
+
+#[test]
+fn prompt_never_shows_a_bare_uid() {
+    let mut s = sys_shell();
+    assert_eq!(s.prompt(), "root@ferrite:~# ");
+    s.uid = 1234;
+    assert_eq!(s.prompt(), "uid1234@ferrite:~$ ");
+    s.uid = 1000;
+    assert_eq!(s.prompt(), "user@ferrite:~$ ");
+    // even when /etc/passwd has been replaced by something without the entry
+    s.vfs
+        .write_file("/", "/etc/passwd", b"nobody:x:65534:65534:::\n", false)
+        .unwrap();
+    s.uid = 0;
+    assert_eq!(s.prompt(), "uid0@ferrite:~# ");
+    assert_eq!(s.user_label(7), "uid7");
+}
+
+#[test]
+fn cd_with_no_args_explains_a_missing_home() {
+    let mut s = sys_shell();
+    out(&mut s, "cd /tmp");
+    // the home directory cannot be removed; but HOME can point anywhere
+    s.env.insert("HOME".into(), "/home/gone".into());
+    let (st, e) = rc(&mut s, "cd");
+    assert_eq!(st, 1);
+    assert!(
+        e.contains("home directory '/home/gone' does not exist"),
+        "{e}"
+    );
+    let (st, e) = rc(&mut s, "cd ~");
+    assert_eq!(st, 1, "{e}");
+    assert_eq!(s.cwd, "/tmp");
+    s.env.insert("HOME".into(), "/etc/passwd".into());
+    assert_eq!(rc(&mut s, "cd").0, 1);
+    s.env.remove("HOME");
+    let (st, e) = rc(&mut s, "cd");
+    assert_eq!(st, 1);
+    assert!(e.contains("HOME not set"), "{e}");
+    assert_eq!(s.cwd, "/tmp");
+    // an explicit path still works
+    assert_eq!(rc(&mut s, "cd /home/root").0, 0);
+}

@@ -160,6 +160,7 @@ dependencies = [
  "perm",
  "psinfo",
  "spawnargs",
+ "vfs",
 ]
 
 [[package]]
