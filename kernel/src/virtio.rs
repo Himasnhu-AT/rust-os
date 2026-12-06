@@ -32,20 +32,37 @@ pub struct Transport {
 impl Transport {
     /// Reset + feature negotiation (we accept no optional features except VERSION_1).
     pub fn begin(base: usize) -> Option<Self> {
+        Self::begin_with(base, 0).map(|(t, _, _)| t)
+    }
+
+    /// Like `begin`, but also accepts the device-specific feature bits (0..32) in `want` that the
+    /// device offers. Returns the transport, the offered low feature word and the accepted one.
+    pub fn begin_with(base: usize, want: u32) -> Option<(Self, u32, u32)> {
         let version = rd(base, 4);
         wr(base, 0x70, 0);
         wr(base, 0x70, 1 | 2); // ACKNOWLEDGE | DRIVER
+        let (offered, accepted);
         if version == 2 {
+            wr(base, 0x14, 0);
+            offered = rd(base, 0x10);
+            accepted = offered & want;
             wr(base, 0x24, 1);
             wr(base, 0x20, 1); // VIRTIO_F_VERSION_1
             wr(base, 0x24, 0);
-            wr(base, 0x20, 0);
+            wr(base, 0x20, accepted);
             wr(base, 0x70, 1 | 2 | 8); // FEATURES_OK
             if rd(base, 0x70) & 8 == 0 {
                 return None;
             }
+        } else {
+            // legacy: a single 32-bit feature word, no FEATURES_OK handshake
+            offered = rd(base, 0x10);
+            accepted = offered & want;
+            if want != 0 {
+                wr(base, 0x20, accepted);
+            }
         }
-        Some(Transport { base, version })
+        Some((Transport { base, version }, offered, accepted))
     }
 
     /// Queue memory layout: descriptors at ring, avail ring right after, used ring at ring + 4096.

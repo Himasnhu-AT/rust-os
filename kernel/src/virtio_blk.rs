@@ -1,0 +1,318 @@
+//! virtio-blk driver (polled, one request in flight): 512-byte sector read/write and FLUSH.
+//!
+//! Request validation, status mapping and the 4096-byte block adapter live in the host-tested
+//! `blkdev` crate; this file only moves requests across the virtqueue.
+use crate::mm::frame;
+use crate::virtio::{self, Transport};
+use alloc::vec;
+use alloc::vec::Vec;
+use blkdev::{
+    BLOCK_SIZE, BlkError, Block4k, BlockDevice, Geometry, SECTOR_SIZE, T_FLUSH, T_IN, T_OUT,
+    request_header, status_to_result,
+};
+use core::sync::atomic::{Ordering, fence};
+
+const DEVICE_ID: u32 = 2;
+const QN: usize = 8;
+const F_RO: u32 = 1 << 5;
+const F_FLUSH: u32 = 1 << 9;
+/// Pages of the bounce buffer: caller memory is never handed to the device, so a caller bug or a
+/// timed-out request cannot make the device scribble over kernel memory it does not own.
+const BOUNCE_PAGES: usize = 8;
+const BOUNCE_BYTES: usize = BOUNCE_PAGES * 4096;
+const STATUS_PENDING: u8 = 0xff; // not a valid virtio-blk status: tells us the device never wrote one
+const POLL_LIMIT: u32 = 50_000_000;
+
+const DESC_NEXT: u16 = 1;
+const DESC_WRITE: u16 = 2;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum InitError {
+    /// No virtio-mmio slot holds a block device.
+    NoDevice,
+    /// The device rejected our feature set.
+    Negotiation,
+    NoMemory,
+    /// The device does not offer a queue large enough for us.
+    Queue,
+    /// Config space reports 0 sectors.
+    ZeroCapacity,
+}
+
+pub struct BlockDev {
+    t: Transport,
+    geo: Geometry,
+    ring: usize,
+    /// request header at +0 (16 bytes), status byte at +16
+    io: usize,
+    bounce: usize,
+    last_used: u16,
+    avail_idx: u16,
+    broken: bool,
+}
+
+impl BlockDev {
+    /// Probes the virtio-mmio slots for the first block device and brings it up.
+    pub fn init() -> Result<BlockDev, InitError> {
+        let base = *virtio::find(DEVICE_ID).first().ok_or(InitError::NoDevice)?;
+        let (t, offered, accepted) =
+            Transport::begin_with(base, F_RO | F_FLUSH).ok_or(InitError::Negotiation)?;
+        // config space: capacity (le64, in 512-byte sectors) at offset 0x100; static, so no generation check
+        let capacity_sectors =
+            virtio::rd(base, 0x100) as u64 | (virtio::rd(base, 0x104) as u64) << 32;
+        if capacity_sectors == 0 {
+            return Err(InitError::ZeroCapacity);
+        }
+        let mem = frame::alloc_contig(3 + BOUNCE_PAGES).ok_or(InitError::NoMemory)?;
+        if !t.setup_queue(0, QN, mem) {
+            return Err(InitError::Queue);
+        }
+        t.driver_ok();
+        Ok(BlockDev {
+            t,
+            geo: Geometry {
+                capacity_sectors,
+                // read-only is a device property: honour it even if the driver did not ack the bit
+                read_only: offered & F_RO != 0,
+                flush: accepted & F_FLUSH != 0,
+            },
+            ring: mem,
+            io: mem + 8192,
+            bounce: mem + 12288,
+            last_used: 0,
+            avail_idx: 0,
+            broken: false,
+        })
+    }
+
+    pub fn geometry(&self) -> Geometry {
+        self.geo
+    }
+
+    /// Runs one request to completion. `data` is the byte count in the bounce buffer
+    /// (device-writable for reads); 0 for FLUSH.
+    fn submit(
+        &mut self,
+        ty: u32,
+        sector: u64,
+        data: usize,
+        device_writes: bool,
+    ) -> Result<(), BlkError> {
+        if self.broken {
+            return Err(BlkError::DeviceBroken);
+        }
+        let status = self.io + 16;
+        let hdr = request_header(ty, sector);
+        // SAFETY: ring, io and bounce are private frames owned by this driver; descriptors 0..3 and
+        // avail slots are inside the QN-entry rings; the device only sees them after the fence below.
+        unsafe {
+            core::ptr::copy_nonoverlapping(hdr.as_ptr(), self.io as *mut u8, hdr.len());
+            (status as *mut u8).write_volatile(STATUS_PENDING);
+            let desc = |i: usize, addr: usize, len: usize, flags: u16, next: u16| {
+                let d = (self.ring + i * 16) as *mut u8;
+                (d as *mut u64).write_volatile(addr as u64);
+                (d.add(8) as *mut u32).write_volatile(len as u32);
+                (d.add(12) as *mut u16).write_volatile(flags);
+                (d.add(14) as *mut u16).write_volatile(next);
+            };
+            if data > 0 {
+                desc(0, self.io, hdr.len(), DESC_NEXT, 1);
+                let f = DESC_NEXT | if device_writes { DESC_WRITE } else { 0 };
+                desc(1, self.bounce, data, f, 2);
+                desc(2, status, 1, DESC_WRITE, 0);
+            } else {
+                desc(0, self.io, hdr.len(), DESC_NEXT, 1);
+                desc(1, status, 1, DESC_WRITE, 0);
+            }
+            let avail = self.ring + QN * 16;
+            ((avail + 4 + (self.avail_idx as usize % QN) * 2) as *mut u16).write_volatile(0);
+            self.avail_idx = self.avail_idx.wrapping_add(1);
+            fence(Ordering::SeqCst);
+            ((avail + 2) as *mut u16).write_volatile(self.avail_idx);
+        }
+        self.t.notify(0);
+        let used = self.ring + 4096;
+        for _ in 0..POLL_LIMIT {
+            fence(Ordering::SeqCst);
+            // SAFETY: reading the used ring the device updates in our queue memory.
+            let idx = unsafe { ((used + 2) as *const u16).read_volatile() };
+            if idx != self.last_used {
+                // SAFETY: slot index is masked into the QN-entry used ring.
+                let id = unsafe {
+                    ((used + 4 + (self.last_used as usize % QN) * 8) as *const u32).read_volatile()
+                };
+                self.last_used = self.last_used.wrapping_add(1);
+                self.t.ack_interrupts();
+                if id != 0 {
+                    // we only ever submit head 0: anything else means the device is not behaving
+                    self.broken = true;
+                    return Err(BlkError::DeviceBroken);
+                }
+                // SAFETY: status byte in the io frame, written by the device before the used entry.
+                let s = unsafe { (status as *const u8).read_volatile() };
+                return status_to_result(s);
+            }
+            core::hint::spin_loop();
+        }
+        // the device may still DMA into the bounce buffer: never reuse it
+        self.broken = true;
+        Err(BlkError::Timeout)
+    }
+}
+
+impl BlockDevice for BlockDev {
+    fn capacity_sectors(&self) -> u64 {
+        self.geo.capacity_sectors
+    }
+
+    fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), BlkError> {
+        self.geo.check_io(sector, buf.len(), false)?;
+        let mut s = sector;
+        for chunk in buf.chunks_mut(BOUNCE_BYTES) {
+            self.submit(T_IN, s, chunk.len(), true)?;
+            // SAFETY: bounce holds BOUNCE_BYTES >= chunk.len() bytes the device just filled.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    self.bounce as *const u8,
+                    chunk.as_mut_ptr(),
+                    chunk.len(),
+                )
+            };
+            s += (chunk.len() / SECTOR_SIZE) as u64;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, sector: u64, buf: &[u8]) -> Result<(), BlkError> {
+        self.geo.check_io(sector, buf.len(), true)?;
+        let mut s = sector;
+        for chunk in buf.chunks(BOUNCE_BYTES) {
+            // SAFETY: bounce holds BOUNCE_BYTES >= chunk.len() bytes and no request is in flight.
+            unsafe {
+                core::ptr::copy_nonoverlapping(chunk.as_ptr(), self.bounce as *mut u8, chunk.len())
+            };
+            self.submit(T_OUT, s, chunk.len(), false)?;
+            s += (chunk.len() / SECTOR_SIZE) as u64;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), BlkError> {
+        self.geo.check_flush()?;
+        self.submit(T_FLUSH, 0, 0, false)
+    }
+}
+
+fn pattern(sector: u64, buf: &mut [u8]) {
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b = (sector as u8) ^ (i as u8).wrapping_mul(31) ^ 0xa5;
+    }
+}
+
+/// Boot self-test. Non-destructive: every sector it touches is restored, so it is safe on a disk
+/// that holds data. Prints SKIPPED (not OK) when no device is attached; ktest decides whether that
+/// is acceptable (scripts/ktest.sh with KTEST_NO_DISK=1).
+pub fn selftest() {
+    let mut dev = match BlockDev::init() {
+        Ok(d) => d,
+        Err(InitError::NoDevice) => {
+            crate::println!(
+                "selftest: virtio-blk SKIPPED: no virtio-blk device attached (use -device virtio-blk-device)"
+            );
+            return;
+        }
+        Err(e) => panic!("virtio-blk: device present but init failed: {e:?}"),
+    };
+    let geo = dev.geometry();
+    let cap = geo.capacity_sectors;
+    assert!(
+        cap >= 128,
+        "virtio-blk selftest needs a disk of at least 128 sectors, got {cap}"
+    );
+
+    // requests that must be rejected before reaching the device (same on read-only disks)
+    let mut sec = [0u8; SECTOR_SIZE];
+    let mut two = [0u8; 2 * SECTOR_SIZE];
+    assert_eq!(dev.read(cap, &mut sec), Err(BlkError::OutOfRange));
+    assert_eq!(dev.read(cap - 1, &mut two), Err(BlkError::OutOfRange));
+    assert_eq!(dev.read(u64::MAX, &mut sec), Err(BlkError::OutOfRange));
+    assert_eq!(dev.read(0, &mut sec[..100]), Err(BlkError::Misaligned));
+    assert_eq!(dev.read(0, &mut sec[..0]), Err(BlkError::ZeroLength));
+    assert_eq!(dev.write(cap - 1, &two), Err(BlkError::OutOfRange));
+    assert_eq!(dev.write(0, &sec[..511]), Err(BlkError::Misaligned));
+    const REJECTED: usize = 7;
+
+    if geo.read_only {
+        assert_eq!(dev.write(0, &sec), Err(BlkError::ReadOnly));
+        dev.read(0, &mut sec).expect("read sector 0");
+        crate::println!(
+            "selftest: virtio-blk OK ({cap} sectors, READ-ONLY device: reads and {REJECTED}+1 rejections checked, write path not exercised)"
+        );
+        return;
+    }
+
+    // single sectors: first, second, middle, last
+    let mut sectors = [0, 1, cap / 2, cap - 1];
+    sectors.sort_unstable();
+    let mut saved: Vec<[u8; SECTOR_SIZE]> = Vec::new();
+    for &s in &sectors {
+        dev.read(s, &mut sec).expect("save sector");
+        saved.push(sec);
+    }
+    for &s in &sectors {
+        pattern(s, &mut sec);
+        dev.write(s, &sec).expect("write pattern");
+    }
+    dev.flush()
+        .expect("flush (VIRTIO_BLK_F_FLUSH must be negotiated)");
+    for &s in &sectors {
+        let mut want = [0u8; SECTOR_SIZE];
+        pattern(s, &mut want);
+        dev.read(s, &mut sec).expect("read back");
+        assert!(sec == want, "virtio-blk: sector {s} read back wrong data");
+    }
+
+    // a transfer larger than the bounce buffer exercises the chunking (70 sectors = 35 KiB)
+    const N: usize = 70;
+    let mut orig = vec![0u8; N * SECTOR_SIZE];
+    dev.read(2, &mut orig).expect("save multi");
+    let mut big = vec![0u8; N * SECTOR_SIZE];
+    pattern(2, &mut big);
+    dev.write(2, &big).expect("write multi");
+    let mut back = vec![0u8; N * SECTOR_SIZE];
+    dev.read(2, &mut back).expect("read multi");
+    assert!(back == big, "virtio-blk: multi-chunk transfer corrupted");
+    dev.write(2, &orig).expect("restore multi");
+
+    // restore the single sectors, then verify the restore
+    for (&s, o) in sectors.iter().zip(&saved) {
+        dev.write(s, o).expect("restore sector");
+    }
+    dev.flush().expect("flush");
+    for (&s, o) in sectors.iter().zip(&saved) {
+        dev.read(s, &mut sec).expect("verify restore");
+        assert!(sec == *o, "virtio-blk: sector {s} not restored");
+    }
+
+    // the 4096-byte adapter the filesystem will use
+    let mut b4 = Block4k::new(dev);
+    let last = b4.capacity_blocks() - 1;
+    let mut blk = vec![0u8; BLOCK_SIZE];
+    let mut keep = vec![0u8; BLOCK_SIZE];
+    let mut want = vec![0u8; BLOCK_SIZE];
+    pattern(last, &mut want);
+    b4.read_block(last, &mut keep).expect("adapter save");
+    b4.write_block(last, &want).expect("adapter write");
+    b4.read_block(last, &mut blk).expect("adapter read");
+    assert!(
+        blk == want,
+        "virtio-blk: 4 KiB adapter read back wrong data"
+    );
+    b4.write_block(last, &keep).expect("adapter restore");
+    b4.flush().expect("adapter flush");
+    assert_eq!(b4.read_block(last + 1, &mut blk), Err(BlkError::OutOfRange));
+
+    crate::println!(
+        "selftest: virtio-blk OK ({cap} sectors, first/last/middle patterned and restored, 35 KiB multi-chunk transfer, flush, {REJECTED} bad requests rejected, 4 KiB adapter)"
+    );
+}
