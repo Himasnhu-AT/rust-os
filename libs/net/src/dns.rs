@@ -1,0 +1,295 @@
+//! DNS stub resolver: query builder, strict response parser and a one-query-at-a-time client.
+//!
+//! Only A records over UDP. A response is accepted only if its id matches, it is a response to a
+//! standard query, it echoes our single question, and every length and name pointer inside it is
+//! in bounds. Compression pointers must point strictly backwards, so name decoding always ends.
+//! CNAME chains in the answer section are followed (at most [`MAX_CNAME`] links).
+use crate::{Error, Ipv4};
+
+pub const PORT: u16 = 53;
+pub const HEADER_LEN: usize = 12;
+pub const MAX_NAME: usize = 253;
+pub const MAX_LABEL: usize = 63;
+pub const MAX_ANSWERS: u16 = 32;
+pub const MAX_CNAME: usize = 8;
+pub const TYPE_A: u16 = 1;
+pub const TYPE_CNAME: u16 = 5;
+pub const CLASS_IN: u16 = 1;
+/// Query attempts (the first send plus retries) and the first timeout, doubled per attempt.
+pub const MAX_SENDS: u8 = 3;
+pub const BASE_TIMEOUT_MS: u64 = 1_000;
+
+/// Checks a host name: 1..=253 bytes, labels of 1..=63 bytes of ASCII letters, digits, '-' or '_';
+/// one trailing dot is allowed. Returns the length without the trailing dot.
+pub fn validate_name(name: &[u8]) -> Result<usize, Error> {
+    let name = name.strip_suffix(b".").unwrap_or(name);
+    if name.is_empty() || name.len() > MAX_NAME {
+        return Err(Error::BadName);
+    }
+    for label in name.split(|&b| b == b'.') {
+        if label.is_empty() || label.len() > MAX_LABEL {
+            return Err(Error::BadName);
+        }
+        if !label
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+        {
+            return Err(Error::BadName);
+        }
+    }
+    Ok(name.len())
+}
+
+/// Builds a recursive A/IN query for `name`; returns the message length.
+pub fn build_query(out: &mut [u8], id: u16, name: &[u8]) -> Result<usize, Error> {
+    let n = validate_name(name)?;
+    let name = &name[..n];
+    let need = HEADER_LEN + n + 2 + 4;
+    let o = out.get_mut(..need).ok_or(Error::NoSpace)?;
+    o[0..2].copy_from_slice(&id.to_be_bytes());
+    o[2..4].copy_from_slice(&0x0100u16.to_be_bytes()); // RD
+    o[4..6].copy_from_slice(&1u16.to_be_bytes());
+    o[6..HEADER_LEN].fill(0);
+    let mut i = HEADER_LEN;
+    for label in name.split(|&b| b == b'.') {
+        o[i] = label.len() as u8;
+        o[i + 1..i + 1 + label.len()].copy_from_slice(label);
+        i += 1 + label.len();
+    }
+    o[i] = 0;
+    o[i + 1..i + 3].copy_from_slice(&TYPE_A.to_be_bytes());
+    o[i + 3..i + 5].copy_from_slice(&CLASS_IN.to_be_bytes());
+    Ok(i + 5)
+}
+
+/// Decodes the name at `off` of message `m` into dotted lower-case form in `out`. Returns the
+/// decoded length and the offset just past the name's first encoding (after a pointer, 2 bytes).
+fn decode_name(m: &[u8], off: usize, out: &mut [u8; MAX_NAME]) -> Result<(usize, usize), Error> {
+    let mut pos = off;
+    let mut end = None;
+    let mut n = 0;
+    loop {
+        let len = *m.get(pos).ok_or(Error::Truncated)?;
+        match len & 0xc0 {
+            0 => {
+                if len == 0 {
+                    return Ok((n, end.unwrap_or(pos + 1)));
+                }
+                let l = usize::from(len);
+                let label = m.get(pos + 1..pos + 1 + l).ok_or(Error::Truncated)?;
+                let add = l + usize::from(n != 0);
+                if n + add > MAX_NAME {
+                    return Err(Error::BadName);
+                }
+                if n != 0 {
+                    out[n] = b'.';
+                    n += 1;
+                }
+                for &b in label {
+                    out[n] = b.to_ascii_lowercase();
+                    n += 1;
+                }
+                pos += 1 + l;
+            }
+            0xc0 => {
+                let lo = *m.get(pos + 1).ok_or(Error::Truncated)?;
+                let target = usize::from(len & 0x3f) << 8 | usize::from(lo);
+                // strictly backwards: a pointer can never loop or point at itself
+                if target >= pos {
+                    return Err(Error::Malformed);
+                }
+                end.get_or_insert(pos + 2);
+                pos = target;
+            }
+            _ => return Err(Error::Malformed), // 0x40 / 0x80 label types are reserved
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Answer {
+    pub addr: Ipv4,
+    pub ttl: u32,
+}
+
+/// Parses the response to a query for `name` with transaction `id`.
+pub fn parse_response(m: &[u8], id: u16, name: &[u8]) -> Result<Answer, Error> {
+    if m.len() < HEADER_LEN {
+        return Err(Error::Truncated);
+    }
+    if u16::from_be_bytes([m[0], m[1]]) != id {
+        return Err(Error::Malformed);
+    }
+    let flags = u16::from_be_bytes([m[2], m[3]]);
+    if flags & 0x8000 == 0 || (flags >> 11) & 0xf != 0 {
+        return Err(Error::Malformed); // not a response, or not a standard query
+    }
+    if flags & 0x0200 != 0 {
+        return Err(Error::DnsTruncated);
+    }
+    match (flags & 0xf) as u8 {
+        0 => {}
+        3 => return Err(Error::NxDomain),
+        rc => return Err(Error::ServerFailure(rc)),
+    }
+    let qd = u16::from_be_bytes([m[4], m[5]]);
+    let an = u16::from_be_bytes([m[6], m[7]]);
+    if qd != 1 {
+        return Err(Error::Malformed);
+    }
+    if an > MAX_ANSWERS {
+        return Err(Error::BadLength);
+    }
+    let want_len = validate_name(name)?;
+    let mut want = [0u8; MAX_NAME];
+    for (d, s) in want.iter_mut().zip(&name[..want_len]) {
+        *d = s.to_ascii_lowercase();
+    }
+    let mut cur = [0u8; MAX_NAME];
+    let mut cur_len = want_len;
+    cur[..want_len].copy_from_slice(&want[..want_len]);
+
+    let mut tmp = [0u8; MAX_NAME];
+    let (qlen, mut pos) = decode_name(m, HEADER_LEN, &mut tmp)?;
+    if tmp[..qlen] != want[..want_len] {
+        return Err(Error::Malformed);
+    }
+    let q = m.get(pos..pos + 4).ok_or(Error::Truncated)?;
+    if u16::from_be_bytes([q[0], q[1]]) != TYPE_A || u16::from_be_bytes([q[2], q[3]]) != CLASS_IN {
+        return Err(Error::Malformed);
+    }
+    pos += 4;
+    let mut cnames = 0;
+    for _ in 0..an {
+        let (nlen, next) = decode_name(m, pos, &mut tmp)?;
+        let rr = m.get(next..next + 10).ok_or(Error::Truncated)?;
+        let ty = u16::from_be_bytes([rr[0], rr[1]]);
+        let class = u16::from_be_bytes([rr[2], rr[3]]);
+        let ttl = u32::from_be_bytes([rr[4], rr[5], rr[6], rr[7]]);
+        let rdlen = usize::from(u16::from_be_bytes([rr[8], rr[9]]));
+        let rdata = next + 10;
+        let rd = m.get(rdata..rdata + rdlen).ok_or(Error::Truncated)?;
+        pos = rdata + rdlen;
+        if class != CLASS_IN || tmp[..nlen] != cur[..cur_len] {
+            continue; // an answer for some other name or class: not ours
+        }
+        match ty {
+            TYPE_A => {
+                if rdlen != 4 {
+                    return Err(Error::BadLength);
+                }
+                return Ok(Answer {
+                    addr: [rd[0], rd[1], rd[2], rd[3]],
+                    ttl,
+                });
+            }
+            TYPE_CNAME => {
+                cnames += 1;
+                if cnames > MAX_CNAME {
+                    return Err(Error::Malformed);
+                }
+                let (clen, _) = decode_name(m, rdata, &mut cur)?;
+                cur_len = clen;
+            }
+            _ => {}
+        }
+    }
+    Err(Error::NoAddress)
+}
+
+/// One outstanding query with retransmission.
+pub struct Resolver {
+    name: [u8; MAX_NAME],
+    name_len: usize,
+    id: u16,
+    src_port: u16,
+    active: bool,
+    sends: u8,
+    next_at: u64,
+    rng: u32,
+}
+
+impl Resolver {
+    pub fn new(seed: u32) -> Self {
+        Resolver {
+            name: [0; MAX_NAME],
+            name_len: 0,
+            id: 0,
+            src_port: 0,
+            active: false,
+            sends: 0,
+            next_at: 0,
+            rng: seed | 1,
+        }
+    }
+
+    fn rand(&mut self) -> u32 {
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.rng = x;
+        x
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+    pub fn src_port(&self) -> u16 {
+        self.src_port
+    }
+
+    /// Starts a query. Fails with `Busy` while another is outstanding and `BadName` for a bad name.
+    pub fn start(&mut self, name: &[u8], now: u64) -> Result<(), Error> {
+        if self.active {
+            return Err(Error::Busy);
+        }
+        let n = validate_name(name)?;
+        self.name[..n].copy_from_slice(&name[..n]);
+        self.name_len = n;
+        self.id = self.rand() as u16;
+        self.src_port = 49152 + (self.rand() % 16384) as u16;
+        self.active = true;
+        self.sends = 0;
+        self.next_at = now;
+        Ok(())
+    }
+
+    /// Message to send now (query bytes), or the final failure after the last timeout.
+    pub fn poll(&mut self, now: u64, out: &mut [u8]) -> Result<Option<usize>, Error> {
+        if !self.active || now < self.next_at {
+            return Ok(None);
+        }
+        if self.sends >= MAX_SENDS {
+            self.active = false;
+            return Err(Error::Timeout);
+        }
+        let n = build_query(out, self.id, &self.name[..self.name_len])?;
+        self.sends += 1;
+        self.next_at = now + (BASE_TIMEOUT_MS << (self.sends - 1));
+        Ok(Some(n))
+    }
+
+    /// Consumes a response. `None` means "not an answer to the outstanding query" (wrong id): it is
+    /// dropped and the query stays outstanding. Any other result ends the query.
+    pub fn handle(&mut self, m: &[u8]) -> Option<Result<Answer, Error>> {
+        if !self.active {
+            return None;
+        }
+        if m.len() < 2 || u16::from_be_bytes([m[0], m[1]]) != self.id {
+            return None;
+        }
+        let r = parse_response(m, self.id, &self.name[..self.name_len]);
+        self.active = false;
+        Some(r)
+    }
+
+    /// Abandons the outstanding query (e.g. the next hop to the server is unreachable).
+    pub fn cancel(&mut self) {
+        self.active = false;
+    }
+
+    pub fn deadline(&self) -> Option<u64> {
+        self.active.then_some(self.next_at)
+    }
+}

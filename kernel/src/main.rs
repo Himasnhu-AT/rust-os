@@ -16,6 +16,7 @@ mod ipc;
 mod irq;
 mod mm;
 mod negtest;
+mod netdev;
 mod proc;
 mod sched;
 mod semihosting;
@@ -24,6 +25,7 @@ mod syscall;
 mod trap;
 mod virtio;
 mod virtio_blk;
+mod virtio_net;
 
 use core::alloc::{GlobalAlloc, Layout};
 use linked_list_allocator::LockedHeap;
@@ -86,6 +88,7 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     user_selftest();
     negtest::run();
     virtio_blk::selftest();
+    netdev::selftest();
 
     #[cfg(feature = "fault-test")]
     {

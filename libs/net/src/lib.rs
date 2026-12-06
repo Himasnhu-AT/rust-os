@@ -1,0 +1,95 @@
+//! Network stack for Ferrite: Ethernet, ARP, IPv4, ICMP echo, UDP, a DHCP client and a DNS stub
+//! resolver. No TCP, no sockets (see docs/ROADMAP.md, M12).
+//!
+//! The crate is `no_std`, allocation-free and `forbid(unsafe_code)`. It does no I/O and reads no
+//! clock: the caller feeds received frames and the current time in milliseconds to [`Stack`] and
+//! sends whatever frames the stack hands back. Every parser is strict: a packet that is malformed,
+//! truncated, inconsistent, fragmented or uses a feature this stack does not implement is rejected
+//! with a specific [`Error`], never guessed at.
+#![no_std]
+#![forbid(unsafe_code)]
+
+pub mod arp;
+pub mod checksum;
+pub mod dhcp;
+pub mod dns;
+pub mod eth;
+pub mod icmp;
+pub mod ipv4;
+pub mod stack;
+pub mod udp;
+pub mod virtio_net;
+
+pub use stack::{Event, Stack};
+
+/// Ethernet (MAC) address.
+pub type Mac = [u8; 6];
+/// IPv4 address in network order.
+pub type Ipv4 = [u8; 4];
+
+pub const MAC_BROADCAST: Mac = [0xff; 6];
+pub const IP_ANY: Ipv4 = [0; 4];
+pub const IP_BROADCAST: Ipv4 = [255; 4];
+
+/// Everything that can go wrong parsing, building or sending a packet. One flat enum so that the
+/// boot log and the tests can name the exact reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    /// The packet is shorter than its header or than the length it claims.
+    Truncated,
+    /// A length field is inconsistent with the data (or with the minimum for its type).
+    BadLength,
+    /// The IP version is not 4.
+    BadVersion,
+    /// The IPv4 header length is below 20 bytes.
+    BadHeaderLen,
+    /// The IPv4 header carries options; this stack does not implement any.
+    Options,
+    /// A checksum does not verify.
+    BadChecksum,
+    /// The IPv4 packet is a fragment (more-fragments flag or non-zero offset). Reassembly is not
+    /// implemented, so fragments are rejected explicitly instead of being delivered as if whole.
+    Fragmented,
+    /// A reserved bit or field holds a value the standard forbids.
+    BadField,
+    /// An address is not allowed in this position (multicast source, zero port, ...).
+    BadAddress,
+    /// TTL of zero on receive.
+    TtlExpired,
+    /// A valid packet of a kind this stack does not handle (VLAN, IPv6, other ICMP types, ...).
+    Unsupported,
+    /// The frame is not addressed to this host.
+    NotForUs,
+    /// The output buffer is too small.
+    NoSpace,
+    /// A message is well-formed at the outer layer but its contents violate the protocol.
+    Malformed,
+    /// A DHCP option is repeated, overloaded or has the wrong length.
+    BadOption,
+    /// The DHCP lease offered is unusable (zero address, bad mask, zero lease time, ...).
+    BadLease,
+    /// A DNS name is empty, has an empty or over-long label, or non-hostname characters.
+    BadName,
+    /// DNS answer says the name does not exist.
+    NxDomain,
+    /// DNS server failed (SERVFAIL, REFUSED, ...); the code is the RCODE.
+    ServerFailure(u8),
+    /// DNS answer was truncated (TC bit); no TCP fallback exists.
+    DnsTruncated,
+    /// DNS answer is valid but holds no IPv4 address for the name.
+    NoAddress,
+    /// The operation needs an address, gateway or DNS server that has not been configured (yet).
+    NotConfigured,
+    /// The destination is outside the subnet and there is no gateway.
+    NoRoute,
+    /// The hardware address of the next hop is not known yet; an ARP request was queued.
+    NeedArp,
+    /// ARP resolution gave up after its retries.
+    ArpFailed,
+    /// ARP cache is full of unresolved entries.
+    CacheFull,
+    /// Another request of this kind is already outstanding.
+    Busy,
+    /// No answer arrived in time.
+    Timeout,
+}

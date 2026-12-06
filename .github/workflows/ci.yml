@@ -16,5 +16,7 @@ jobs:
         run: sh scripts/ktest.sh
       - name: Boot test without a disk (explicit virtio-blk skip)
         run: KTEST_NO_DISK=1 sh scripts/ktest.sh
+      - name: Boot test without a network device (explicit virtio-net skip)
+        run: KTEST_NO_NET=1 sh scripts/ktest.sh
       - name: Fault tests (W^X, stack overflow, heap exhaustion)
         run: sh scripts/fault-tests.sh

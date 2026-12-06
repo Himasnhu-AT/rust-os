@@ -22,6 +22,8 @@ pub const SYS_WAIT: u64 = 14;
 pub const SYS_SLEEP: u64 = 15;
 pub const SYS_KILL: u64 = 16;
 pub const SYS_PS: u64 = 17;
+pub const SYS_NET_INFO: u64 = 18;
+pub const SYS_NET_PING: u64 = 19;
 
 pub const ENOSYS: u64 = (-38i64) as u64;
 pub const EFAULT: u64 = (-14i64) as u64;
@@ -360,6 +362,28 @@ fn dispatch(f: &mut Frame) {
                 return f.x[0] = EFAULT;
             }
             procs.len() as u64
+        }
+        SYS_NET_INFO => {
+            // a0 = buffer, a1 = its size (at least net::INFO_LEN): ip, mask, gateway, dns, mac
+            if a1 < crate::netdev::INFO_LEN as u64 {
+                return f.x[0] = EINVAL;
+            }
+            match crate::netdev::info() {
+                Ok(i) if user_write(a0, &i.encode()) => 0,
+                Ok(_) => EFAULT,
+                Err(e) => e as u64,
+            }
+        }
+        SYS_NET_PING => {
+            // a0 = IPv4 address as a big-endian u32, a1 = timeout in ms (1..=10000);
+            // returns the round-trip time in ms or a negative errno
+            match (u32::try_from(a0), a1) {
+                (Ok(ip), 1..=10_000) => match crate::netdev::ping(ip.to_be_bytes(), a1) {
+                    Ok(rtt) => rtt,
+                    Err(e) => e as u64,
+                },
+                _ => EINVAL,
+            }
         }
         _ => ENOSYS,
     };

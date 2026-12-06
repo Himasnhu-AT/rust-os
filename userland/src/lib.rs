@@ -22,6 +22,8 @@ pub const SYS_WAIT: u64 = 14;
 pub const SYS_SLEEP: u64 = 15;
 pub const SYS_KILL: u64 = 16;
 pub const SYS_PS: u64 = 17;
+pub const SYS_NET_INFO: u64 = 18;
+pub const SYS_NET_PING: u64 = 19;
 
 pub const R_SEND: u64 = 1;
 pub const R_RECV: u64 = 2;
@@ -141,6 +143,25 @@ pub fn wait() -> (i64, i64) {
 /// Like wait, but returns ETIMEDOUT if no child exits within timeout_ms.
 pub fn wait_timeout(timeout_ms: u64) -> (i64, i64) {
     syscall5(SYS_WAIT, [timeout_ms, 0, 0, 0, 0])
+}
+
+/// Size of the buffer `net_info` fills: ip, mask, gateway, dns (4 bytes each), mac (6), 2 zero.
+/// A zero gateway or dns address means the lease did not name one.
+pub const NET_INFO_LEN: usize = 24;
+pub const ENODEV: i64 = -19;
+pub const ENETDOWN: i64 = -100;
+pub const EHOSTUNREACH: i64 = -113;
+
+/// Fills buf (at least NET_INFO_LEN bytes) with the interface configuration. ENODEV: no network
+/// device; ENETDOWN: no DHCP lease yet.
+pub fn net_info(buf: &mut [u8]) -> i64 {
+    syscall(SYS_NET_INFO, buf.as_mut_ptr() as u64, buf.len() as u64, 0)
+}
+
+/// Sends one ICMP echo request to `ip` and waits up to timeout_ms (1..=10000). Returns the
+/// round-trip time in ms, or a negative errno (ETIMEDOUT, EHOSTUNREACH, ENETDOWN, EBUSY, ...).
+pub fn net_ping(ip: [u8; 4], timeout_ms: u64) -> i64 {
+    syscall(SYS_NET_PING, u32::from_be_bytes(ip) as u64, timeout_ms, 0)
 }
 
 pub fn sleep_ms(ms: u64) {
