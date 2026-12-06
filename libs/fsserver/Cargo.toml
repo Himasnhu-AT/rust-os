@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 fsproto = { path = "../fsproto", version = "0.1.0" }
+perm = { path = "../perm", version = "0.1.0" }
 vfs = { path = "../vfs", version = "0.1.0" }
 
 [lints]

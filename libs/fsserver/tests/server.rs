@@ -17,7 +17,7 @@ impl T {
         }
     }
     fn call(&mut self, badge: u64, r: Request) -> Reply {
-        let slot = self.s.open_session(badge).unwrap();
+        let slot = self.s.open_session(badge, perm::Cred::ROOT).unwrap();
         // through the wire format, as the real server sees it
         let mut m = [0u8; MAX_MSG];
         let n = r.encode(&mut m).unwrap();
@@ -268,18 +268,21 @@ fn sessions_are_isolated() {
 #[test]
 fn badge_zero_and_session_limit() {
     let mut s = Server::new(1 << 20);
-    assert_eq!(s.open_session(0).err(), Some(EPERM));
+    assert_eq!(s.open_session(0, perm::Cred::ROOT).err(), Some(EPERM));
     for b in 1..=MAX_SESSIONS as u64 {
-        assert!(s.open_session(b).is_ok());
+        assert!(s.open_session(b, perm::Cred::ROOT).is_ok());
     }
-    assert_eq!(s.open_session(99).err(), Some(EMFILE));
+    assert_eq!(s.open_session(99, perm::Cred::ROOT).err(), Some(EMFILE));
     assert_eq!(
-        s.open_session(3).unwrap(),
+        s.open_session(3, perm::Cred::ROOT).unwrap(),
         s.slot(3).unwrap(),
         "same badge, same session"
     );
     s.close_session(3);
-    assert!(s.open_session(99).is_ok(), "slot reusable after close");
+    assert!(
+        s.open_session(99, perm::Cred::ROOT).is_ok(),
+        "slot reusable after close"
+    );
     // a request for a slot without a session is a protocol error
     let mut s = Server::new(1 << 20);
     let mut buf = vec![0u8; 16];
@@ -297,11 +300,8 @@ fn badge_zero_and_session_limit() {
 fn handle_table_is_bounded_and_close_frees_a_slot() {
     let mut t = T::new();
     let mut hs = vec![];
-    for i in 0..MAX_HANDLES {
-        hs.push(
-            t.open(A, "/f", O_READ | O_WRITE | O_CREATE)
-                .max(i as u32 * 0),
-        );
+    for _ in 0..MAX_HANDLES {
+        hs.push(t.open(A, "/f", O_READ | O_WRITE | O_CREATE));
     }
     assert_eq!(
         t.call(
