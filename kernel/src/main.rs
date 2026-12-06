@@ -144,9 +144,11 @@ static COUNTERS: [core::sync::atomic::AtomicU64; 3] = [
     core::sync::atomic::AtomicU64::new(0),
 ];
 
+static STOP_SPINNERS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 extern "C" fn spinner(i: usize) {
-    // never yields: only preemption can let the other threads run
-    loop {
+    // never yields: only preemption can let the other threads run; ends when told to
+    while !STOP_SPINNERS.load(core::sync::atomic::Ordering::Relaxed) {
         COUNTERS[i].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -160,9 +162,9 @@ extern "C" fn sleeper(i: usize) {
 
 fn sched_selftest() {
     use core::sync::atomic::Ordering::Relaxed;
-    let a = sched::spawn("spin-a", spinner, 0);
-    let b = sched::spawn("spin-b", spinner, 1);
-    sched::spawn("sleeper", sleeper, 2);
+    sched::spawn("spin-a", spinner, 0).expect("spawn");
+    sched::spawn("spin-b", spinner, 1).expect("spawn");
+    sched::spawn("sleeper", sleeper, 2).expect("spawn");
     let t0 = desktop::uptime_ms();
     while desktop::uptime_ms() < t0 + 3000 {
         irq::wait();
@@ -178,13 +180,9 @@ fn sched_selftest() {
         c[0] > 0 && c[1] > 0 && c[2] >= 5,
         "scheduler did not run all threads: {c:?}"
     );
-    sched::kill(a);
-    sched::kill(b);
+    STOP_SPINNERS.store(true, Relaxed);
     sched::yield_now();
-    println!(
-        "selftest: scheduler OK (3 threads preempted, {} switches' worth of work)",
-        c[0].min(c[1]) > 0
-    );
+    println!("selftest: scheduler OK (3 threads preempted; work counters {c:?})");
 }
 
 fn user_selftest() {
@@ -229,14 +227,80 @@ fn user_selftest() {
         sched::yield_now();
         irq::wait();
     }
+    ipc_selftest();
+    for _ in 0..5 {
+        sched::yield_now();
+        irq::wait();
+    }
     assert_eq!(
         mm::frame::free_count(),
         frames,
         "address space frames leaked"
     );
+    assert_eq!(
+        ipc::live_objects(),
+        (0, 0),
+        "endpoints or shared memory leaked"
+    );
     println!(
         "selftest: user mode OK (EL0 syscalls, isolation, fault kill, IPC, capabilities, shared memory, no leaks)"
     );
+}
+
+/// Waits (bounded) until a thread named name is in the given state.
+fn wait_state(name: &str, state: sched::State) -> u32 {
+    let t0 = desktop::uptime_ms();
+    while desktop::uptime_ms() < t0 + 3000 {
+        if let Some((id, ..)) = sched::snapshot()
+            .into_iter()
+            .find(|(_, n, s, _)| n == name && *s == state)
+        {
+            return id;
+        }
+        irq::wait();
+    }
+    panic!("{name} never reached {state:?}");
+}
+
+fn wait_gone(id: u32) {
+    let t0 = desktop::uptime_ms();
+    while desktop::uptime_ms() < t0 + 3000 {
+        if !sched::snapshot().iter().any(|t| t.0 == id) {
+            return;
+        }
+        sched::yield_now();
+        irq::wait();
+    }
+    panic!("thread {id} was not torn down after kill");
+}
+
+/// Stress, capability-table limits, and kills of processes blocked inside IPC.
+fn ipc_selftest() {
+    use core::sync::atomic::Ordering::Relaxed;
+    let ok0 = syscall::EXITS_OK.load(Relaxed);
+    for p in ["capfill", "stress"] {
+        proc::spawn_demo(p).unwrap_or_else(|e| panic!("spawn {p}: {e}"));
+    }
+    let t0 = desktop::uptime_ms();
+    // capfill (1) + stress parent (1) + 4 workers
+    while desktop::uptime_ms() < t0 + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + 6 {
+        irq::wait();
+    }
+    assert_eq!(
+        syscall::EXITS_OK.load(Relaxed),
+        ok0 + 6,
+        "capfill/stress did not all succeed"
+    );
+    // kill a receiver and a sender (carrying a shared-memory capability) while they are blocked
+    for (name, what) in [("blocker-recv", "receiver"), ("blocker-send", "sender")] {
+        let pid = proc::spawn_demo(name).unwrap_or_else(|e| panic!("spawn {name}: {e}"));
+        let id = wait_state(name, sched::State::Blocked);
+        assert_eq!(id, pid, "wrong thread for {what}");
+        assert!(sched::kill(id), "kill refused for blocked {what}");
+        wait_gone(id);
+    }
+    assert!(!sched::kill(0), "kmain must not be killable");
+    println!("selftest: ipc OK (stress, cap table limits, kill while blocked in recv and send)");
 }
 
 fn selftest() {

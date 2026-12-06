@@ -44,6 +44,8 @@ const ENOENT: u64 = (-2i64) as u64;
 const E2BIG: u64 = (-7i64) as u64;
 const EBADF: u64 = (-9i64) as u64;
 const ENOMEM: u64 = (-12i64) as u64;
+const EAGAIN: u64 = (-11i64) as u64;
+const EINTR: u64 = (-4i64) as u64;
 const NONE: u64 = u64::MAX;
 
 /// Looks up a capability of the calling process.
@@ -130,8 +132,10 @@ fn dispatch(f: &mut Frame) {
                     None => return f.x[0] = EBADF,
                 }
             };
-            ipc::send(&ep, current_id(), data, xfer);
-            0
+            match ipc::send(&ep, current_id(), data, xfer) {
+                Ok(()) => 0,
+                Err(ipc::Killed) => EINTR,
+            }
         }
         SYS_RECV => {
             // a0 = endpoint, a1/a2 = buffer; returns length in x0, received capability handle (or -1) in x1
@@ -145,21 +149,29 @@ fn dispatch(f: &mut Frame) {
             if rights & ipc::R_RECV == 0 {
                 return f.x[0] = EPERM;
             }
-            if a2 as usize > ipc::MAX_MSG {
-                return f.x[0] = E2BIG;
+            // The buffer must hold the largest possible message: nothing is ever truncated.
+            if (a2 as usize) < ipc::MAX_MSG {
+                return f.x[0] = EINVAL;
+            }
+            // A transferred capability needs a slot; reserve it before blocking so it cannot be lost.
+            if !sched::with_current(|t| t.caps.has_free()) {
+                return f.x[0] = ENOMEM;
             }
             // check the buffer is writable before blocking
-            if !user_write(a1, &alloc::vec![0u8; a2 as usize]) {
+            if !user_write(a1, &[0u8; ipc::MAX_MSG]) {
                 return f.x[0] = EFAULT;
             }
-            let (data, cap) = ipc::recv(&ep, current_id());
-            let n = data.len().min(a2 as usize);
-            user_write(a1, &data[..n]);
+            let Ok((data, cap)) = ipc::recv(&ep, current_id()) else {
+                return f.x[0] = EINTR;
+            };
+            if !user_write(a1, &data) {
+                return f.x[0] = EFAULT; // the buffer was unmapped while we slept (cannot happen yet)
+            }
             f.x[1] = match cap {
                 Some(c) => add_cap(c),
                 None => NONE,
             };
-            n as u64
+            data.len() as u64
         }
         SYS_SHM_CREATE => {
             if a0 == 0 || a0 > 16 {
@@ -205,7 +217,10 @@ fn dispatch(f: &mut Frame) {
         },
         SYS_SPAWN => {
             // a0/a1 = program name, a2 = capability to give the child as handle 0 (or -1), a3 = rights mask
-            let Some(raw) = user_read(a0, a1.min(64)) else {
+            if a1 > 64 {
+                return f.x[0] = EINVAL;
+            }
+            let Some(raw) = user_read(a0, a1) else {
                 return f.x[0] = EFAULT;
             };
             let Ok(name) = core::str::from_utf8(&raw) else {
@@ -226,6 +241,7 @@ fn dispatch(f: &mut Frame) {
             match crate::proc::spawn_elf(name, image, boot) {
                 Ok(id) => 500 + id as u64,
                 Err(crate::proc::SpawnError::NoMemory | crate::proc::SpawnError::Map(_)) => ENOMEM,
+                Err(crate::proc::SpawnError::TooManyProcesses) => EAGAIN,
                 Err(_) => EINVAL,
             }
         }
@@ -244,6 +260,10 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
     let ec = esr >> 26;
     if ec == 0x15 {
         dispatch(f);
+        // a process killed while it waited exits here, with its kernel stack fully unwound
+        if sched::killed_user() {
+            sched::exit_current();
+        }
         return;
     }
     let far: u64;

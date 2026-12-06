@@ -8,7 +8,7 @@ use userland::*;
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start() -> ! {
-    let mut buf = [0u8; 64];
+    let mut buf = [0u8; 256];
     let (n, reply) = recv(0, &mut buf);
     if n != 5 || &buf[..5] != b"hello" || reply < 0 {
         exit(10);

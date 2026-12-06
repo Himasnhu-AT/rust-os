@@ -23,6 +23,120 @@ Each milestone is a GitHub milestone; each task is an issue with acceptance crit
 
 Stretch: x86_64 port, USB, audio, package manager, WASM app sandbox, Raspberry Pi boot.
 
+## How to use the references
+
+- **OSTEP** (*Operating Systems: Three Easy Pieces*, Arpaci-Dusseau) is the design checklist for the kernel and servers. Chapter numbers below are the chapters to re-read before starting the milestone. A milestone is not closed until each edge case listed for it either has a test or an open issue saying why not.
+- **Linux From Scratch** (not OSTEP's log-structured file system, which is also abbreviated LFS) is used only for the userland layer: FHS directory layout, init and service ordering, `/etc/passwd` and `/etc/shadow` conventions, boot scripts. It is not a model for the kernel.
+- seL4/L4 papers inform the capability and IPC design (M5), since OSTEP does not cover microkernel IPC.
+
+Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tests or CI), **P** = planned, test not written yet. Nothing marked T is claimed without a test that fails when the behaviour breaks.
+
+## Milestone detail and edge-case register
+
+### M2 Memory (done) — OSTEP ch. 13-15, 17-20
+| Edge case | Status |
+|---|---|
+| Double free of a physical frame panics instead of corrupting the allocator | assert exists; no negative test yet (P) |
+| Write to a read-only kernel page faults cleanly (EC 0x25) | T (CI fault-test job) |
+| Writable+executable mappings are impossible (W^X, WXN) | T (ELF loader rejects W+X; kernel map built without it) |
+| Heap exhaustion, fragmentation under mixed sizes | P |
+| Guard pages under kernel and thread stacks (#4) | P |
+| Higher-half kernel mapping (#3) | P |
+| TLB: every address-space switch currently runs `tlbi vmalle1`; ASIDs would avoid the flush (ch. 19) | P |
+
+### M3 Traps & time (done) — OSTEP ch. 6 (limited direct execution), ch. 36
+| Edge case | Status |
+|---|---|
+| Timer interrupts arrive at 100 Hz and the CPU sleeps in `wfi` between them | T (timer self-test) |
+| Interrupt storm / lost EOI: handler acknowledges and ends every INTID it reads, spurious (1020+) ignored | P (no spurious-interrupt test) |
+| Exception from kernel mode reports ESR/ELR/FAR and a backtrace, then halts | T (fault-test) |
+| Hardware that never answers (GIC redistributor wake, timer frequency 0) stops boot with a message instead of continuing | P (code asserts; no test can inject the fault yet) |
+
+### M4 Processes & scheduling (done) — OSTEP ch. 4-9, 26, 28
+| Edge case | Status |
+|---|---|
+| User code reading or writing kernel memory is killed, not the kernel | T (badread, badwrite) |
+| Hostile syscall pointers (kernel addresses, wrapping lengths, unmapped, read-only target) are rejected | T (ptrcheck) |
+| ELF with overlapping segments, W+X segments, entry outside code, segment outside the user window is rejected | T (elf crate host tests) |
+| A process's frames and page tables are returned when it exits or faults | T (free-frame count compared before/after) |
+| A thread that never yields cannot starve others (preemption) | T (scheduler self-test) |
+| Starvation under a priority scheme; MLFQ priority boost (ch. 8) | P (scheduler is plain round-robin; policy work is a separate issue) |
+| Thread limit: spawn beyond `MAX_THREADS` fails with an error | P (limit exists, not exercised) |
+| The scheduler always has a runnable target (idle thread) | T (every blocking test depends on it) |
+| Kill of a user process while blocked in IPC | T (blocker-recv, blocker-send) |
+| Kill of a user process while running or ready (torn down at the next IRQ/syscall return) | P (code path exists, not exercised) |
+| Kernel threads cannot be killed (a preempted lock holder would deadlock the kernel) | T (kmain kill refused) |
+| Fork/exec-style process API (ch. 5): not planned; processes are spawned from a named program with an explicit capability set | n/a (design decision) |
+
+### M5 IPC & capabilities — OSTEP ch. 26, 28, 30-32 (concurrency), seL4/L4
+| Edge case | Status |
+|---|---|
+| No lost wake-up: waiters become Blocked while holding the endpoint lock and re-check their condition after every wake-up (ch. 30) | T (stress test: 4 senders, 200 messages, sum checked) |
+| Lock order endpoint -> scheduler is never reversed (ch. 32, deadlock) | T by construction; documented in `ipc.rs`; P for a lockdep-style debug check |
+| Rights only shrink: derived capability cannot gain rights; receive-only handle cannot send | T (echo-client) |
+| Bad or closed handle returns an error | T (echo-client) |
+| Capability table full: creating a handle fails cleanly; recv refuses to block when a transferred capability would be dropped | T (capfill) |
+| Receive buffer smaller than the maximum message is refused, never truncated | T (capfill, echo-client) |
+| Killing a process blocked in send or recv leaks no endpoint, no shared memory, no frames | T (live-object counters and frame count after kills) |
+| A killed sender's undelivered message is removed from the queue | T (blocker-send) |
+| Shared memory freed only when the last mapping and capability are gone; no double free | T (frame double-free assert + live counters) |
+| Capability revocation | P |
+| IPC timeouts | P |
+| Priority inversion through a server (ch. 32 / Mars Pathfinder): a low-priority client holding a server blocks a high-priority one | P (needs priorities first) |
+| Many-to-one fairness: one flooding sender must not starve the others (FIFO queue) | P |
+| init starts servers and restarts one that dies (#11) | P |
+
+### M6 Storage & filesystem — OSTEP ch. 36-44
+| Edge case | Status |
+|---|---|
+| Crash consistency: kill QEMU at random points during writes, remount, replay the journal, run an offline check; metadata must be consistent (ch. 42) | P |
+| Journal write ordering: data/metadata blocks reach the disk before the commit record; flush (virtio-blk FLUSH) between them | P |
+| Torn and misdirected writes, bit rot: per-block checksums that include the block's own address (ch. 44) | P |
+| Lost write detection (checksums on the parent pointer) | P |
+| Out of space and out of inodes return errors and leave the filesystem consistent | P |
+| Unlink of an open file: data lives until the last close; link counts correct (ch. 39-40) | P (in-memory VFS has link/unlink; open-file semantics not modelled) |
+| `rename` is atomic: after a crash the old or the new name exists, never neither | P |
+| Directory cycles and `..` handling; path longer than limit; names with `/` or NUL | partial (VFS path normalisation T; limits P) |
+| Fuzzing the on-disk parser (`forbid(unsafe_code)`, cargo-fuzz) (#5) | P |
+
+### M7 Shell & core utilities — POSIX utility behaviour, LFS for layout
+| Edge case | Status |
+|---|---|
+| Pipelines, redirects, globbing, quoting, `$(( ))` | T (fsh tests) |
+| Invalid numeric option values are errors, not silent defaults | T for `head`, `tail`, `grep -A/-B/-C`, `find`, `mkdir -m`, `tree -L`, `fold`, `expand`; P for `awk` NR tests, `sed` ranges, `xxd -l`, `history`, `expr`, `printf` |
+| Filesystem layout follows FHS (`/bin /etc /home /tmp /var /dev /proc`) per Linux From Scratch ch. 7-8 | P |
+| Utilities run as userland programs, not inside the kernel (#14, #18) | P |
+
+### M8 Users & login — LFS userland conventions, OSTEP ch. 53 (security intro) as background
+| Edge case | Status |
+|---|---|
+| `/etc/passwd` and `/etc/shadow` format and permissions (shadow readable only by authd) | P |
+| Password hashing is Argon2id with per-user salt; comparison is constant-time | P |
+| Failed-login rate limiting; no user-enumeration timing difference | P |
+| Permission checks on every file operation (owner/group/other, execute on directories) | P |
+| setuid-style privilege change is not provided; services get capabilities instead | n/a (design decision) |
+
+### M9-M11 Graphics, GUI, apps
+| Edge case | Status |
+|---|---|
+| Display follows host window size; scale chosen by size | manual only (P) |
+| Clients cannot draw outside their window or read other windows' buffers (shared memory with read-only mappings for the compositor) | P |
+| Frozen client does not freeze the compositor (IPC timeouts) | P |
+| Input focus: keystrokes go only to the focused window | P |
+
+### M12 Networking
+| Edge case | Status |
+|---|---|
+| Malformed, truncated and oversized packets are dropped without panic (fuzzed) | P |
+| Socket buffers bounded; a flooding peer cannot exhaust kernel memory | P |
+
+### M13 Hardening & release — OSTEP ch. 26-32 on SMP
+| Edge case | Status |
+|---|---|
+| SMP: every lock-order and IRQ-masking assumption in `sched.rs` and `ipc.rs` (currently "syscalls run with interrupts masked, one CPU") is revisited; those comments name #28 | P |
+| Data-race checking of host crates under Miri | P |
+| ASLR, PAC/BTI | P |
+
 ## Security principles
 - `unsafe` only in small documented modules; `unsafe_op_in_unsafe_fn` denied; SAFETY comments required (clippy `undocumented_unsafe_blocks`).
 - W^X, per-process address spaces, guard pages, capability handles (no ambient authority), validated user pointers.
@@ -33,6 +147,5 @@ See DEPENDENCIES.md. Pure-Rust, `no_std`, minimal. No `-sys` crates, no libc, no
 
 ## Status notes
 
-- M5 (#12): capability tables, synchronous rendezvous IPC, capability transfer and shared memory are implemented and boot-tested (init spawns an echo server and client). Failure paths are explicit: no silent fallbacks for DTB, GIC, timer or spawn errors.
 Completed tasks (closed via PR): #6 frame allocator, #9 exception vectors + fault reporting, #10 GICv3 + timer tick, #19 virtio-input, #20 virtio-gpu.
 Partly done (kept open): #3 (identity map with W^X; higher-half still to do), #4 (heap done; guard pages still to do), #14/#18 (shell and utils run in-kernel as the `fsh` crate; userspace port comes with M4/M5), #21 (canvas + font live in the kernel; to be split into a crate).

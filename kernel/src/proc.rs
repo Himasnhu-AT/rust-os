@@ -119,6 +119,7 @@ pub enum SpawnError {
     Elf(elf::Error),
     Map(crate::mm::uspace::MapError),
     NoMemory,
+    TooManyProcesses,
 }
 
 impl core::fmt::Display for SpawnError {
@@ -128,6 +129,7 @@ impl core::fmt::Display for SpawnError {
             SpawnError::Elf(e) => write!(f, "invalid ELF: {e:?}"),
             SpawnError::Map(e) => write!(f, "cannot map memory: {e:?}"),
             SpawnError::NoMemory => write!(f, "out of memory"),
+            SpawnError::TooManyProcesses => write!(f, "too many processes"),
         }
     }
 }
@@ -146,7 +148,7 @@ pub fn spawn_code(name: &str, code: &[u8]) -> Result<u32, SpawnError> {
             &[],
         )
         .map_err(SpawnError::Map)?;
-    Ok(sched::spawn_user(name, space, USER_BASE, STACK_TOP, None))
+    sched::spawn_user(name, space, USER_BASE, STACK_TOP, None).ok_or(SpawnError::TooManyProcesses)
 }
 
 /// Cleans the data cache and invalidates the instruction cache over freshly written code.
@@ -194,13 +196,8 @@ pub fn spawn_elf(
     space
         .map_new(stack_bottom, STACK_PAGES * 4096, Perm::ReadWrite, &[])
         .map_err(SpawnError::Map)?;
-    Ok(sched::spawn_user(
-        name,
-        space,
-        elf.entry as usize,
-        STACK_TOP,
-        boot_cap,
-    ))
+    sched::spawn_user(name, space, elf.entry as usize, STACK_TOP, boot_cap)
+        .ok_or(SpawnError::TooManyProcesses)
 }
 
 /// ELF programs built from userland/ and embedded in the kernel image.
@@ -216,6 +213,26 @@ pub static PROGRAMS: &[(&str, &[u8])] = &[
     (
         "init",
         include_bytes!(concat!(env!("OUT_DIR"), "/init.elf")),
+    ),
+    (
+        "stress",
+        include_bytes!(concat!(env!("OUT_DIR"), "/stress.elf")),
+    ),
+    (
+        "stress-worker",
+        include_bytes!(concat!(env!("OUT_DIR"), "/stress-worker.elf")),
+    ),
+    (
+        "blocker-recv",
+        include_bytes!(concat!(env!("OUT_DIR"), "/blocker-recv.elf")),
+    ),
+    (
+        "blocker-send",
+        include_bytes!(concat!(env!("OUT_DIR"), "/blocker-send.elf")),
+    ),
+    (
+        "capfill",
+        include_bytes!(concat!(env!("OUT_DIR"), "/capfill.elf")),
     ),
     (
         "echo-server",

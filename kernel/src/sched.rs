@@ -76,6 +76,9 @@ pub struct Thread {
     pub user_sp: usize,
     pub kstack_top: usize,
     pub caps: CapTable,
+    /// Set by kill(): a user thread exits at its next kernel exit boundary (syscall return or IRQ
+    /// return), after its kernel stack has unwound so every Arc and lock it held was released.
+    pub killed: bool,
     pub mailbox: Option<(Vec<u8>, Option<Cap>)>,
 }
 
@@ -86,6 +89,8 @@ struct Sched {
     current: usize,
     next_id: u32,
     ready: bool,
+    /// Id of the idle thread: runs only when nothing else is Ready, so schedule() always has a target.
+    idle: u32,
 }
 
 static SCHED: Mutex<Sched> = Mutex::new(Sched {
@@ -93,7 +98,17 @@ static SCHED: Mutex<Sched> = Mutex::new(Sched {
     current: 0,
     next_id: 1,
     ready: false,
+    idle: 0,
 });
+
+/// Upper bound on live threads so a spawn loop cannot exhaust kernel memory.
+pub const MAX_THREADS: usize = 128;
+
+extern "C" fn idle_main(_: usize) {
+    loop {
+        crate::irq::wait();
+    }
+}
 
 /// Masks IRQs and returns the previous DAIF value.
 pub fn irq_save() -> u64 {
@@ -135,14 +150,18 @@ pub fn init() {
             user_sp: 0,
             kstack_top: 0,
             caps: CapTable::default(),
+            killed: false,
             mailbox: None,
         }));
         s.ready = true;
     });
+    let idle = spawn("idle", idle_main, 0).expect("spawn idle");
+    without_irq(|| SCHED.lock().idle = idle);
 }
 
 /// Creates a kernel thread running entry(arg). Returns its id.
-pub fn spawn(name: &str, entry: extern "C" fn(usize), arg: usize) -> u32 {
+/// Fails when MAX_THREADS threads exist.
+pub fn spawn(name: &str, entry: extern "C" fn(usize), arg: usize) -> Option<u32> {
     spawn_inner(name, entry, arg, None, 0, 0, None)
 }
 
@@ -153,7 +172,7 @@ pub fn spawn_user(
     entry: usize,
     user_sp: usize,
     boot_cap: Option<Cap>,
-) -> u32 {
+) -> Option<u32> {
     spawn_inner(
         name,
         crate::proc::user_main,
@@ -173,7 +192,7 @@ fn spawn_inner(
     user_entry: usize,
     user_sp: usize,
     boot_cap: Option<Cap>,
-) -> u32 {
+) -> Option<u32> {
     let mut stack: Box<[u128]> = alloc::vec![0u128; STACK_BYTES / 16].into_boxed_slice();
     let top = stack.as_mut_ptr() as usize + STACK_BYTES;
     let sp = top - 96;
@@ -188,6 +207,9 @@ fn spawn_inner(
     }
     without_irq(|| {
         let mut s = SCHED.lock();
+        if s.threads.len() >= MAX_THREADS {
+            return None; // stack, address space and capabilities drop here
+        }
         let id = s.next_id;
         s.next_id += 1;
         s.threads.push(Box::new(Thread {
@@ -213,9 +235,10 @@ fn spawn_inner(
                     t
                 })
                 .unwrap_or_default(),
+            killed: false,
             mailbox: None,
         }));
-        id
+        Some(id)
     })
 }
 
@@ -246,13 +269,22 @@ fn schedule() {
         }
         let n = s.threads.len();
         let cur = s.current;
-        let Some(next) = (1..=n)
+        let idle = s.idle;
+        // round-robin over real threads; the idle thread is the last resort
+        let next = (1..=n)
             .map(|k| (cur + k) % n)
-            .find(|&i| s.threads[i].state == State::Ready)
-        else {
-            return; // only the current thread can run
-        };
+            .find(|&i| s.threads[i].state == State::Ready && s.threads[i].id != idle)
+            .or_else(|| (s.threads[cur].state == State::Running).then_some(cur))
+            .or_else(|| {
+                s.threads
+                    .iter()
+                    .position(|t| t.id == idle && t.state == State::Ready)
+            });
+        // Every non-idle thread may be blocked, but the idle thread is always Ready or Running, so a
+        // target exists; if not, the invariant is broken and continuing would run a blocked thread.
+        let next = next.expect("scheduler: no runnable thread (idle thread missing)");
         if next == cur {
+            s.threads[cur].state = State::Running;
             return;
         }
         if s.threads[cur].state == State::Running {
@@ -287,6 +319,20 @@ pub fn tick() {
         }
     }
     schedule();
+    // A killed user thread is only ever preempted at EL0 (syscalls run with IRQs masked), so this
+    // IRQ frame holds no locks or Arcs and the thread can be torn down here.
+    if killed_user() {
+        exit_current();
+    }
+}
+
+/// True if the current thread is a user process that has been killed.
+pub fn killed_user() -> bool {
+    without_irq(|| {
+        let s = SCHED.lock();
+        let t = &s.threads[s.current];
+        t.killed && t.space.is_some()
+    })
 }
 
 /// Gives up the rest of the time slice.
@@ -333,14 +379,20 @@ pub fn snapshot() -> Vec<(u32, String, State, u64)> {
     })
 }
 
-/// Marks a thread dead (kill). Thread 0 cannot be killed.
+/// Asks a user process to die. It exits itself at its next kernel exit boundary, after unwinding,
+/// so nothing it holds (endpoint locks, capability Arcs) is leaked. Kernel threads cannot be killed:
+/// they may be preempted holding a non-IRQ lock, which would then never be released.
 pub fn kill(id: u32) -> bool {
     without_irq(|| {
         let mut s = SCHED.lock();
         let cur = s.current;
         match s.threads.iter().position(|t| t.id == id) {
-            Some(i) if id != 0 && i != cur => {
-                s.threads[i].state = State::Dead;
+            Some(i) if i != cur && s.threads[i].space.is_some() && !s.threads[i].killed => {
+                let t = &mut s.threads[i];
+                t.killed = true;
+                if matches!(t.state, State::Blocked | State::Sleeping(_)) {
+                    t.state = State::Ready;
+                }
                 true
             }
             _ => false,
@@ -362,16 +414,23 @@ pub fn exit_current() -> ! {
     thread_exit()
 }
 
-/// Blocks the calling thread until another thread wakes or delivers to it.
-pub fn block() {
-    let d = irq_save();
-    {
+/// Marks the calling thread Blocked. Call while holding the lock of the object it waits on (lock
+/// order is always object lock, then SCHED), so a wake cannot slip in before the state change.
+pub fn set_blocked() {
+    without_irq(|| {
         let mut s = SCHED.lock();
         let c = s.current;
         s.threads[c].state = State::Blocked;
-    }
+    })
+}
+
+/// Gives up the CPU after set_blocked(). Returns when woken, killed, or spuriously: callers must
+/// re-check their condition in a loop.
+pub fn block() {
+    let d = irq_save();
     schedule();
     irq_restore(d);
+    debug_assert!(with_current(|t| t.state == State::Running));
 }
 
 /// Makes a blocked thread runnable (no effect if it is not blocked).

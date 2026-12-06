@@ -73,10 +73,7 @@ impl Host for KernelHost {
             .map_err(|e| alloc::format!("{e}"))
     }
     fn sleep_ms(&mut self, ms: u64) {
-        let end = crate::desktop::uptime_ms() + ms;
-        while crate::desktop::uptime_ms() < end {
-            core::hint::spin_loop();
-        }
+        crate::sched::sleep_ms(ms);
     }
 }
 
