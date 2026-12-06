@@ -92,6 +92,8 @@ pub struct Vfs {
     pub now: u64,
     pub capacity: usize,
     used: usize,
+    /// Open-handle counts: a pinned node survives losing its last name (POSIX unlink-while-open).
+    pins: BTreeMap<Ino, u32>,
 }
 
 impl Default for Vfs {
@@ -152,6 +154,7 @@ impl Vfs {
             now: 0,
             capacity: DEFAULT_CAPACITY,
             used: 0,
+            pins: BTreeMap::new(),
         }
     }
 
@@ -360,10 +363,11 @@ impl Vfs {
     }
 
     fn reserve(&mut self, extra: usize) -> Res<()> {
-        if self.used + extra > self.capacity {
-            return Err(Errno::NoSpace);
+        // checked: a huge length request must be NoSpace, not an overflow
+        match self.used.checked_add(extra) {
+            Some(total) if total <= self.capacity => self.used = total,
+            _ => return Err(Errno::NoSpace),
         }
-        self.used += extra;
         Ok(())
     }
     fn release(&mut self, n: usize) {
@@ -515,19 +519,114 @@ impl Vfs {
     }
 
     fn drop_node(&mut self, ino: Ino) {
+        let pinned = self.pins.contains_key(&ino);
         if let Ok(n) = self.node_mut(ino) {
             n.nlink = n.nlink.saturating_sub(1);
-            if n.nlink == 0 || matches!(n.kind, Kind::Dir { .. }) {
-                let size = match &n.kind {
-                    Kind::File(d) => d.len(),
-                    Kind::Symlink(t) => t.len(),
-                    _ => 0,
-                };
-                self.nodes[ino] = None;
-                self.free.push(ino);
-                self.release(size);
+            let is_dir = matches!(n.kind, Kind::Dir { .. });
+            if is_dir || (n.nlink == 0 && !pinned) {
+                self.free_node(ino);
             }
         }
+    }
+
+    fn free_node(&mut self, ino: Ino) {
+        let Some(n) = self.nodes.get_mut(ino).and_then(|n| n.take()) else {
+            return;
+        };
+        let size = match &n.kind {
+            Kind::File(d) => d.len(),
+            Kind::Symlink(t) => t.len(),
+            _ => 0,
+        };
+        self.free.push(ino);
+        self.release(size);
+    }
+
+    /// Marks an inode as open: it is not freed while pinned, even after its last name is removed.
+    pub fn pin(&mut self, ino: Ino) -> Res<()> {
+        self.node(ino)?;
+        *self.pins.entry(ino).or_insert(0) += 1;
+        Ok(())
+    }
+
+    /// Drops one open reference; an unlinked file is freed with the last one.
+    pub fn unpin(&mut self, ino: Ino) {
+        let Some(c) = self.pins.get_mut(&ino) else {
+            return;
+        };
+        *c -= 1;
+        if *c == 0 {
+            self.pins.remove(&ino);
+            if self
+                .nodes
+                .get(ino)
+                .and_then(|n| n.as_ref())
+                .is_some_and(|n| n.nlink == 0)
+            {
+                self.free_node(ino);
+            }
+        }
+    }
+
+    /// Sets the length of an open file (zero-filling when it grows); capacity is checked first.
+    pub fn set_len(&mut self, ino: Ino, len: usize) -> Res<()> {
+        let old = match &self.node(ino)?.kind {
+            Kind::File(d) => d.len(),
+            Kind::Dir { .. } => return Err(Errno::IsDir),
+            Kind::Symlink(_) => return Err(Errno::Inval),
+        };
+        if len > old {
+            self.reserve(len - old)?;
+        } else {
+            self.release(old - len);
+        }
+        let now = self.now;
+        let n = self.node_mut(ino)?;
+        if let Kind::File(d) = &mut n.kind {
+            d.resize(len, 0);
+        }
+        n.mtime = now;
+        Ok(())
+    }
+
+    /// Reads up to buf.len() bytes of a file starting at off; returns the count (0 at or past EOF).
+    pub fn read_at(&self, ino: Ino, off: usize, buf: &mut [u8]) -> Res<usize> {
+        match &self.node(ino)?.kind {
+            Kind::File(d) => {
+                let Some(rest) = d.get(off..) else {
+                    return Ok(0);
+                };
+                let n = rest.len().min(buf.len());
+                buf[..n].copy_from_slice(&rest[..n]);
+                Ok(n)
+            }
+            Kind::Dir { .. } => Err(Errno::IsDir),
+            Kind::Symlink(_) => Err(Errno::Inval),
+        }
+    }
+
+    /// Writes data at off, zero-filling any gap and growing the file; fails without changing the file
+    /// if the capacity would be exceeded or the end offset overflows.
+    pub fn write_at(&mut self, ino: Ino, off: usize, data: &[u8]) -> Res<usize> {
+        let end = off.checked_add(data.len()).ok_or(Errno::NoSpace)?;
+        let old = match &self.node(ino)?.kind {
+            Kind::File(d) => d.len(),
+            Kind::Dir { .. } => return Err(Errno::IsDir),
+            Kind::Symlink(_) => return Err(Errno::Inval),
+        };
+        if end > old {
+            self.reserve(end - old)?;
+        }
+        let now = self.now;
+        let n = self.node_mut(ino)?;
+        if let Kind::File(d) = &mut n.kind {
+            if end > d.len() {
+                d.resize(end, 0);
+            }
+            d[off..end].copy_from_slice(data);
+        }
+        n.mtime = now;
+        Ok(data.len())
     }
 
     pub fn unlink(&mut self, cwd: &str, path: &str) -> Res<()> {

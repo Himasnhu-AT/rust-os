@@ -1,6 +1,8 @@
 //! Tiny user-space runtime for Ferrite: raw syscalls and a panic handler.
 #![no_std]
 
+pub mod fs;
+
 use core::arch::asm;
 
 pub const SYS_WRITE: u64 = 1;
@@ -110,7 +112,19 @@ pub fn recv(ep: u64, buf: &mut [u8]) -> (i64, i64) {
 }
 
 pub fn recv_timeout(ep: u64, buf: &mut [u8], timeout_ms: u64) -> (i64, i64) {
-    syscall5(SYS_RECV, [ep, buf.as_mut_ptr() as u64, buf.len() as u64, timeout_ms, 0])
+    let (n, h, _) = recv_full(ep, buf, timeout_ms);
+    (n, h)
+}
+
+/// Like recv_timeout, but also returns the badge of the capability the sender used (0 = unbadged).
+pub fn recv_full(ep: u64, buf: &mut [u8], timeout_ms: u64) -> (i64, i64, u64) {
+    let (r0, r1, r2): (u64, u64, u64);
+    // SAFETY: as in syscall(); the kernel validates the buffer and all other arguments.
+    unsafe {
+        asm!("svc #0", in("x8") SYS_RECV, inlateout("x0") ep => r0, inlateout("x1") buf.as_mut_ptr() as u64 => r1,
+             inlateout("x2") buf.len() as u64 => r2, in("x3") timeout_ms, options(nostack));
+    }
+    (r0 as i64, r1 as i64, r2)
 }
 
 /// Waits for any child to exit: returns (pid or negative error, exit status). ECHILD means no
@@ -140,6 +154,10 @@ pub fn signal_ready() {
     send(0, &pid, NO_CAP);
 }
 
+pub fn cap_close(h: u64) -> i64 {
+    syscall(SYS_CAP_CLOSE, h, 0, 0)
+}
+
 pub fn shm_create(pages: u64) -> i64 {
     syscall(SYS_SHM_CREATE, pages, 0, 0)
 }
@@ -149,7 +167,13 @@ pub fn shm_map(h: u64, va: u64) -> i64 {
 }
 
 pub fn cap_derive(h: u64, mask: u64) -> i64 {
-    syscall(SYS_CAP_DERIVE, h, mask, 0)
+    syscall(SYS_CAP_DERIVE, h, mask, NO_CAP)
+}
+
+/// Derives a capability with a badge (once only): receivers see the badge of the capability a
+/// message came through.
+pub fn cap_derive_badged(h: u64, mask: u64, badge: u64) -> i64 {
+    syscall(SYS_CAP_DERIVE, h, mask, badge)
 }
 
 /// Starts a program from the kernel's built-in set, giving it capability 'cap' (rights masked) as handle 0.

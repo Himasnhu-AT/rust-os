@@ -278,17 +278,17 @@ fn wait_gone(id: u32) {
 fn ipc_selftest() {
     use core::sync::atomic::Ordering::Relaxed;
     let ok0 = syscall::EXITS_OK.load(Relaxed);
-    for p in ["capfill", "stress", "timeouts"] {
+    for p in ["capfill", "stress", "timeouts", "vfs-demo"] {
         proc::spawn_demo(p).unwrap_or_else(|e| panic!("spawn {p}: {e}"));
     }
     let t0 = desktop::uptime_ms();
-    // capfill (1) + timeouts (1) + stress parent (1) + 4 workers
-    while desktop::uptime_ms() < t0 + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + 7 {
+    // capfill (1) + timeouts (1) + stress parent (1) + 4 workers + vfs-demo (1) + 2 vfs clients
+    while desktop::uptime_ms() < t0 + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + 10 {
         irq::wait();
     }
     assert_eq!(
         syscall::EXITS_OK.load(Relaxed),
-        ok0 + 7,
+        ok0 + 10,
         "capfill/stress did not all succeed"
     );
     // kill a receiver and a sender (carrying a shared-memory capability) while they are blocked

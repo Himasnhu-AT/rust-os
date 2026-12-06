@@ -24,6 +24,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fsproto"
+version = "0.1.0"
+
+[[package]]
+name = "fsserver"
+version = "0.1.0"
+dependencies = [
+ "fsproto",
+ "vfs",
+]
+
+[[package]]
 name = "gfx"
 version = "0.1.0"
 dependencies = [
