@@ -353,6 +353,7 @@ pub struct Pointer {
 }
 
 static POINTER: &[u8] = include_bytes!("../fonts/pointer.fgp");
+static POINTER_2X: &[u8] = include_bytes!("../fonts/pointer-2x.fgp");
 
 impl Pointer {
     /// Parses a pointer blob; `None` if it is malformed.
@@ -377,6 +378,20 @@ impl Pointer {
     /// The built-in pointer; panics if the embedded blob is corrupt (checked by the host tests).
     pub fn builtin() -> Pointer {
         Pointer::parse(POINTER).expect("built-in pointer image is malformed")
+    }
+
+    /// The pointer baked at twice the size, for 2x screens.
+    pub fn builtin_2x() -> Pointer {
+        Pointer::parse(POINTER_2X).expect("built-in 2x pointer image is malformed")
+    }
+
+    /// The pointer for an integer UI scale: 1 or 2, otherwise `None`.
+    pub fn for_scale(scale: i32) -> Option<Pointer> {
+        match scale {
+            1 => Some(Pointer::builtin()),
+            2 => Some(Pointer::builtin_2x()),
+            _ => None,
+        }
     }
 
     /// The rectangle (x, y, w, h) the pointer covers when its tip is at (tx, ty).

@@ -31,6 +31,8 @@ pub const TEXT_FAINT: u32 = rgb(128, 135, 154);
 pub const ACCENT: u32 = rgb(104, 146, 255);
 pub const ACCENT_DEEP: u32 = rgb(64, 96, 220);
 pub const GOOD: u32 = rgb(72, 200, 140);
+pub const WARN: u32 = rgb(255, 189, 46);
+pub const ERROR: u32 = rgb(246, 138, 138);
 
 pub const BODY: u32 = rgb(31, 34, 44);
 pub const BODY_DIM: u32 = rgb(26, 28, 37);
