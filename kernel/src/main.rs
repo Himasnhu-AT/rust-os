@@ -189,19 +189,19 @@ fn sched_selftest() {
 fn user_selftest() {
     use core::sync::atomic::Ordering::Relaxed;
     let frames = mm::frame::free_count();
-    for p in ["hello", "badread", "badwrite"] {
+    for p in ["asm-hello", "badread", "badwrite", "hello", "ptrcheck"] {
         proc::spawn_demo(p).expect("spawn user process");
     }
     let t0 = desktop::uptime_ms();
     while desktop::uptime_ms() < t0 + 3000
-        && (syscall::EXITS_OK.load(Relaxed) < 1 || syscall::USER_FAULTS.load(Relaxed) < 2)
+        && (syscall::EXITS_OK.load(Relaxed) < 3 || syscall::USER_FAULTS.load(Relaxed) < 2)
     {
         irq::wait();
     }
     assert_eq!(
         syscall::EXITS_OK.load(Relaxed),
-        1,
-        "hello did not exit cleanly"
+        3,
+        "a user program did not exit cleanly"
     );
     assert_eq!(
         syscall::USER_FAULTS.load(Relaxed),

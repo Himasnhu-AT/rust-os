@@ -1,0 +1,17 @@
+[package]
+name = "userland"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+# Standalone workspace: built for aarch64-unknown-none by kernel/build.rs and embedded in the kernel image.
+[workspace]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+lto = true
+codegen-units = 1

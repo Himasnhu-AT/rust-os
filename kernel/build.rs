@@ -1,0 +1,50 @@
+use std::{env, fs, path::PathBuf, process::Command};
+
+fn main() {
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    println!(
+        "cargo:rustc-link-arg-bins=-T{}",
+        manifest.join("linker.ld").display()
+    );
+    println!("cargo:rustc-link-arg-bins=--oformat=binary");
+    println!("cargo:rerun-if-changed=linker.ld");
+    println!("cargo:rerun-if-changed=../userland/src");
+    println!("cargo:rerun-if-changed=../userland/user.ld");
+    println!("cargo:rerun-if-changed=../userland/Cargo.toml");
+
+    // Build the user programs (separate workspace, own target dir) and expose them as OUT_DIR/<name>.elf.
+    let user = manifest.join("../userland");
+    let target_dir = out.join("user-target");
+    let mut cmd = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    cmd.current_dir(&user)
+        .args([
+            "build",
+            "--release",
+            "--bins",
+            "--target",
+            "aarch64-unknown-none-softfloat",
+            "--target-dir",
+        ])
+        .arg(&target_dir);
+    for v in [
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "RUSTC_WRAPPER",
+        "CARGO_TARGET_DIR",
+        "CARGO_BUILD_TARGET",
+        "CARGO_MAKEFLAGS",
+        "MAKEFLAGS",
+        "MFLAGS",
+    ] {
+        cmd.env_remove(v);
+    }
+    let st = cmd.status().expect("failed to run cargo for userland");
+    assert!(st.success(), "building userland failed");
+    let rel = target_dir.join("aarch64-unknown-none-softfloat/release");
+    for name in ["hello", "ptrcheck"] {
+        fs::copy(rel.join(name), out.join(format!("{name}.elf")))
+            .unwrap_or_else(|e| panic!("copy {name}: {e}"));
+    }
+}
