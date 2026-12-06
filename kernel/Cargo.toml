@@ -16,7 +16,7 @@ fault-test = []
 [dependencies]
 spin = { version = "0.10", default-features = false, features = ["mutex", "spin_mutex"] }
 linked_list_allocator = { version = "0.10", default-features = false, features = ["use_spin"] }
-font8x8 = { version = "0.3", default-features = false }
+gfx = { path = "../libs/gfx", version = "0.1.0" }
 fsh = { path = "../libs/fsh", version = "0.1.0" }
 fdt = { path = "../libs/fdt", version = "0.1.0" }
 elf = { path = "../libs/elf", version = "0.1.0" }

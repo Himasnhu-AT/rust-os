@@ -24,13 +24,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "gfx"
+version = "0.1.0"
+dependencies = [
+ "font8x8",
+]
+
+[[package]]
 name = "kernel"
 version = "0.0.3"
 dependencies = [
  "elf",
  "fdt",
- "font8x8",
  "fsh",
+ "gfx",
  "linked_list_allocator",
  "spin",
 ]

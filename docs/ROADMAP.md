@@ -126,6 +126,8 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 | Edge case | Status |
 |---|---|
 | Display follows host window size; scale chosen by size | manual only (P) |
+| Drawing with zero-size, negative-size, huge or fully off-canvas rects/text/cursor never panics and never writes outside the pixel buffer; clipping correct at all four edges and corners | T (`libs/gfx/tests/draw.rs`) |
+| Alpha blend is exact at 0/255, monotone, and alpha > 255 is opaque (no overflow); invalid canvas geometry (negative size, short buffer, small stride) is a `BufferError` | T (`libs/gfx/tests/draw.rs`) |
 | Clients cannot draw outside their window or read other windows' buffers (shared memory with read-only mappings for the compositor) | P |
 | Frozen client does not freeze the compositor (IPC timeouts) | P |
 | Input focus: keystrokes go only to the focused window | P |
@@ -154,4 +156,4 @@ See DEPENDENCIES.md. Pure-Rust, `no_std`, minimal. No `-sys` crates, no libc, no
 ## Status notes
 
 Completed tasks (closed via PR): #6 frame allocator, #9 exception vectors + fault reporting, #10 GICv3 + timer tick, #19 virtio-input, #20 virtio-gpu.
-Partly done (kept open): #3 (identity map with W^X; higher-half still to do), #4 (heap done; guard pages still to do), #14/#18 (shell and utils run in-kernel as the `fsh` crate; userspace port comes with M4/M5), #21 (canvas + font live in the kernel; to be split into a crate).
+Partly done (kept open): #3 (identity map with W^X; higher-half still to do), #4 (heap done; guard pages still to do), #14/#18 (shell and utils run in-kernel as the `fsh` crate; userspace port comes with M4/M5), #21 (done: canvas + font are the host-tested `gfx` crate).
