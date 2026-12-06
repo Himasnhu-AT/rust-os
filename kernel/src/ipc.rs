@@ -19,6 +19,8 @@ pub const R_RECV: u8 = 2;
 pub const R_GRANT: u8 = 4;
 pub const R_MAP: u8 = 8;
 pub const R_WRITE: u8 = 16;
+/// Socket capability: connect, bind and listen (a socket handed on without it can only move data).
+pub const R_CONNECT: u8 = 32;
 
 pub const MAX_MSG: usize = 256;
 const MAX_CAPS: usize = 64;
@@ -63,6 +65,8 @@ impl Drop for Endpoint {
 pub enum Obj {
     Endpoint(Arc<Mutex<Endpoint>>),
     Shm(Arc<Shm>),
+    /// A TCP socket: dropping the last reference schedules its close (see netdev).
+    Socket(Arc<crate::netdev::SockHandle>),
 }
 
 #[derive(Clone)]

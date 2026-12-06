@@ -8,7 +8,10 @@ use crate::desktop::uptime_ms;
 use crate::sched;
 use crate::virtio_net::{InitError, Nic, NicError};
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use core::fmt;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use net::tcp::{self, MAX_SOCKETS, SockId, State};
 use net::{Error, Ipv4, Stack, eth, stack::PingOk};
 use spin::Mutex;
 
@@ -20,6 +23,22 @@ pub const EINVAL: i64 = -22;
 pub const EIO: i64 = -5;
 pub const ETIMEDOUT: i64 = -110;
 pub const EINTR: i64 = -4;
+pub const ENOENT: i64 = -2;
+pub const EBADF: i64 = -9;
+pub const EAGAIN: i64 = -11;
+pub const EPIPE: i64 = -32;
+pub const EBADFD: i64 = -77;
+pub const EADDRINUSE: i64 = -98;
+pub const ENOTSUP: i64 = -95;
+pub const ECONNRESET: i64 = -104;
+pub const ENOBUFS: i64 = -105;
+pub const ENOTCONN: i64 = -107;
+pub const ECONNREFUSED: i64 = -111;
+
+/// Per-socket buffer size (the advertised receive window and the send queue).
+const SOCK_BUF: usize = 16 * 1024;
+/// Hardware address used when there is no NIC: locally administered, never put on a wire.
+const NO_NIC_MAC: net::Mac = [0x02, 0, 0, 0, 0, 1];
 /// Size of the buffer SYS_NET_INFO fills: ip, mask, gateway, dns (4 bytes each), mac (6), 2 zero.
 pub const INFO_LEN: usize = 24;
 
@@ -41,14 +60,54 @@ impl fmt::Display for Mac {
     }
 }
 
+/// A kernel socket as seen by capabilities: only its identity. Dropping the last reference (a
+/// capability closed, or its process gone for any reason) asks the network pump to close the
+/// socket; nothing here takes the network lock, because a drop can happen while the scheduler lock
+/// is held.
+pub struct SockHandle {
+    id: SockId,
+}
+
+static CLOSE_REQ: [AtomicU64; MAX_SOCKETS] = [const { AtomicU64::new(0) }; MAX_SOCKETS];
+static LIVE_SOCKETS: AtomicUsize = AtomicUsize::new(0);
+
+/// Socket capabilities alive right now (0 once every process that held one is gone).
+pub fn live_sockets() -> usize {
+    LIVE_SOCKETS.load(Ordering::Relaxed)
+}
+
+impl SockHandle {
+    fn new(id: SockId) -> Arc<SockHandle> {
+        LIVE_SOCKETS.fetch_add(1, Ordering::Relaxed);
+        Arc::new(SockHandle { id })
+    }
+}
+
+impl Drop for SockHandle {
+    fn drop(&mut self) {
+        // generation + 1, so that 0 means "no request"
+        CLOSE_REQ[usize::from(self.id.slot)].store(u64::from(self.id.gen_) + 1, Ordering::Release);
+        LIVE_SOCKETS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct Net {
-    nic: Nic,
+    nic: Option<Nic>,
     stack: Box<Stack>,
     rx: Box<[u8; eth::MAX_FRAME]>,
     ping_done: Option<(u16, Result<PingOk, Error>)>,
     dns_done: Option<Result<net::dns::Answer, Error>>,
     bad_rx: u32,
     tx_errors: u32,
+}
+
+/// Sends a frame, or drops it when there is no NIC (loopback traffic never reaches here).
+fn xmit(nic: &mut Option<Nic>, tx_errors: &mut u32, f: &[u8]) {
+    if let Some(nic) = nic
+        && nic.send(f).is_err()
+    {
+        *tx_errors += 1;
+    }
 }
 
 static NET: Mutex<Option<Net>> = Mutex::new(None);
@@ -61,13 +120,33 @@ fn with_net<R>(f: impl FnOnce(&mut Option<Net>) -> R) -> R {
 }
 
 impl Net {
+    /// Closes the sockets whose last capability went away since the last pump.
+    fn process_closes(&mut self, now: u64) {
+        for (slot, req) in CLOSE_REQ.iter().enumerate() {
+            let v = req.swap(0, Ordering::Acquire);
+            if v == 0 {
+                continue;
+            }
+            let id = SockId {
+                slot: slot as u8,
+                gen_: (v - 1) as u32,
+            };
+            if let Ok(t) = self.stack.tcp() {
+                // a stale identity (the engine already freed the slot) is the only expected error
+                let _ = t.close(id, now);
+            }
+        }
+    }
+
     /// Moves every pending received frame into the stack, runs its timers, sends what it produced
     /// and records the events.
     fn pump(&mut self) {
         let now = uptime_ms();
+        self.process_closes(now);
         // bounded per call so a flood cannot keep the lock for ever
         for _ in 0..64 {
-            match self.nic.recv_into(&mut self.rx) {
+            let Some(nic) = self.nic.as_mut() else { break };
+            match nic.recv_into(&mut self.rx) {
                 Ok(Some(n)) => {
                     let Net {
                         nic,
@@ -76,11 +155,7 @@ impl Net {
                         tx_errors,
                         ..
                     } = &mut *self;
-                    stack.rx(now, &rx[..n], &mut |f| {
-                        if nic.send(f).is_err() {
-                            *tx_errors += 1;
-                        }
-                    });
+                    stack.rx(now, &rx[..n], &mut |f| xmit(nic, tx_errors, f));
                 }
                 Ok(None) => break,
                 Err(NicError::BadFrame(_)) => self.bad_rx += 1,
@@ -93,11 +168,7 @@ impl Net {
             tx_errors,
             ..
         } = &mut *self;
-        stack.poll(now, &mut |f| {
-            if nic.send(f).is_err() {
-                *tx_errors += 1;
-            }
-        });
+        stack.poll(now, &mut |f| xmit(nic, tx_errors, f));
         while let Some(e) = self.stack.take_event() {
             match e {
                 net::Event::Lease(l) => crate::println!(
@@ -122,23 +193,56 @@ impl Net {
     }
 }
 
-/// Brings the NIC up and starts the stack (DHCP begins on the first pump).
-pub fn init() -> Result<(), InitError> {
-    let nic = Nic::init()?;
-    let mac = nic.mac();
+fn leak(n: usize) -> &'static mut [u8] {
+    Box::leak(alloc::vec![0u8; n].into_boxed_slice())
+}
+
+/// Builds the stack around an optional NIC. Without a NIC only loopback works (interface queries
+/// say ENODEV). TCP is switched on only with a seed from a real entropy source (virtio-rng);
+/// without one it stays off and says so, and every socket call then fails with an explicit error.
+fn start(nic: Option<Nic>) {
+    let mac = nic.as_ref().map_or(NO_NIC_MAC, Nic::mac);
     let seed = (uptime_ms() as u32) ^ u32::from_le_bytes([mac[2], mac[3], mac[4], mac[5]]);
+    let mut stack = Box::new(Stack::new(mac, seed));
+    match crate::virtio_rng::seed() {
+        Ok(mut s) => {
+            let storage = tcp::Storage {
+                rx: core::array::from_fn(|_| leak(SOCK_BUF)),
+                tx: core::array::from_fn(|_| leak(SOCK_BUF)),
+                lo: leak(tcp::LO_STORAGE),
+            };
+            // 2 s segment lifetime: a closed connection frees its slot after 4 s (the table is 8)
+            let cfg = tcp::Config {
+                msl_ms: 2000,
+                ..tcp::Config::default()
+            };
+            match stack.enable_tcp(cfg, storage, s) {
+                Ok(()) => crate::println!(
+                    "net: TCP on ({MAX_SOCKETS} sockets, {} KiB buffers each way, seed from virtio-rng)",
+                    SOCK_BUF / 1024
+                ),
+                Err(e) => crate::println!("net: TCP disabled: engine refused its seed ({e:?})"),
+            }
+            s.fill(0);
+            core::hint::black_box(&s);
+        }
+        Err(e) => crate::println!(
+            "net: TCP disabled: no entropy source ({e:?}); attach -device virtio-rng-device"
+        ),
+    }
     let n = Net {
         nic,
-        stack: Box::new(Stack::new(mac, seed)),
+        stack,
         rx: Box::new([0; eth::MAX_FRAME]),
         ping_done: None,
         dns_done: None,
         bad_rx: 0,
         tx_errors: 0,
     };
-    crate::println!("net: virtio-net up, mac {}", Mac(mac));
+    if n.nic.is_some() {
+        crate::println!("net: virtio-net up, mac {}", Mac(mac));
+    }
     with_net(|g| *g = Some(n));
-    Ok(())
 }
 
 fn pump() -> bool {
@@ -176,6 +280,9 @@ impl Info {
 pub fn info() -> Result<Info, i64> {
     with_net(|g| {
         let n = g.as_ref().ok_or(ENODEV)?;
+        if n.nic.is_none() {
+            return Err(ENODEV);
+        }
         if !n.stack.configured() {
             return Err(ENETDOWN);
         }
@@ -196,6 +303,17 @@ fn errno(e: Error) -> i64 {
         Error::NotConfigured => ENETDOWN,
         Error::Busy => EBUSY,
         Error::BadAddress | Error::BadName | Error::BadLength => EINVAL,
+        Error::NxDomain | Error::NoAddress => ENOENT,
+        Error::WouldBlock => EAGAIN,
+        Error::ConnReset => ECONNRESET,
+        Error::ConnRefused => ECONNREFUSED,
+        Error::NotConnected => ENOTCONN,
+        Error::AddrInUse => EADDRINUSE,
+        Error::TooManySockets => ENOBUFS,
+        Error::BadSocket => EBADF,
+        Error::Closed => EPIPE,
+        Error::InvalidState => EBADFD,
+        Error::NoEntropy => ENOTSUP,
         _ => EIO,
     }
 }
@@ -258,27 +376,266 @@ fn resolve(name: &str, cap_ms: u64) -> Result<net::dns::Answer, Error> {
     }
 }
 
-/// Background thread: answers ARP and echo requests, renews the lease, expires cache entries.
-extern "C" fn netd(_: usize) {
+// ---- sockets ----
+
+/// Runs `f` against the network state (after a pump) until it produces a result, the caller is
+/// killed (EINTR) or the deadline passes (ETIMEDOUT). `f` is always tried at least once, so a
+/// zero timeout is a poll. Nothing blocks while the network lock is held.
+fn wait_net<T>(
+    deadline: Option<u64>,
+    mut f: impl FnMut(&mut Net) -> Result<Option<T>, i64>,
+) -> Result<T, i64> {
+    let start = uptime_ms();
     loop {
-        pump();
-        sched::sleep_ms(10);
+        let r = with_net(|g| {
+            let n = g.as_mut().ok_or(ENODEV)?;
+            n.pump();
+            f(n)
+        });
+        match r {
+            Ok(Some(v)) => return Ok(v),
+            Err(e) => return Err(e),
+            Ok(None) => {}
+        }
+        if sched::killed_user() {
+            return Err(EINTR);
+        }
+        if sched::deadline_passed(deadline) {
+            return Err(ETIMEDOUT);
+        }
+        // spin (yielding) while traffic is likely, sleep a tick once nothing has moved for a while
+        if uptime_ms() < start + 50 {
+            sched::yield_now();
+        } else {
+            sched::sleep_ms(1);
+        }
     }
 }
 
-/// Boot self-test: DHCP, ARP, ICMP echo to the gateway, a DNS query (informational) and the
-/// EL0 `ping` tool. Prints SKIPPED, not OK, when no NIC is attached; ktest accepts that only with
-/// KTEST_NO_NET=1.
+fn with_tcp<T>(f: impl FnOnce(&mut tcp::Tcp, u64) -> Result<T, Error>) -> Result<T, i64> {
+    with_net(|g| {
+        let n = g.as_mut().ok_or(ENODEV)?;
+        let t = n.stack.tcp().map_err(errno)?;
+        f(t, uptime_ms()).map_err(errno)
+    })
+}
+
+/// A new unconnected socket.
+pub fn sock_open() -> Result<Arc<SockHandle>, i64> {
+    with_tcp(|t, _| t.open()).map(SockHandle::new)
+}
+
+pub fn sock_bind(h: &SockHandle, ip: Ipv4, port: u16) -> Result<(), i64> {
+    with_tcp(|t, _| t.bind(h.id, ip, port))
+}
+
+pub fn sock_listen(h: &SockHandle, backlog: usize) -> Result<(), i64> {
+    with_tcp(|t, _| t.listen(h.id, backlog))
+}
+
+/// Starts the handshake and waits for it to finish. On a timeout or a kill the connection attempt
+/// goes on in the background until the socket is closed (its capability dropped).
+pub fn sock_connect(h: &SockHandle, remote: (Ipv4, u16), deadline: Option<u64>) -> Result<(), i64> {
+    with_net(|g| {
+        let n = g.as_mut().ok_or(ENODEV)?;
+        n.stack
+            .tcp_connect(h.id, uptime_ms(), remote)
+            .map_err(errno)
+    })?;
+    wait_net(deadline, |n| {
+        let st = n.stack.tcp().map_err(errno)?.status(h.id).map_err(errno)?;
+        if let Some(e) = st.error {
+            return Err(errno(e));
+        }
+        match st.state {
+            State::Established | State::CloseWait => Ok(Some(())),
+            State::Closed => Err(ECONNRESET),
+            _ => Ok(None),
+        }
+    })
+}
+
+/// Waits for a finished connection on a listener.
+pub fn sock_accept(
+    h: &SockHandle,
+    deadline: Option<u64>,
+) -> Result<(Arc<SockHandle>, (Ipv4, u16)), i64> {
+    wait_net(deadline, |n| {
+        match n.stack.tcp().map_err(errno)?.accept(h.id) {
+            Ok((id, peer)) => Ok(Some((SockHandle::new(id), peer))),
+            Err(Error::WouldBlock) => Ok(None),
+            Err(e) => Err(errno(e)),
+        }
+    })
+}
+
+/// Queues at least one byte (a partial write is normal) and returns how many were taken.
+pub fn sock_send(h: &SockHandle, data: &[u8], deadline: Option<u64>) -> Result<usize, i64> {
+    wait_net(deadline, |n| {
+        match n.stack.tcp().map_err(errno)?.send(h.id, data) {
+            Ok(k) => Ok(Some(k)),
+            Err(Error::WouldBlock) => Ok(None),
+            Err(e) => Err(errno(e)),
+        }
+    })
+}
+
+/// Reads at least one byte, or returns 0 at the end of the stream.
+pub fn sock_recv(h: &SockHandle, out: &mut [u8], deadline: Option<u64>) -> Result<usize, i64> {
+    wait_net(deadline, |n| {
+        match n.stack.tcp().map_err(errno)?.recv(h.id, out) {
+            Ok(k) => Ok(Some(k)),
+            Err(Error::WouldBlock) => Ok(None),
+            Err(e) => Err(errno(e)),
+        }
+    })
+}
+
+pub fn sock_shutdown(h: &SockHandle) -> Result<(), i64> {
+    with_tcp(|t, _| t.shutdown_write(h.id))
+}
+
+/// Resolves a host name through the DHCP-provided DNS server.
+pub fn sock_resolve(name: &str, deadline: Option<u64>) -> Result<Ipv4, i64> {
+    with_net(|g| {
+        let n = g.as_mut().ok_or(ENODEV)?;
+        if n.nic.is_none() {
+            return Err(ENODEV);
+        }
+        n.dns_done = None;
+        n.stack.resolve(uptime_ms(), name).map_err(errno)
+    })?;
+    let r = wait_net(deadline, |n| match n.dns_done.take() {
+        Some(Ok(a)) => Ok(Some(a.addr)),
+        Some(Err(e)) => Err(errno(e)),
+        None => Ok(None),
+    });
+    if r.is_err() {
+        // timed out or killed: free the resolver for the next caller
+        with_net(|g| {
+            if let Some(n) = g {
+                n.stack.cancel_resolve();
+                n.dns_done = None;
+            }
+        });
+    }
+    r
+}
+
+/// Runs embedded programs and waits until `exits` more of them (counting the children they spawn)
+/// have exited with status 0 and none faulted.
+fn run_programs(progs: &[(&str, &[&str])], exits: u32, within_ms: u64) {
+    let ok = crate::syscall::EXITS_OK.load(Ordering::Relaxed);
+    let faults = crate::syscall::USER_FAULTS.load(Ordering::Relaxed);
+    for (name, args) in progs {
+        crate::proc::spawn_program_args(name, args).unwrap_or_else(|e| panic!("spawn {name}: {e}"));
+    }
+    let t0 = uptime_ms();
+    while uptime_ms() < t0 + within_ms
+        && crate::syscall::EXITS_OK.load(Ordering::Relaxed) < ok + exits
+    {
+        crate::irq::wait();
+    }
+    assert_eq!(
+        crate::syscall::EXITS_OK.load(Ordering::Relaxed),
+        ok + exits,
+        "{} did not finish successfully within {within_ms} ms",
+        progs[0].0
+    );
+    assert_eq!(
+        crate::syscall::USER_FAULTS.load(Ordering::Relaxed),
+        faults,
+        "a network program faulted"
+    );
+}
+
+/// TCP boot tests that need no NIC (loopback): the EL0 tools nc and netcheck (socket API, errors,
+/// rights, the net_ok ratchet) and kill-safety of a process blocked in accept.
+fn tcp_selftest() {
+    let enabled = with_net(|g| g.as_ref().is_some_and(|n| n.stack.tcp_enabled()));
+    if !enabled {
+        // fail closed: the socket calls must refuse with an explicit error, not fall back
+        run_programs(&[("netcheck", &["disabled"])], 1, 5000);
+        crate::println!(
+            "selftest: tcp SKIPPED: no entropy source (attach -device virtio-rng-device); sockets refuse with ENOTSUP"
+        );
+        return;
+    }
+    // nc as server and client over loopback, both started from EL0
+    run_programs(
+        &[
+            ("nc", &["-l", "7001"]),
+            ("nc", &["127.0.0.1", "7001", "hello", "tcp"]),
+        ],
+        2,
+        15_000,
+    );
+    // the socket API, its error codes, capability rights and the net_ok ratchet (two children)
+    run_programs(&[("netcheck", &["all"])], 3, 30_000);
+    // the earlier processes release their sockets as they are reaped, just after their exit status
+    let t = uptime_ms();
+    while uptime_ms() < t + 2000 && live_sockets() != 0 {
+        crate::irq::wait();
+    }
+    assert_eq!(
+        live_sockets(),
+        0,
+        "socket capabilities leaked by the earlier tests"
+    );
+    // kill safety: a process blocked in accept is killed; its listener must be closed and freed
+    crate::proc::spawn_program_args("netcheck", &["block-accept"]).expect("spawn netcheck");
+    let t0 = uptime_ms();
+    while uptime_ms() < t0 + 5000 && live_sockets() == 0 {
+        crate::irq::wait();
+    }
+    assert_eq!(live_sockets(), 1, "block-accept never created its listener");
+    let (id, ..) = sched::snapshot()
+        .into_iter()
+        .find(|(_, n, ..)| n == "netcheck")
+        .expect("netcheck is running");
+    crate::irq::wait();
+    assert!(sched::kill(id), "kill netcheck");
+    crate::wait_gone(id);
+    let t1 = uptime_ms();
+    while uptime_ms() < t1 + 2000 && live_sockets() != 0 {
+        crate::irq::wait();
+    }
+    assert_eq!(live_sockets(), 0, "socket capability leaked after kill");
+    let open = with_net(|g| g.as_ref().map_or(0, |n| n.in_use()));
+    // connections of the earlier tests may still be in TIME-WAIT (4 s); a killed process must
+    // leave nothing of its own: the listener was in Listen state, which frees at once
+    crate::println!(
+        "selftest: tcp OK (loopback nc, socket API, errors, rights, net_ok ratchet, kill-safe; {open} slot(s) still lingering)"
+    );
+}
+
+impl Net {
+    fn in_use(&self) -> usize {
+        self.stack.tcp_in_use()
+    }
+}
+
+/// Boot self-test: the loopback TCP tests (no NIC needed), then, with a NIC, DHCP, ARP, ICMP echo,
+/// a DNS query (informational), the EL0 `ping` tool and an HTTP fetch from the host. Prints SKIPPED,
+/// not OK, when no NIC is attached; ktest accepts that only with KTEST_NO_NET=1.
 pub fn selftest() {
-    match init() {
-        Ok(()) => {}
+    let nic = match Nic::init() {
+        Ok(n) => Some(n),
         Err(InitError::NoDevice) => {
             crate::println!(
                 "selftest: virtio-net SKIPPED: no virtio-net device attached (use -device virtio-net-device)"
             );
-            return;
+            None
         }
         Err(e) => panic!("virtio-net: device present but init failed: {e:?}"),
+    };
+    let have_nic = nic.is_some();
+    start(nic);
+    sched::spawn("netd", netd, 0).expect("spawn netd");
+    tcp_selftest();
+    if !have_nic {
+        crate::println!("selftest: net http SKIPPED: no NIC, no host to fetch from");
+        return;
     }
     let t0 = uptime_ms();
     while uptime_ms() < t0 + 10_000 && info().is_err() {
@@ -315,20 +672,37 @@ pub fn selftest() {
             crate::println!("selftest: net DNS no address for example.com: {e:?} (host resolver)")
         }
     }
-    sched::spawn("netd", netd, 0).expect("spawn netd");
     // the EL0 ping tool, through the syscalls
-    let ok = crate::syscall::EXITS_OK.load(core::sync::atomic::Ordering::Relaxed);
-    crate::proc::spawn_demo("ping").unwrap_or_else(|e| panic!("spawn ping: {e}"));
-    let t1 = uptime_ms();
-    while uptime_ms() < t1 + 15_000
-        && crate::syscall::EXITS_OK.load(core::sync::atomic::Ordering::Relaxed) == ok
-    {
-        crate::irq::wait();
-    }
-    assert_eq!(
-        crate::syscall::EXITS_OK.load(core::sync::atomic::Ordering::Relaxed),
-        ok + 1,
-        "the ping tool did not succeed"
-    );
+    run_programs(&[("ping", &[])], 1, 15_000);
     crate::println!("selftest: virtio-net OK (DHCP, ARP, ICMP echo from kernel and EL0)");
+    http_selftest(gw);
+}
+
+/// Fetches a file from a server the test script started on the host (reachable through slirp at the
+/// gateway address). The script passes the port through fw_cfg; without it the test says SKIPPED.
+fn http_selftest(gw: Ipv4) {
+    let mut port = [0u8; 8];
+    let Some(n) = crate::fwcfg::read_file("opt/ferrite/http-port", &mut port) else {
+        crate::println!(
+            "selftest: net http SKIPPED: no host server announced (fw_cfg opt/ferrite/http-port)"
+        );
+        return;
+    };
+    let port = core::str::from_utf8(&port[..n])
+        .ok()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or_else(|| panic!("fw_cfg opt/ferrite/http-port is not a port number"));
+    let url = alloc::format!("http://{}:{port}/blob.bin", Ip(gw));
+    run_programs(&[("wget", &[url.as_str()])], 1, 60_000);
+    crate::println!("selftest: net http OK (wget through slirp)");
+}
+
+/// Background thread: answers ARP and echo requests, renews the lease, expires cache entries, runs
+/// the TCP timers.
+extern "C" fn netd(_: usize) {
+    loop {
+        pump();
+        sched::sleep_ms(10);
+    }
 }

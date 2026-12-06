@@ -13,4 +13,5 @@ exec qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -serial mon:stdi
   -device virtio-gpu-device -device virtio-keyboard-device -device virtio-tablet-device \
   -drive if=none,id=d0,file="$disk",format=raw -device virtio-blk-device,drive=d0 \
   -netdev user,id=n0 -device virtio-net-device,netdev=n0 \
+  -device virtio-rng-device \
   -semihosting -kernel "$@"

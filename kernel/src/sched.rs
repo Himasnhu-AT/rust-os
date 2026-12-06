@@ -90,6 +90,9 @@ pub struct Thread {
     /// Id of the process that started this job (a system process starts one per unprivileged child);
     /// system processes and kernel threads are their own job.
     pub job: u32,
+    /// May create sockets and use the resolver and the interface queries. Inherited by children
+    /// (unless the spawner withholds it) and clearable, never regained: a ratchet.
+    pub net_ok: bool,
 }
 
 struct Sched {
@@ -185,6 +188,7 @@ pub fn init() {
             mailbox: None,
             ident: sandbox::Identity::KERNEL,
             job: 0,
+            net_ok: false,
         }));
         s.ready = true;
     });
@@ -228,6 +232,7 @@ pub fn spawn(name: &str, entry: extern "C" fn(usize), arg: usize) -> Option<u32>
 }
 
 /// Creates a user process: a kernel thread that switches to the address space and drops to EL0.
+#[allow(clippy::too_many_arguments)] // one call site per spawn path; a parameter struct would only move the list
 pub fn spawn_user(
     name: &str,
     space: Box<AddrSpace>,
@@ -236,6 +241,7 @@ pub fn spawn_user(
     boot_cap: Option<Cap>,
     user_args: (usize, usize),
     origin: Origin,
+    net_ok: bool,
 ) -> Result<u32, SpawnFail> {
     spawn_inner(
         name,
@@ -246,6 +252,7 @@ pub fn spawn_user(
             entry,
             sp: user_sp,
             args: user_args,
+            net_ok,
         },
         boot_cap,
         origin,
@@ -259,6 +266,7 @@ struct UserInit {
     sp: usize,
     /// Address and length of the argument block (0, 0 = none).
     args: (usize, usize),
+    net_ok: bool,
 }
 
 fn spawn_inner(
@@ -274,6 +282,7 @@ fn spawn_inner(
         entry: user_entry,
         sp: user_sp,
         args: user_args,
+        net_ok,
     } = user;
     let stack = KStack::alloc().ok_or(SpawnFail::NoMemory)?; // guard-paged slot; released when the thread is reaped
     let top = stack.top();
@@ -350,6 +359,7 @@ fn spawn_inner(
             mailbox: None,
             ident,
             job,
+            net_ok,
         }));
         Ok(id)
     })

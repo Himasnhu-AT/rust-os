@@ -90,6 +90,10 @@ fn main() {
         "authd",
         "login",
         "login-demo",
+        "netcheck",
+        "nc",
+        "host",
+        "wget",
     ] {
         fs::copy(rel.join(name), out.join(format!("{name}.elf")))
             .unwrap_or_else(|e| panic!("copy {name}: {e}"));

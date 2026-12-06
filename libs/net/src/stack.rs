@@ -621,6 +621,11 @@ impl Stack {
         self.tcp.as_mut().ok_or(Error::NoEntropy)
     }
 
+    /// TCP sockets currently allocated, including closing connections (0 when TCP is off).
+    pub fn tcp_in_use(&self) -> usize {
+        self.tcp.as_ref().map_or(0, Tcp::in_use)
+    }
+
     pub fn tcp_enabled(&self) -> bool {
         self.tcp.is_some()
     }

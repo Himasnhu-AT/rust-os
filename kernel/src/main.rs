@@ -26,6 +26,7 @@ mod trap;
 mod virtio;
 mod virtio_blk;
 mod virtio_net;
+mod virtio_rng;
 
 use core::alloc::{GlobalAlloc, Layout};
 use linked_list_allocator::LockedHeap;
@@ -248,6 +249,7 @@ fn user_selftest() {
         (0, 0),
         "endpoints or shared memory leaked"
     );
+    assert_eq!(netdev::live_sockets(), 0, "socket capabilities leaked");
     println!(
         "selftest: user mode OK (EL0 syscalls, isolation, fault kill, IPC, capabilities, shared memory, no leaks)"
     );

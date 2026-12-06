@@ -21,5 +21,7 @@ jobs:
         run: KTEST_NO_DISK=1 sh scripts/ktest.sh
       - name: Boot test without a network device (explicit virtio-net skip)
         run: KTEST_NO_NET=1 sh scripts/ktest.sh
+      - name: Boot test without an entropy device (TCP must fail closed)
+        run: KTEST_NO_RNG=1 sh scripts/ktest.sh
       - name: Fault tests (W^X, stack overflow, heap exhaustion)
         run: sh scripts/fault-tests.sh
