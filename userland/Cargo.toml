@@ -2,7 +2,7 @@
 name = "userland"
 version = "0.1.0"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "BSD-3-Clause"
 
 # Standalone workspace: built for aarch64-unknown-none by kernel/build.rs and embedded in the kernel image.
 [workspace]
