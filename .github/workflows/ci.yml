@@ -1,0 +1,19 @@
+name: CI
+on: { push: { branches: [main] }, pull_request: {} }
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: "1.97.0", targets: aarch64-unknown-none-softfloat, components: "clippy,rustfmt,llvm-tools,rust-src" }
+      - run: sudo apt-get update && sudo apt-get install -y qemu-system-arm
+      - run: cargo fmt --all --check
+      - run: cargo clippy -p kernel --target aarch64-unknown-none-softfloat -- -D warnings
+      - run: cargo hosttest
+      - uses: EmbarkStudios/cargo-deny-action@v2
+      - name: Boot test (QEMU TCG)
+        run: |
+          cargo kbuild
+          out=$(timeout 60 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -nographic -semihosting -accel tcg -kernel target/aarch64-unknown-none-softfloat/debug/kernel)
+          echo "$out"; echo "$out" | grep -q "Hello Ferrite"

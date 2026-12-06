@@ -1,0 +1,9 @@
+[alias]
+kbuild = "build -p kernel --target aarch64-unknown-none-softfloat"
+krun = "run -p kernel --target aarch64-unknown-none-softfloat"
+hosttest = "test --workspace --exclude kernel"
+
+[target.aarch64-unknown-none-softfloat]
+rustflags = ["-C", "link-arg=-Tkernel/linker.ld", "-C", "relocation-model=static", "-C", "target-cpu=generic"]
+# -semihosting lets the kernel exit QEMU with a status code (used by tests/CI)
+runner = "qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -nographic -semihosting -kernel"

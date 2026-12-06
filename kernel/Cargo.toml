@@ -1,0 +1,13 @@
+[package]
+name = "kernel"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kernel"
+test = false
+bench = false
+
+[lints]
+workspace = true
