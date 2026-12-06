@@ -1,0 +1,67 @@
+# Scripted shell session: sh-demo writes this file to the file service as /test.sh and sh runs it.
+# The boot test (scripts/ktest.sh) checks the console output line by line.
+echo sh: session start
+mkdir /home
+mkdir -p /home/user/docs
+cd /home/user
+pwd
+echo hello world > docs/a.txt
+echo second line >> docs/a.txt
+cat docs/a.txt
+cp docs/a.txt docs/b.txt
+ls docs
+ls -l docs
+mv docs/b.txt /home/c.txt
+ls /home
+wc docs/a.txt
+cat docs/a.txt | grep second | wc
+cat docs/a.txt | head -n 1 > first.txt
+cat first.txt
+echo pipeline-status=$?
+cat /nonexistent
+echo cat-status=$?
+mkdir /home/user/docs
+echo mkdir-status=$?
+rm docs
+echo rm-status=$?
+false || echo or-ran
+true && echo and-ran
+false && echo and-skipped
+echo 'single $? quoted' "double $?"
+echo 'unterminated
+echo wildcard *
+echo bad $HOME
+nosuchcmd
+echo notfound-status=$?
+cat docs/a.txt docs/a.txt > /big1
+cat /big1 /big1 > /big2
+cat /big2 /big2 > /big3
+cat /big3 /big3 > /big4
+cat /big4 /big4 > /big5
+cat /big5 /big5 > /big6
+cat /big6 /big6 > /big7
+cat /big7 /big7 > /big8
+cat /big8 /big8 > /big9
+cat /big9 /big9 > /big10
+wc -c /big10
+cp /big10 /big11
+wc -c /big11
+echo 'echo nested script ran' > /nested.sh
+sh /nested.sh
+run hello
+echo run-status=$?
+run nosuchprog
+bg spin
+ps | head -n 1
+ps | grep spin
+kill $!
+wait $!
+echo killed-status=$?
+kill 1
+rm -r docs
+rm -r /big1 /big2 /big3 /big4 /big5 /big6 /big7 /big8 /big9 /big10 /big11
+rm /nested.sh /home/user/first.txt /home/c.txt
+ls /home/user
+ls /
+echo sh: session end
+exit 0

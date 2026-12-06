@@ -250,6 +250,11 @@ pub static PROGRAMS: &[(&str, &[u8])] = &[
         "vfsd",
         include_bytes!(concat!(env!("OUT_DIR"), "/vfsd.elf")),
     ),
+    ("sh", include_bytes!(concat!(env!("OUT_DIR"), "/sh.elf"))),
+    (
+        "sh-demo",
+        include_bytes!(concat!(env!("OUT_DIR"), "/sh-demo.elf")),
+    ),
     (
         "vfs-demo",
         include_bytes!(concat!(env!("OUT_DIR"), "/vfs-demo.elf")),

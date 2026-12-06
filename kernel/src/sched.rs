@@ -435,6 +435,19 @@ pub fn snapshot() -> Vec<(u32, String, State, u64)> {
     })
 }
 
+/// Snapshot of the user processes only (not kernel threads, not dead ones) for the ps system call.
+pub fn user_snapshot() -> Vec<(u32, String, State, u64)> {
+    without_irq(|| {
+        SCHED
+            .lock()
+            .threads
+            .iter()
+            .filter(|t| t.space.is_some() && t.state != State::Dead)
+            .map(|t| (t.id, t.name.clone(), t.state, t.ticks))
+            .collect()
+    })
+}
+
 /// Asks a user process to die. It exits itself at its next kernel exit boundary, after unwinding,
 /// so nothing it holds (endpoint locks, capability Arcs) is leaked. Kernel threads cannot be killed:
 /// they may be preempted holding a non-IRQ lock, which would then never be released.

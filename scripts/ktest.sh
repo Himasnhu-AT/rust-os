@@ -55,6 +55,40 @@ echo "$out" | grep -q "vfsd: serving"
 echo "$out" | grep -q "vfs-client: file API OK"
 echo "$out" | grep -q "vfs-client2: isolated session OK"
 echo "$out" | grep -q "vfs-demo: file service OK"
+# scripted shell session (sh-demo stores userland/sh/session.sh as /test.sh, sh runs it): every line is an
+# exact, whole-line match; the pids and tick counts in the ps lines are matched as numbers
+# the serial console ends lines with CR LF; printf (not echo) keeps backslashes in the output intact
+clean=$(printf '%s\n' "$out" | tr -d '\r')
+sh_line() { printf '%s\n' "$clean" | grep -qxF -- "$1" || { echo "boot test FAILED: missing shell output line: $1"; exit 1; }; }
+sh_re() { printf '%s\n' "$clean" | grep -qE -- "$1" || { echo "boot test FAILED: missing shell output matching: $1"; exit 1; }; }
+for l in \
+  "sh: session start" "/home/user" "hello world" "second line" "a.txt" "b.txt" \
+  "-rw-r--r--       24 a.txt" "-rw-r--r--       24 b.txt" "c.txt" "user" \
+  "2 4 24 docs/a.txt" "1 2 12" "pipeline-status=0" \
+  "cat: /nonexistent: no such file or directory" "cat-status=1" \
+  "mkdir: /home/user/docs: file exists" "mkdir-status=1" \
+  "rm: docs: is a directory (use -r)" "rm-status=1" \
+  "or-ran" "and-ran" 'single $? quoted double 1' \
+  "sh: /test.sh:31: syntax error: unexpected EOF while looking for matching quote" \
+  "sh: wildcard '*' is not supported (quote it to use it literally)" \
+  "nosuchcmd: command not found (programs are started with 'run NAME')" "notfound-status=127" \
+  "24576 /big10" "24576 /big11" "nested script ran" \
+  "run-status=0" "run: nosuchprog: no such program" "  PID S   TICKS NAME" "killed-status=137" \
+  "kill: 1: not a child of this shell (only processes it started can be killed)" \
+  "home" "test.sh" "sh: session end" "sh: script finished with status 0" "sh-demo: shell session OK"; do
+  sh_line "$l"
+done
+sh_re "^sh: unsupported expansion '[\$]H' "
+sh_re '^\[[0-9]+\] spin$'
+sh_re '^ +[0-9]+ r +[0-9]+ spin$'
+# commands that must have been refused ran nothing
+! printf '%s\n' "$clean" | grep -qxF -- "and-skipped"
+! printf '%s\n' "$clean" | grep -qF -- "the shell failed"
+# the session ran in order
+a=$(printf '%s\n' "$clean" | grep -nxF "sh: session start" | head -1 | cut -d: -f1)
+b=$(printf '%s\n' "$clean" | grep -nxF "killed-status=137" | head -1 | cut -d: -f1)
+c=$(printf '%s\n' "$clean" | grep -nxF "sh: session end" | head -1 | cut -d: -f1)
+[ "$a" -lt "$b" ] && [ "$b" -lt "$c" ]
 echo "$out" | grep -q "selftest: ipc OK"
 if [ "${KTEST_NO_DISK:-0}" = 1 ]; then
   echo "$out" | grep -q "selftest: virtio-blk SKIPPED: no virtio-blk device attached"

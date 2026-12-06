@@ -296,6 +296,18 @@ fn ipc_selftest() {
         ok0 + 10,
         "capfill/stress did not all succeed"
     );
+    // the shell runs a script from the file service: sh-demo + sh exit with status 0 (vfsd is killed)
+    let ok_sh = syscall::EXITS_OK.load(Relaxed);
+    proc::spawn_demo("sh-demo").unwrap_or_else(|e| panic!("spawn sh-demo: {e}"));
+    let t_sh = desktop::uptime_ms();
+    while desktop::uptime_ms() < t_sh + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok_sh + 2 {
+        irq::wait();
+    }
+    assert_eq!(
+        syscall::EXITS_OK.load(Relaxed),
+        ok_sh + 2,
+        "the shell session did not finish"
+    );
     // kill a receiver and a sender (carrying a shared-memory capability) while they are blocked
     for (name, what) in [("blocker-recv", "receiver"), ("blocker-send", "sender")] {
         let pid = proc::spawn_demo(name).unwrap_or_else(|e| panic!("spawn {name}: {e}"));

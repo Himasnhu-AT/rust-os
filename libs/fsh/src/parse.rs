@@ -110,7 +110,9 @@ fn take_group(chars: &[char], mut i: usize, out: &mut String) -> Result<usize, S
     Err("unexpected EOF while looking for matching ')'".into())
 }
 
-fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
+/// strict: constructs a host cannot honour are errors instead of being approximated (a lone `&`
+/// becomes `;` and `>&2` becomes plain stdout in the lenient mode used by the in-kernel terminal).
+fn tokenize(src: &str, strict: bool) -> Result<Vec<Tok>, String> {
     let chars: Vec<char> = src.chars().collect();
     let mut toks = Vec::new();
     let mut word = Word::default();
@@ -179,6 +181,20 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                             break;
                         }
                         '\\' if matches!(chars.get(i + 1), Some('"' | '\\' | '$')) => {
+                            if chars[i + 1] == '$' && strict {
+                                // a literal '$' becomes its own single-quoted segment, so a later
+                                // expander never has to tell `\$` from an escaped backslash plus `$`
+                                word.0.push(Seg {
+                                    kind: SegKind::Double,
+                                    text: core::mem::take(&mut lit),
+                                });
+                                word.0.push(Seg {
+                                    kind: SegKind::Single,
+                                    text: "$".into(),
+                                });
+                                i += 2;
+                                continue;
+                            }
                             // keep the escape for '$' so the expander treats it literally
                             if chars[i + 1] == '$' {
                                 lit.push('\\');
@@ -187,6 +203,11 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                             i += 2;
                         }
                         '$' if matches!(chars.get(i + 1), Some('(' | '{')) => {
+                            if strict {
+                                return Err(
+                                    "command substitution and ${...} are not supported".into()
+                                );
+                            }
                             i = take_group(&chars, i, &mut lit)?
                         }
                         _ => {
@@ -218,6 +239,9 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                 i += 2;
             }
             '$' if matches!(chars.get(i + 1), Some('(' | '{')) => {
+                if strict {
+                    return Err("command substitution and ${...} are not supported".into());
+                }
                 in_word = true;
                 i = take_group(&chars, i, &mut text)?;
             }
@@ -236,6 +260,8 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                     flush!();
                     toks.push(Tok::And);
                     i += 2;
+                } else if strict {
+                    return Err("'&' (background jobs) is not supported".into());
                 } else if in_word && text.is_empty() && word.0.is_empty() {
                     i += 1;
                 } else {
@@ -269,6 +295,9 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                     i += 2;
                     toks.push(Tok::Redir(Redir::ErrToOut));
                 } else if chars.get(i) == Some(&'&') && chars.get(i + 1) == Some(&'2') {
+                    if strict {
+                        return Err("'>&2' is not supported".into());
+                    }
                     i += 2; // 1>&2 / >&2: treated as plain stdout
                 } else {
                     toks.push(Tok::Redir(match (is_err, append) {
@@ -291,7 +320,17 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
 }
 
 pub fn parse(src: &str) -> Result<Vec<Item>, String> {
-    let toks = tokenize(src)?;
+    parse_mode(src, false)
+}
+
+/// Like [parse], but rejects what the lenient parser approximates: a lone `&`, `>&2`, `$(...)`
+/// and `${...}`.
+pub fn parse_strict(src: &str) -> Result<Vec<Item>, String> {
+    parse_mode(src, true)
+}
+
+fn parse_mode(src: &str, strict: bool) -> Result<Vec<Item>, String> {
+    let toks = tokenize(src, strict)?;
     let mut items: Vec<Item> = Vec::new();
     let mut pipe = Pipeline::default();
     let mut cmd = SimpleCmd::default();
@@ -401,6 +440,38 @@ mod tests {
         );
         let c = &parse("ls nofile 2>&1 | wc").unwrap()[0].pipe.cmds[0].clone();
         assert_eq!(c.redirs[0].0, Redir::ErrToOut);
+    }
+
+    #[test]
+    fn strict_rejects_approximations() {
+        for src in [
+            "sleep 1 &",
+            "a & b",
+            "a >&2",
+            "echo $(date)",
+            "echo \"$(date)\"",
+            "echo ${x}",
+        ] {
+            assert!(parse_strict(src).is_err(), "{src}");
+        }
+        // everything else is unchanged
+        assert!(parse_strict("a && b || c; d | e > f 2> g").is_ok());
+        assert!(parse_strict("echo $? '$(x)' \"a&b\"").is_ok());
+        assert_eq!(
+            parse_strict("a | b").unwrap().len(),
+            parse("a | b").unwrap().len()
+        );
+        // an escaped dollar sign is a segment of its own; an escaped backslash before $? is not an escape
+        let w = &parse_strict("echo \"a\\$b\\\\$?\"").unwrap()[0].pipe.cmds[0].words[1];
+        let segs: Vec<(SegKind, &str)> = w.0.iter().map(|s| (s.kind, s.text.as_str())).collect();
+        assert_eq!(
+            segs,
+            [
+                (SegKind::Double, "a"),
+                (SegKind::Single, "$"),
+                (SegKind::Double, "b\\$?")
+            ]
+        );
     }
 
     #[test]
