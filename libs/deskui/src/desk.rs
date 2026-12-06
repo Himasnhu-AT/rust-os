@@ -2,6 +2,7 @@
 use crate::term::TermBuf;
 use crate::theme::*;
 use alloc::{format, string::String, vec::Vec};
+use crate::gx::Gx;
 use gfx::{Fonts, Pointer};
 use wm::{Rect, Region};
 
@@ -127,6 +128,16 @@ pub struct Desk {
 }
 
 impl Desk {
+    /// The device-size fonts of a UI scale (1 or 2); any other scale is a programming error.
+    fn fonts_for(scale: i32) -> Fonts {
+        Fonts::for_scale(scale).unwrap_or_else(|| panic!("unsupported UI scale {scale} (1 or 2)"))
+    }
+
+    fn pointer_for(scale: i32) -> Pointer {
+        Pointer::for_scale(scale).unwrap_or_else(|| panic!("unsupported UI scale {scale} (1 or 2)"))
+    }
+
+    /// A desktop of `w` x `h` logical pixels drawn on a canvas `scale` (1 or 2) times larger.
     pub fn new(w: i32, h: i32, scale: i32, version: &'static str) -> Self {
         let mut d = Desk {
             w,
@@ -137,8 +148,8 @@ impl Desk {
             my: h / 2,
             grab: Grab::None,
             term: TermBuf::new(),
-            fonts: Fonts::builtin(),
-            pointer: Pointer::builtin(),
+            fonts: Self::fonts_for(scale),
+            pointer: Self::pointer_for(scale),
             version,
             stats: Stats::default(),
             caret_on: true,
@@ -177,7 +188,7 @@ impl Desk {
     /// cascaded; always inside the screen and clear of the dock when it fits.
     pub fn slot(&self, kind: Kind) -> (i32, i32, i32, i32) {
         let f = &self.fonts;
-        let (aw, ah) = crate::paint::about_size(f);
+        let (aw, ah) = crate::paint::about_size(f, self.scale);
         let (mw, mh) = crate::paint::monitor_size();
         let y0 = TOP_BAR + 24;
         let area_h = (self.h - DOCK_AREA - y0).max(MIN_WIN_H);
@@ -491,6 +502,8 @@ impl Desk {
     /// Re-flows the desktop after the screen size changed.
     pub fn resize(&mut self, w: i32, h: i32, scale: i32) {
         (self.w, self.h, self.scale) = (w, h, scale);
+        self.fonts = Self::fonts_for(scale);
+        self.pointer = Self::pointer_for(scale);
         self.stats.scale = scale as u32;
         self.stats.screen_w = (w * scale) as u32;
         self.stats.screen_h = (h * scale) as u32;
@@ -555,28 +568,37 @@ impl Desk {
 
     // ---- rendering -----------------------------------------------------------------------
 
-    /// Repaints the damaged region into `c` (which must be `w` x `h` logical pixels) and returns
-    /// the rectangles that changed, for the caller to present. Empty when nothing was damaged.
+    /// Repaints the damaged region into `c` (which must be `w * scale` x `h * scale` device
+    /// pixels) and returns the rectangles that changed in device pixels, for the caller to present.
+    /// Empty when nothing was damaged.
     pub fn render<S: AsRef<[u32]> + AsMut<[u32]>>(&mut self, c: &mut gfx::Canvas<S>) -> Vec<Rect> {
         let rects = self.damage.take();
         if rects.is_empty() {
             return rects;
         }
-        for r in &rects {
-            c.set_clip(r.x, r.y, r.w as i32, r.h as i32);
-            self.paint(c);
+        let s = self.scale;
+        {
+            let mut g = Gx::new(c, s);
+            for r in &rects {
+                g.set_clip(r.x, r.y, r.w as i32, r.h as i32);
+                self.paint(&mut g);
+            }
+            g.reset_clip();
         }
-        c.reset_clip();
         self.frames += 1;
         rects
+            .into_iter()
+            .map(|r| Rect::new(r.x * s, r.y * s, r.w * s as u32, r.h * s as u32))
+            .collect()
     }
 
     /// Repaints the whole screen (no damage bookkeeping): the reference the partial repaints are
     /// tested against.
     pub fn render_full<S: AsRef<[u32]> + AsMut<[u32]>>(&mut self, c: &mut gfx::Canvas<S>) {
         self.damage.clear();
-        c.reset_clip();
-        self.paint(c);
+        let mut g = Gx::new(c, self.scale);
+        g.reset_clip();
+        self.paint(&mut g);
         self.frames += 1;
     }
 }

@@ -114,14 +114,16 @@ POINTER = [(0, 0), (0, 16.5), (3.9, 12.9), (6.8, 19.6), (9.6, 18.4), (6.8, 11.9)
 PAD = 4  # transparent border so the soft shadow and the outline fit; also the hot spot offset
 
 
-def pointer():
+def pointer(k=1):
     """The arrow cursor: three coverage channels (drop shadow, outline, fill), 8x supersampled.
+    `k` is the UI scale: 2 draws the same arrow at native resolution for 2x screens.
 
     Blob "FGP1": magic[4], u8 w, u8 h, u8 hot_x, u8 hot_y, then w*h*3 bytes (shadow, outline, fill).
     """
     from PIL import ImageDraw, ImageFilter
-    ss, w, h = 8, 24, 32
-    pts = [((x + PAD) * ss, (y + PAD) * ss) for x, y in POINTER]
+    ss, w, h = 8, 24 * k, 32 * k
+    pad = PAD * k
+    pts = [((x * k + pad) * ss, (y * k + pad) * ss) for x, y in POINTER]
 
     def poly(width=0):
         im = Image.new("L", (w * ss, h * ss), 0)
@@ -132,12 +134,12 @@ def pointer():
         return im
 
     down = lambda im: im.resize((w, h), Image.BOX)
-    outline = down(poly(width=2 * ss))
+    outline = down(poly(width=2 * k * ss))
     fill = down(poly())
     shadow = Image.new("L", (w, h), 0)
-    shadow.paste(outline, (1, 2))
-    shadow = shadow.filter(ImageFilter.GaussianBlur(1.4)).point(lambda v: v * 6 // 10)
-    out = bytearray(b"FGP1" + bytes([w, h, PAD, PAD]))
+    shadow.paste(outline, (k, 2 * k))
+    shadow = shadow.filter(ImageFilter.GaussianBlur(1.4 * k)).point(lambda v: v * 6 // 10)
+    out = bytearray(b"FGP1" + bytes([w, h, pad, pad]))
     for i in range(w * h):
         out += bytes([shadow.tobytes()[i], outline.tobytes()[i], fill.tobytes()[i]])
     return bytes(out)
@@ -151,6 +153,13 @@ def main():
         ("ui-11.fgf", inter, {"wght": 500, "opsz": 14}, 11, 4, ASCII + LATIN1, 0, 14),
         ("ui-24-semibold.fgf", inter, {"wght": 600, "opsz": 24}, 24, 1, ASCII + LATIN1, 0, 32),
         ("mono-13.fgf", jbm, {"wght": 400}, 13, 1, ASCII + LATIN1 + EXTRA, 8, 17),
+        # native 2x set for HiDPI screens: twice the pixel size and line height, two sub-pixel phases
+        # (a half logical pixel is a whole device pixel, so more phases would add nothing visible)
+        ("ui-26.fgf", inter, {"wght": 400, "opsz": 28}, 26, 2, ASCII + LATIN1 + EXTRA, 0, 32),
+        ("ui-26-semibold.fgf", inter, {"wght": 600, "opsz": 28}, 26, 2, ASCII + LATIN1 + EXTRA, 0, 32),
+        ("ui-22.fgf", inter, {"wght": 500, "opsz": 28}, 22, 2, ASCII + LATIN1, 0, 28),
+        ("ui-48-semibold.fgf", inter, {"wght": 600, "opsz": 28}, 48, 1, ASCII + LATIN1, 0, 64),
+        ("mono-26.fgf", jbm, {"wght": 400}, 26, 1, ASCII + LATIN1 + EXTRA, 16, 34),
     ]
     for name, path, axes, px, phases, cps, cell, lh in jobs:
         blob, n = bake(path, axes, px, phases, cps, cell, lh)
@@ -159,6 +168,8 @@ def main():
         print(f"{name}: {n} glyphs, {len(blob)} bytes")
     with open(f"{outdir}/pointer.fgp", "wb") as f:
         f.write(pointer())
+    with open(f"{outdir}/pointer-2x.fgp", "wb") as f:
+        f.write(pointer(2))
 
 
 if __name__ == "__main__":

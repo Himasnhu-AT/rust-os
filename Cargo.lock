@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "audio"
+version = "0.1.0"
+
+[[package]]
 name = "authd"
 version = "0.1.0"
 dependencies = [
@@ -132,6 +136,10 @@ version = "0.1.0"
 
 [[package]]
 name = "perm"
+version = "0.1.0"
+
+[[package]]
+name = "power"
 version = "0.1.0"
 
 [[package]]

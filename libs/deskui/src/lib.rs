@@ -10,6 +10,7 @@
 extern crate alloc;
 
 mod desk;
+pub mod gx;
 mod icons;
 mod paint;
 pub mod scene;

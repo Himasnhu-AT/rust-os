@@ -23,8 +23,8 @@ pub use crate::paint::{monitor_bars, monitor_rows};
 
 /// Number of About rows and the content height (below the title bar) their text needs in a window
 /// `win_w` wide, including the title bar: what `Desk` sizes the About window to.
-pub fn about_layout(f: &gfx::Fonts, win_w: i32) -> (usize, i32) {
-    crate::paint::about_rows_and_height(f, win_w)
+pub fn about_layout(f: &gfx::Fonts, scale: i32, win_w: i32) -> (usize, i32) {
+    crate::paint::about_rows_and_height(f, scale, win_w)
 }
 
 /// The fixed statistics shown by the demo's System Monitor.

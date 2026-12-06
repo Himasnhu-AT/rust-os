@@ -6,7 +6,8 @@ use crate::desk::{DOCK, Desk, Kind, Stats, Win, fmt_mib, fmt_uptime};
 use crate::icons;
 use crate::theme::*;
 use alloc::{format, string::String, vec::Vec};
-use gfx::{Canvas, Corners, Font, Fonts, Q6, rgb};
+use crate::gx::Gx;
+use gfx::{Corners, Font, Fonts, Q6, rgb};
 
 const ABOUT_W: i32 = 440;
 const ABOUT_LABEL_W: i32 = 80;
@@ -23,24 +24,25 @@ const ABOUT_ROWS: [(&str, &str); 4] = [
 const MONITOR_W: i32 = 440;
 const MONITOR_CONTENT_H: i32 = PAD + 4 * ROW + 8 + 2 * 44 - 16 + PAD;
 
-fn a_lines(f: &Font<'_>, text: &'static str, width: i32) -> Vec<&'static str> {
-    f.wrap(text, width * Q6)
+fn a_lines(f: &Font<'_>, scale: i32, text: &'static str, width: i32) -> Vec<&'static str> {
+    // wrapped at device resolution: the width in device pixels
+    f.wrap(text, width * scale * Q6)
         .into_iter()
         .map(|r| &text[r])
         .collect()
 }
 
 /// The About rows laid out for a window `win_w` wide: label and the wrapped value lines.
-pub(crate) fn about_rows(f: &Fonts, win_w: i32) -> Vec<(&'static str, Vec<&'static str>)> {
+pub(crate) fn about_rows(f: &Fonts, scale: i32, win_w: i32) -> Vec<(&'static str, Vec<&'static str>)> {
     let vw = win_w - 2 * PAD - ABOUT_LABEL_W;
     ABOUT_ROWS
         .iter()
-        .map(|(l, v)| (*l, a_lines(&f.ui, v, vw)))
+        .map(|(l, v)| (*l, a_lines(&f.ui, scale, v, vw)))
         .collect()
 }
 
-fn about_content_h(f: &Fonts, win_w: i32) -> i32 {
-    let rows = about_rows(f, win_w);
+fn about_content_h(f: &Fonts, scale: i32, win_w: i32) -> i32 {
+    let rows = about_rows(f, scale, win_w);
     let body: i32 = rows
         .iter()
         .map(|(_, l)| l.len() as i32 * ABOUT_LINE)
@@ -49,16 +51,16 @@ fn about_content_h(f: &Fonts, win_w: i32) -> i32 {
     PAD + 56 + 24 + body + PAD
 }
 
-pub(crate) fn about_rows_and_height(f: &Fonts, win_w: i32) -> (usize, i32) {
+pub(crate) fn about_rows_and_height(f: &Fonts, scale: i32, win_w: i32) -> (usize, i32) {
     (
-        about_rows(f, win_w).len(),
-        TITLE_H + about_content_h(f, win_w),
+        about_rows(f, scale, win_w).len(),
+        TITLE_H + about_content_h(f, scale, win_w),
     )
 }
 
 /// Size the About window needs so none of its text is cut off.
-pub(crate) fn about_size(f: &Fonts) -> (i32, i32) {
-    (ABOUT_W, TITLE_H + about_content_h(f, ABOUT_W))
+pub(crate) fn about_size(f: &Fonts, scale: i32) -> (i32, i32) {
+    (ABOUT_W, TITLE_H + about_content_h(f, scale, ABOUT_W))
 }
 
 pub(crate) fn monitor_size() -> (i32, i32) {
@@ -108,38 +110,9 @@ pub fn monitor_bars(s: &Stats) -> [(&'static str, String, usize); 2] {
     ]
 }
 
-/// Draws `text` vertically centred in a row starting at `y` of height `h`; returns the pen x.
-#[allow(clippy::too_many_arguments)]
-fn row_text<S: AsRef<[u32]> + AsMut<[u32]>>(
-    c: &mut Canvas<S>,
-    f: &Font<'_>,
-    x: i32,
-    y: i32,
-    h: i32,
-    t: &str,
-    col: u32,
-) -> i32 {
-    c.draw_text(f, x, y + (h - f.line_height()) / 2, t, col, 255)
-}
-
-/// Draws `text` so it ends at `right` (sub-pixel exact).
-#[allow(clippy::too_many_arguments)]
-fn row_text_right<S: AsRef<[u32]> + AsMut<[u32]>>(
-    c: &mut Canvas<S>,
-    f: &Font<'_>,
-    right: i32,
-    y: i32,
-    h: i32,
-    t: &str,
-    col: u32,
-) {
-    let x = right * Q6 - f.measure_q6(t);
-    c.draw_text_q6(f, x, y + (h - f.line_height()) / 2, t, col, 255);
-}
-
 impl Desk {
     /// Paints the whole scene into the canvas, limited to its current clip.
-    pub fn paint<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Canvas<S>) {
+    pub fn paint<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Gx<'_, S>) {
         c.vgrad_dither(0, 0, self.w, self.h, WALL_TOP, WALL_BOTTOM);
         let (cx0, cy0, cx1, cy1) = c.clip_rect();
         let n = self.wins.len();
@@ -153,32 +126,32 @@ impl Desk {
         }
         self.draw_bar(c);
         self.draw_dock(c);
-        self.pointer.draw(c, self.mx, self.my);
+        c.pointer(&self.pointer, self.mx, self.my);
     }
 
-    fn draw_bar<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Canvas<S>) {
+    fn draw_bar<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Gx<'_, S>) {
         let f = &self.fonts;
         c.rect_a(0, 0, self.w, TOP_BAR, 0, 120);
         c.rect_a(0, TOP_BAR - 1, self.w, 1, rgb(255, 255, 255), 22);
         c.rrect_grad_aa(PAD, 8, 16, 16, 5, ACCENT, ACCENT_DEEP, 255, Corners::ALL);
         let x = row_text_bold(c, f, PAD + 16 + 8, "Ferrite");
         if let Some(top) = self.wins.last() {
-            row_text(c, &f.ui, x + 16, 0, TOP_BAR, top.title, TEXT_DIM);
+            c.text_row(&f.ui, x + 16, 0, TOP_BAR, top.title, TEXT_DIM);
         }
         let clock = format!("up {}", fmt_uptime(self.clock_s));
         let right = self.w - PAD;
-        row_text_right(c, &f.ui, right, 0, TOP_BAR, &clock, TEXT);
+        c.text_right(&f.ui, right, 0, TOP_BAR, &clock, TEXT);
         let res = format!(
             "{}x{}{}",
             self.w * self.scale,
             self.h * self.scale,
             if self.scale > 1 { " @2x" } else { "" }
         );
-        let cw = f.ui.measure(&clock);
-        row_text_right(c, &f.ui, right - cw - 20, 0, TOP_BAR, &res, TEXT_FAINT);
+        let cw = c.measure(&f.ui, &clock);
+        c.text_right(&f.ui, right - cw - 20, 0, TOP_BAR, &res, TEXT_FAINT);
     }
 
-    fn draw_dock<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Canvas<S>) {
+    fn draw_dock<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Gx<'_, S>) {
         let (px, py, pw, ph) = self.dock_panel();
         let (cx0, cy0, cx1, cy1) = c.clip_rect();
         if px - 16 >= cx1 || px + pw + 16 <= cx0 || py - 64 >= cy1 || py + ph + 16 <= cy0 {
@@ -203,13 +176,13 @@ impl Desk {
                     format!("{name} (not available yet)")
                 };
                 let f = &self.fonts.small;
-                let tw = f.measure(&label) + 20;
+                let tw = c.measure(f, &label) + 20;
                 let tx = (x + 28 - tw / 2).clamp(4, (self.w - tw - 4).max(4));
                 let ty = y - lift - 12 - 28;
                 c.shadow_soft(tx, ty, tw, 28, 8, 3, 10, 80);
                 c.rrect_aa(tx, ty, tw, 28, 8, rgb(14, 16, 24), 235, Corners::ALL);
                 c.rrect_stroke(tx, ty, tw, 28, 8, 1, rgb(255, 255, 255), 40, Corners::ALL);
-                row_text(c, f, tx + 10, ty, 28, &label, TEXT);
+                c.text_row(f, tx + 10, ty, 28, &label, TEXT);
             }
         }
     }
@@ -221,7 +194,7 @@ impl Desk {
         })
     }
 
-    fn draw_win<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Canvas<S>, w: &Win, focused: bool) {
+    fn draw_win<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Gx<'_, S>, w: &Win, focused: bool) {
         let f = &self.fonts;
         let (x, y, ww, wh) = (w.x, w.y, w.w, w.h);
         c.shadow_soft(
@@ -252,8 +225,8 @@ impl Desk {
         // title, centred to a fraction of a pixel; shortened with an ellipsis when it does not fit
         let inner = ww - 2 * 84;
         let (tf, tc) = (&f.ui_bold, if focused { TEXT } else { TEXT_FAINT });
-        let tyy = y + (TITLE_H - tf.line_height()) / 2;
-        let tw = tf.measure_q6(w.title);
+        let tyy = y + (TITLE_H - c.lh(tf)) / 2;
+        let tw = c.measure_q6(tf, w.title);
         if tw <= inner * Q6 {
             c.draw_text_q6(tf, (x + ww / 2) * Q6 - tw / 2, tyy, w.title, tc, 255);
         } else if inner > 0 {
@@ -296,7 +269,7 @@ impl Desk {
 
     fn draw_terminal<S: AsRef<[u32]> + AsMut<[u32]>>(
         &self,
-        c: &mut Canvas<S>,
+        c: &mut Gx<'_, S>,
         w: &Win,
         focused: bool,
     ) {
@@ -329,13 +302,13 @@ impl Desk {
         }
     }
 
-    fn draw_monitor<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Canvas<S>, w: &Win) {
+    fn draw_monitor<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Gx<'_, S>, w: &Win) {
         let f = &self.fonts;
         let (x0, mut y) = (w.x + PAD, w.y + TITLE_H + PAD);
         let right = w.x + w.w - PAD;
         for (i, (label, value)) in monitor_rows(&self.stats).iter().enumerate() {
-            row_text(c, &f.ui, x0, y, ROW, label, TEXT_DIM);
-            row_text_right(c, &f.ui_bold, right, y, ROW, value, TEXT);
+            c.text_row(&f.ui, x0, y, ROW, label, TEXT_DIM);
+            c.text_right(&f.ui_bold, right, y, ROW, value, TEXT);
             if i < 3 {
                 c.rect_a(x0, y + ROW - 1, right - x0, 1, rgb(255, 255, 255), 14);
             }
@@ -344,8 +317,8 @@ impl Desk {
         y += 8;
         let track = (right - x0).max(8);
         for (i, (label, value, frac)) in monitor_bars(&self.stats).iter().enumerate() {
-            row_text(c, &f.small, x0, y, 20, label, TEXT_DIM);
-            row_text_right(c, &f.small, right, y, 20, value, TEXT_DIM);
+            c.text_row(&f.small, x0, y, 20, label, TEXT_DIM);
+            c.text_right(&f.small, right, y, 20, value, TEXT_DIM);
             let by = y + 24;
             c.rrect_aa(x0, by, track, 8, 4, rgb(255, 255, 255), 28, Corners::ALL);
             let fw = (track as i64 * *frac as i64 / 1000) as i32;
@@ -361,11 +334,11 @@ impl Desk {
         }
     }
 
-    fn draw_about<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Canvas<S>, w: &Win) {
+    fn draw_about<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Gx<'_, S>, w: &Win) {
         let f = &self.fonts;
         let (x0, mut y) = (w.x + PAD, w.y + TITLE_H + PAD);
         c.rrect_grad_aa(x0, y, 56, 56, 14, ACCENT, ACCENT_DEEP, 255, Corners::ALL);
-        let gw = f.display.measure_q6("F");
+        let gw = c.measure_q6(&f.display, "F");
         c.draw_text_q6(
             &f.display,
             (x0 + 28) * Q6 - gw / 2,
@@ -379,7 +352,7 @@ impl Desk {
         let ver = format!("Version {}", self.version);
         c.draw_text(&f.ui, tx, y + 36, &ver, TEXT_DIM, 255);
         y += 56 + 24;
-        for (label, lines) in about_rows(f, w.w) {
+        for (label, lines) in about_rows(f, self.scale, w.w) {
             c.draw_text(&f.ui, x0, y + 2, label, TEXT_FAINT, 255);
             for (n, l) in lines.iter().enumerate() {
                 c.draw_text(
@@ -397,10 +370,10 @@ impl Desk {
 }
 
 fn row_text_bold<S: AsRef<[u32]> + AsMut<[u32]>>(
-    c: &mut Canvas<S>,
+    c: &mut Gx<'_, S>,
     f: &Fonts,
     x: i32,
     t: &str,
 ) -> i32 {
-    row_text(c, &f.ui_bold, x, 0, TOP_BAR, t, TEXT)
+    c.text_row(&f.ui_bold, x, 0, TOP_BAR, t, TEXT)
 }

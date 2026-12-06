@@ -1,6 +1,7 @@
 //! Vector dock icons drawn from anti-aliased primitives (no bitmaps).
 use crate::theme::*;
-use gfx::{Canvas, Corners, rgb};
+use crate::gx::Gx;
+use gfx::{Corners, rgb};
 
 /// Pixels to 1/16 pixel units.
 const fn f(v: i32) -> i32 {
@@ -13,7 +14,7 @@ const fn t(v: i32) -> i32 {
 }
 
 fn tile<S: AsRef<[u32]> + AsMut<[u32]>>(
-    c: &mut Canvas<S>,
+    c: &mut Gx<'_, S>,
     x: i32,
     y: i32,
     top: u32,
@@ -36,7 +37,7 @@ fn tile<S: AsRef<[u32]> + AsMut<[u32]>>(
 
 /// Draws dock icon `i` (see `DOCK`) with its tile's top-left corner at (x, y). `a` is the opacity.
 pub fn dock_icon<S: AsRef<[u32]> + AsMut<[u32]>>(
-    c: &mut Canvas<S>,
+    c: &mut Gx<'_, S>,
     i: usize,
     x: i32,
     y: i32,
