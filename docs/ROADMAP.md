@@ -39,8 +39,12 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 | Double free of a physical frame panics instead of corrupting the allocator | assert exists; no negative test yet (P) |
 | Write to a read-only kernel page faults cleanly (EC 0x25) | T (CI fault-test job) |
 | Writable+executable mappings are impossible (W^X, WXN) | T (ELF loader rejects W+X; kernel map built without it) |
-| Heap exhaustion, fragmentation under mixed sizes | P |
-| Guard pages under kernel and thread stacks (#4) | P |
+| Heap exhaustion is an explicit panic ("memory allocation of N bytes failed"), not silent | T (scripts/fault-tests.sh, heap-exhaust-test) |
+| Heap fragmentation under mixed sizes | P |
+| Guard pages under kernel thread stacks: overflow faults and is reported as "kernel stack overflow in thread N 'name'" on a dedicated exception stack | T (stack-overflow-test; boot-time probe in selftest: kernel stack guard pages) |
+| Guard page under the boot stack | T (stack-overflow-test-boot) |
+| Thread stack slots exhaust cleanly (spawn fails) and are recycled on reap | T (kstack::selftest) |
+| A single stack frame larger than a page can jump over the guard page (no stack probes) | P (known limitation, see mm/kstack.rs) |
 | Higher-half kernel mapping (#3) | P |
 | TLB: every address-space switch currently runs `tlbi vmalle1`; ASIDs would avoid the flush (ch. 19) | P |
 
@@ -157,4 +161,4 @@ See DEPENDENCIES.md. Pure-Rust, `no_std`, minimal. No `-sys` crates, no libc, no
 ## Status notes
 
 Completed tasks (closed via PR): #6 frame allocator, #9 exception vectors + fault reporting, #10 GICv3 + timer tick, #19 virtio-input, #20 virtio-gpu.
-Partly done (kept open): #3 (identity map with W^X; higher-half still to do), #4 (heap done; guard pages still to do), #14/#18 (shell and utils run in-kernel as the `fsh` crate; userspace port comes with M4/M5), #21 (done: canvas + font are the host-tested `gfx` crate).
+Partly done (kept open): #3 (identity map with W^X; higher-half still to do), #4 (heap and guard pages done), #14/#18 (shell and utils run in-kernel as the `fsh` crate; userspace port comes with M4/M5), #21 (done: canvas + font are the host-tested `gfx` crate).
