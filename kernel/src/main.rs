@@ -63,10 +63,11 @@ unsafe impl GlobalAlloc for IrqSafeHeap {
 static ALLOC: IrqSafeHeap = IrqSafeHeap::empty();
 
 #[unsafe(no_mangle)]
-pub extern "C" fn kmain(_dtb: usize) -> ! {
+pub extern "C" fn kmain(dtb: usize) -> ! {
     trap::init();
     println!("Ferrite OS v{} booting", env!("CARGO_PKG_VERSION"));
     println!("  current EL = {}", boot::current_el());
+    sys::probe_dtb(dtb); // before mm::init: the heap will cover the blob
     mm::init();
     selftest();
     irq::init();

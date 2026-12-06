@@ -31,6 +31,7 @@ SECTIONS
     __stack_top = .;
     . = ALIGN(4K);
     __kernel_end = .;
+    __image_size = __kernel_end - __kernel_start;
 
     /DISCARD/ : { *(.comment) *(.eh_frame*) }
 }

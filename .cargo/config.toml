@@ -5,5 +5,5 @@ krun = "run -p kernel --target aarch64-unknown-none-softfloat"
 hosttest = "test --workspace --exclude kernel"
 
 [target.aarch64-unknown-none-softfloat]
-rustflags = ["-C", "link-arg=-Tkernel/linker.ld", "-C", "relocation-model=static", "-C", "target-cpu=generic", "-C", "force-frame-pointers=yes"]
+rustflags = ["-C", "link-arg=-Tkernel/linker.ld", "-C", "relocation-model=static", "-C", "target-cpu=generic", "-C", "force-frame-pointers=yes", "-C", "link-arg=--oformat=binary"]
 runner = "qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -serial mon:stdio -display cocoa,zoom-to-fit=on -device virtio-gpu-device -device virtio-keyboard-device -device virtio-tablet-device -semihosting -kernel"
