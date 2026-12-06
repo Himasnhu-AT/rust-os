@@ -26,6 +26,7 @@ pub const SYS_PS: u64 = 17;
 pub const SYS_CONSOLE_READ: u64 = 18;
 pub const SYS_NET_INFO: u64 = 19;
 pub const SYS_NET_PING: u64 = 20;
+pub const SYS_SANDBOX_INFO: u64 = 21;
 
 pub const R_SEND: u64 = 1;
 pub const R_RECV: u64 = 2;
@@ -81,7 +82,11 @@ macro_rules! uprintln {
 
 pub fn exit(code: u64) -> ! {
     syscall(SYS_EXIT, code, 0, 0);
-    loop {}
+    // The kernel never returns from SYS_EXIT; this loop is unreachable by design. It is not empty only
+    // so a kernel bug shows up as a spinning process (visible in ps/top) and not as undefined behaviour.
+    loop {
+        core::hint::spin_loop();
+    }
 }
 
 pub fn getpid() -> u64 {

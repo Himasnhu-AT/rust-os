@@ -226,10 +226,7 @@ fn user_selftest() {
         "bad programs were not faulted"
     );
     // let the scheduler reap the finished processes, then check their frames were returned
-    for _ in 0..5 {
-        sched::yield_now();
-        irq::wait();
-    }
+    settle();
     // init -> echo-server + echo-client: capabilities, rendezvous IPC and shared memory
     proc::spawn_demo("ipc-demo").unwrap_or_else(|e| panic!("spawn ipc-demo: {e}"));
     let t1 = desktop::uptime_ms();
@@ -241,15 +238,11 @@ fn user_selftest() {
         6,
         "ipc-demo/echo-server/echo-client did not all succeed"
     );
-    for _ in 0..5 {
-        sched::yield_now();
-        irq::wait();
-    }
+    settle();
     ipc_selftest();
-    for _ in 0..5 {
-        sched::yield_now();
-        irq::wait();
-    }
+    kill_selftest();
+    sandbox_selftest();
+    settle();
     assert_eq!(
         mm::frame::free_count(),
         frames,
@@ -262,6 +255,120 @@ fn user_selftest() {
     );
     println!(
         "selftest: user mode OK (EL0 syscalls, isolation, fault kill, IPC, capabilities, shared memory, no leaks)"
+    );
+}
+
+/// Waits until every finished or killed process has been torn down and its memory returned. This is a
+/// condition, not a delay: it returns the moment [sched::pending_teardown] is zero and panics if that
+/// does not happen within the bound.
+fn settle() {
+    let t0 = desktop::uptime_ms();
+    while sched::pending_teardown() != 0 {
+        assert!(
+            desktop::uptime_ms() < t0 + 3000,
+            "{} processes were not torn down",
+            sched::pending_teardown()
+        );
+        sched::yield_now();
+        irq::wait();
+    }
+}
+
+/// A kill takes effect by the next timer tick, however many other processes are runnable: killed
+/// processes are scheduled before all others and their memory is back by then.
+fn kill_selftest() {
+    const SPINNERS: usize = 30;
+    const VICTIMS: usize = 2;
+    settle();
+    let frames = mm::frame::free_count();
+    let ids: alloc::vec::Vec<u32> = (0..SPINNERS)
+        .map(|_| proc::spawn_demo("spin").unwrap_or_else(|e| panic!("spawn spin: {e}")))
+        .collect();
+    // let them all run, so the kill finds them preempted at EL0 and not before their first instruction
+    let t0 = irq::ticks();
+    while irq::ticks() < t0 + SPINNERS as u64 + 2 {
+        irq::wait();
+    }
+    let t1 = irq::ticks();
+    for &id in &ids[SPINNERS - VICTIMS..] {
+        assert!(sched::kill(id), "kill of spinner {id} refused");
+    }
+    // the first time this thread runs again after a timer tick, the victims must be gone: they are
+    // scheduled before every other runnable process, so their number does not matter
+    while irq::ticks() == t1 {
+        irq::wait();
+    }
+    assert_eq!(
+        sched::pending_teardown(),
+        0,
+        "killed processes still alive after the first tick with {SPINNERS} runnable processes"
+    );
+    let last = sched::LAST_EXIT_TICK.load(core::sync::atomic::Ordering::Relaxed);
+    assert!(
+        (t1..=t1 + 1).contains(&last),
+        "the last victim exited at tick {last}, the kill was at tick {t1}"
+    );
+    for &id in &ids[SPINNERS - VICTIMS..] {
+        assert!(
+            sched::snapshot()
+                .iter()
+                .all(|t| t.0 != id || t.2 == sched::State::Dead),
+            "killed process {id} is still alive"
+        );
+    }
+    for &id in &ids[..SPINNERS - VICTIMS] {
+        assert!(sched::kill(id), "kill of spinner {id} refused");
+    }
+    settle();
+    assert_eq!(
+        mm::frame::free_count(),
+        frames,
+        "killed processes leaked frames"
+    );
+    println!(
+        "selftest: kill OK ({VICTIMS} of {SPINNERS} runnable processes gone by the next tick, frames returned)"
+    );
+}
+
+/// The spawn policy against an unprivileged attacker: the probe checks the exact errors itself; the
+/// kernel's counters confirm what it refused and why, and that nothing is left over.
+fn sandbox_selftest() {
+    use core::sync::atomic::Ordering::Relaxed;
+    settle();
+    let frames = mm::frame::free_count();
+    let denied = |i: usize| syscall::SPAWN_DENIALS[i].load(Relaxed);
+    let before = [denied(0), denied(1), denied(2), denied(3)];
+    let ok0 = syscall::EXITS_OK.load(Relaxed);
+    proc::spawn_demo("sandbox-probe").unwrap_or_else(|e| panic!("spawn sandbox-probe: {e}"));
+    let t0 = desktop::uptime_ms();
+    // sandbox-probe (system), its unprivileged copy and hello exit with status 0; the bomb's children are killed
+    while desktop::uptime_ms() < t0 + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + 3 {
+        irq::wait();
+    }
+    assert_eq!(
+        syscall::EXITS_OK.load(Relaxed),
+        ok0 + 3,
+        "the sandbox probe did not finish"
+    );
+    settle();
+    let d = |i: usize| denied(i) - before[i];
+    // 5 system programs, each twice (plain and with arguments); one refusal ends the bomb; the dive
+    // chain ends with one depth refusal
+    assert_eq!(
+        d(0),
+        2 * sandbox::SYSTEM_PROGRAMS.len() as u32,
+        "system program refusals"
+    );
+    assert_eq!(d(1), 1, "depth refusals");
+    assert_eq!(d(2), 1, "job limit refusals");
+    assert_eq!(d(3), 0, "reserve refusals");
+    assert_eq!(
+        mm::frame::free_count(),
+        frames,
+        "the sandbox probe leaked frames"
+    );
+    println!(
+        "selftest: sandbox OK (system programs refused, spawn bomb and spawn chain stopped, no leaks)"
     );
 }
 
@@ -312,12 +419,9 @@ fn login_selftest() {
         ok0 + 4,
         "the login scenario did not finish"
     );
-    // killed services are reaped by the scheduler a few ticks later: let that finish before the
-    // frame accounting at the end of the user-mode selftest
-    for _ in 0..20 {
-        sched::yield_now();
-        irq::wait();
-    }
+    // killed services are torn down by the scheduler shortly after: wait for that (a condition, not a
+    // number of ticks) before the frame accounting at the end of the user-mode selftest
+    settle();
     println!(
         "selftest: login OK (installer, authd, login, sh, console input, credentials at the file service)"
     );

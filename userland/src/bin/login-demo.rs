@@ -43,19 +43,17 @@ fn check(ok: bool, why: &str) {
 
 /// Waits for one particular child; any other child that exits first is a failure of the setup.
 fn wait_for(pid: i64, what: &str) -> i64 {
-    loop {
-        let (p, code) = wait();
-        if p == pid {
-            return code;
-        }
-        if p < 0 {
-            fail(what);
-        }
-        uprintln!(
-            "login-demo: unexpected exit of process {p} (status {code}) while waiting for {what}"
-        );
-        fail("a service died");
+    let (p, code) = wait();
+    if p == pid {
+        return code;
     }
+    if p < 0 {
+        fail(what);
+    }
+    uprintln!(
+        "login-demo: unexpected exit of process {p} (status {code}) while waiting for {what}"
+    );
+    fail("a service died")
 }
 
 #[unsafe(no_mangle)]
@@ -183,7 +181,6 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         "the closed session's badge was not refused",
     );
     uprintln!("login-demo: the closed session's badge is refused (EACCES)");
-    drop(fs);
     check(
         kill(authd) == 0 && kill(vfsd) == 0,
         "cannot stop the services",

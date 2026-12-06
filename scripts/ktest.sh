@@ -208,6 +208,15 @@ for pw in wonderland nosuchpassword wrongone wrongtwo wrongthree wrongfour; do
   ! printf '%s\n' "$clean" | grep -qF -- "$pw" || { echo "boot test FAILED: a password appeared in the console output"; exit 1; }
 done
 echo "$out" | grep -q "selftest: ipc OK"
+# kill takes effect by the next tick (however many processes are runnable) and returns the memory (no sleep-based settling)
+echo "$out" | grep -q "selftest: kill OK (2 of 30 runnable processes gone by the next tick, frames returned)"
+# spawn policy: an unprivileged process cannot start system programs, a spawn bomb and a spawn chain are stopped
+echo "$out" | grep -q "sandbox: pid [0-9]* (class Session, uid 0, depth 1) may not start authd: system program"
+echo "$out" | grep -q "may not start sandbox-probe: job process limit"
+echo "$out" | grep -q "may not start sandbox-probe: spawn depth limit"
+echo "$out" | grep -q "sandbox-probe: unprivileged process confined"
+echo "$out" | grep -q "sandbox-probe: spawn policy OK"
+echo "$out" | grep -q "selftest: sandbox OK"
 if [ "${KTEST_NO_DISK:-0}" = 1 ]; then
   echo "$out" | grep -q "selftest: virtio-blk SKIPPED: no virtio-blk device attached"
 else

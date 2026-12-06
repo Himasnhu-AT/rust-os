@@ -1,7 +1,10 @@
 # Application sandboxing: research and design
 
-Status: **design, plus one implemented step** (`libs/manifest`, host-tested). Nothing in the kernel enforces sandboxing yet; section 3 lists
-exactly what is missing. Every claim about Ferrite below names the file and line it was read from (lines as of the commit this document was
+Status: **design, plus two implemented steps**: `libs/manifest` (host-tested) and the first kernel enforcement, `libs/sandbox` (class, uid and
+spawn depth per process, a name list of system programs that only system processes may start, per-job process limit, spawn depth limit and a
+system reserve of process slots; host-tested and boot-tested by `sandbox-probe`). This closes the spawn part of gaps G1 and G3 only for the named
+programs and the process count: gaps G2 (limits and usage counters), G4 to G19 and every other part of section 3 are still open, and the name list is
+a stopgap until the Spawner capability (M23.4) replaces name-based `SYS_SPAWN`. Every claim about Ferrite below names the file and line it was read from (lines as of the commit this document was
 written against; they drift, the file names do not).
 
 Goal, as given: **every installed application and every non-system-level process runs sandboxed**, as prevention, not detection. "Sandboxed" here

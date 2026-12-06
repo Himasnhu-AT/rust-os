@@ -75,6 +75,7 @@ fn main() {
         "segv",
         "echo-server",
         "echo-client",
+        "sandbox-probe",
         "stress",
         "stress-worker",
         "blocker-recv",

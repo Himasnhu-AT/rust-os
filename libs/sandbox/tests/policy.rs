@@ -1,0 +1,177 @@
+use sandbox::*;
+
+const SYS: Identity = Identity::KERNEL;
+const LOAD: Load = Load {
+    total: 10,
+    max_total: 128,
+    job_live: 1,
+};
+
+fn session(depth: u8) -> Identity {
+    Identity {
+        class: Class::Session,
+        uid: 1000,
+        depth,
+    }
+}
+
+#[test]
+fn system_programs_only_from_system() {
+    for p in SYSTEM_PROGRAMS {
+        let c = spawn_check(&SYS, p, &LOAD).unwrap();
+        assert_eq!((c.class, c.depth), (Class::System, 0));
+        for class in [Class::Session, Class::App, Class::Helper] {
+            let parent = Identity {
+                class,
+                uid: 5,
+                depth: 1,
+            };
+            assert_eq!(
+                spawn_check(&parent, p, &LOAD),
+                Err(Deny::SystemProgram),
+                "{p} from {class:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn system_program_names_are_exact() {
+    for p in [
+        "Authd", "authd ", " authd", "authd\0", "./authd", "/authd", "", "auth", "vfsd2", "INIT",
+    ] {
+        assert!(!is_system_program(p), "{p:?}");
+    }
+    // a near-miss name is just an unprivileged program (and would not exist in the program table)
+    assert!(spawn_check(&session(1), "authd2", &LOAD).is_ok());
+}
+
+#[test]
+fn system_programs_are_denied_before_limits() {
+    let full = Load {
+        total: 128,
+        max_total: 128,
+        job_live: 99,
+    };
+    let deep = Identity {
+        class: Class::Session,
+        uid: 1,
+        depth: 200,
+    };
+    assert_eq!(spawn_check(&deep, "login", &full), Err(Deny::SystemProgram));
+}
+
+#[test]
+fn unprivileged_children_inherit_and_never_gain() {
+    let c = spawn_check(&SYS, "hello", &LOAD).unwrap();
+    assert_eq!(
+        c,
+        Identity {
+            class: Class::Session,
+            uid: 0,
+            depth: 1
+        }
+    );
+    let c = spawn_check(&session(1), "hello", &LOAD).unwrap();
+    assert_eq!(
+        c,
+        Identity {
+            class: Class::Session,
+            uid: 1000,
+            depth: 2
+        }
+    );
+    for class in [Class::App, Class::Helper] {
+        let p = Identity {
+            class,
+            uid: 7,
+            depth: 1,
+        };
+        let c = spawn_check(&p, "hello", &LOAD).unwrap();
+        assert_eq!((c.class, c.uid), (class, 7));
+        assert!(c.class <= p.class);
+    }
+}
+
+#[test]
+fn depth_limit_boundaries() {
+    assert!(spawn_check(&session(MAX_SPAWN_DEPTH - 1), "hello", &LOAD).is_ok());
+    assert_eq!(
+        spawn_check(&session(MAX_SPAWN_DEPTH), "hello", &LOAD),
+        Err(Deny::Depth)
+    );
+    assert_eq!(
+        spawn_check(&session(u8::MAX), "hello", &LOAD),
+        Err(Deny::Depth)
+    );
+}
+
+#[test]
+fn job_limit_boundaries() {
+    let at = |n| Load {
+        job_live: n,
+        ..LOAD
+    };
+    assert!(spawn_check(&session(1), "hello", &at(MAX_JOB_PROCS - 1)).is_ok());
+    assert_eq!(
+        spawn_check(&session(1), "hello", &at(MAX_JOB_PROCS)),
+        Err(Deny::JobFull)
+    );
+    assert_eq!(
+        spawn_check(&session(1), "hello", &at(usize::MAX)),
+        Err(Deny::JobFull)
+    );
+    // a system parent starts a new job each time: the job count of its own job does not matter
+    assert!(spawn_check(&SYS, "hello", &at(usize::MAX)).is_ok());
+}
+
+#[test]
+fn reserve_boundaries() {
+    let at = |n| Load {
+        total: n,
+        max_total: 128,
+        job_live: 1,
+    };
+    assert!(spawn_check(&session(1), "hello", &at(128 - SYSTEM_RESERVE - 1)).is_ok());
+    assert_eq!(
+        spawn_check(&session(1), "hello", &at(128 - SYSTEM_RESERVE)),
+        Err(Deny::Reserve)
+    );
+    assert_eq!(spawn_check(&SYS, "hello", &at(128)), Err(Deny::Reserve));
+    // system programs may use the reserve
+    assert!(spawn_check(&SYS, "login", &at(128 - 1)).is_ok());
+    // a limit smaller than the reserve refuses every unprivileged spawn instead of wrapping
+    let tiny = Load {
+        total: 0,
+        max_total: 3,
+        job_live: 0,
+    };
+    assert_eq!(spawn_check(&SYS, "hello", &tiny), Err(Deny::Reserve));
+}
+
+#[test]
+fn class_numbers_round_trip() {
+    for n in 0..4 {
+        assert_eq!(Class::from_u64(n).unwrap().as_u64(), n);
+    }
+    assert_eq!(Class::from_u64(4), None);
+    assert_eq!(Class::from_u64(u64::MAX), None);
+    assert!(
+        Class::System > Class::Session && Class::Session > Class::App && Class::App > Class::Helper
+    );
+}
+
+#[test]
+fn a_chain_of_spawns_terminates() {
+    // property: following spawns from a system process, depth strictly grows and ends at the limit
+    let mut p = SYS;
+    let mut n = 0;
+    while let Ok(c) = spawn_check(&p, "hello", &LOAD) {
+        assert!(c.depth > p.depth);
+        assert!(c.class <= Class::Session);
+        p = c;
+        n += 1;
+        assert!(n <= MAX_SPAWN_DEPTH as usize);
+    }
+    assert_eq!(n, MAX_SPAWN_DEPTH as usize);
+}

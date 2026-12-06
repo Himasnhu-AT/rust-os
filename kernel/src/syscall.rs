@@ -25,6 +25,8 @@ pub const SYS_PS: u64 = 17;
 pub const SYS_CONSOLE_READ: u64 = 18;
 pub const SYS_NET_INFO: u64 = 19;
 pub const SYS_NET_PING: u64 = 20;
+/// Returns the caller's sandbox identity: x0 = class (sandbox::Class number), x1 = uid | spawn depth << 32.
+pub const SYS_SANDBOX_INFO: u64 = 21;
 
 pub const ENOSYS: u64 = (-38i64) as u64;
 pub const EFAULT: u64 = (-14i64) as u64;
@@ -33,6 +35,8 @@ pub const EINVAL: u64 = (-22i64) as u64;
 /// Counters used by the boot self-test.
 pub static EXITS_OK: AtomicU32 = AtomicU32::new(0);
 pub static USER_FAULTS: AtomicU32 = AtomicU32::new(0);
+/// Spawns the sandbox policy refused, by reason (system program, depth, job size, reserve).
+pub static SPAWN_DENIALS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 
 #[repr(C)]
 pub struct Frame {
@@ -339,10 +343,22 @@ fn dispatch(f: &mut Frame) {
                     None => return f.x[0] = EBADF,
                 }
             };
-            match crate::proc::spawn_elf(name, image, boot, &args) {
-                Ok(id) => {
-                    sched::set_parent(id, current_id());
-                    500 + id as u64
+            match crate::proc::spawn_elf(name, image, boot, &args, sched::Origin::Process) {
+                Ok(id) => 500 + id as u64,
+                Err(crate::proc::SpawnError::Denied(d)) => {
+                    let n = sched::with_current(|t| (t.id, t.ident));
+                    SPAWN_DENIALS[d as usize].fetch_add(1, Ordering::Relaxed);
+                    crate::println!(
+                        "sandbox: pid {} (class {:?}, uid {}, depth {}) may not start {name}: {d}",
+                        n.0,
+                        n.1.class,
+                        n.1.uid,
+                        n.1.depth
+                    );
+                    match d {
+                        sandbox::Deny::SystemProgram => EPERM,
+                        _ => EAGAIN,
+                    }
                 }
                 Err(crate::proc::SpawnError::NoMemory | crate::proc::SpawnError::Map(_)) => ENOMEM,
                 Err(crate::proc::SpawnError::TooManyProcesses) => EAGAIN,
@@ -434,6 +450,11 @@ fn dispatch(f: &mut Frame) {
                 },
                 _ => EINVAL,
             }
+        }
+        SYS_SANDBOX_INFO => {
+            let id = sched::with_current(|t| t.ident);
+            f.x[1] = id.uid as u64 | (id.depth as u64) << 32;
+            id.class.as_u64()
         }
         _ => ENOSYS,
     };
