@@ -9,5 +9,6 @@ out=$(timeout 60 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -nog
 echo "$out"
 echo "$out" | grep -q "selftest: frame allocator + heap OK"
 echo "$out" | grep -q "selftest: timer IRQ OK"
+echo "$out" | grep -q "selftest: scheduler OK"
 echo "$out" | grep -q "Hello Ferrite"
 echo "boot test passed"

@@ -14,15 +14,53 @@ mod gpu;
 mod input;
 mod irq;
 mod mm;
+mod sched;
 mod semihosting;
 mod sys;
 mod trap;
 mod virtio;
 
+use core::alloc::{GlobalAlloc, Layout};
 use linked_list_allocator::LockedHeap;
 
+/// Heap wrapper that masks IRQs during allocation, so a thread preempted inside the allocator can
+/// never leave the lock held while another thread tries to allocate.
+pub struct IrqSafeHeap(LockedHeap);
+
+impl IrqSafeHeap {
+    const fn empty() -> Self {
+        IrqSafeHeap(LockedHeap::empty())
+    }
+    /// # Safety
+    /// Same contract as Heap::init: the region must be unused, valid RAM; call once.
+    pub unsafe fn init(&self, base: *mut u8, size: usize) {
+        // SAFETY: forwarded contract.
+        unsafe { self.0.lock().init(base, size) }
+    }
+    pub fn used(&self) -> usize {
+        sched::without_irq(|| self.0.lock().used())
+    }
+}
+
+// SAFETY: forwards to LockedHeap (which upholds the GlobalAlloc contract) with IRQs masked.
+unsafe impl GlobalAlloc for IrqSafeHeap {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        let d = sched::irq_save();
+        // SAFETY: same contract as the caller's.
+        let p = unsafe { self.0.alloc(l) };
+        sched::irq_restore(d);
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        let d = sched::irq_save();
+        // SAFETY: same contract as the caller's.
+        unsafe { self.0.dealloc(p, l) };
+        sched::irq_restore(d);
+    }
+}
+
 #[global_allocator]
-static ALLOC: LockedHeap = LockedHeap::empty();
+static ALLOC: IrqSafeHeap = IrqSafeHeap::empty();
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kmain(_dtb: usize) -> ! {
@@ -32,8 +70,10 @@ pub extern "C" fn kmain(_dtb: usize) -> ! {
     mm::init();
     selftest();
     irq::init();
+    sched::init();
     irq::enable();
     irq_selftest();
+    sched_selftest();
 
     #[cfg(feature = "fault-test")]
     {
@@ -90,6 +130,55 @@ fn irq_selftest() {
         "selftest: timer IRQ OK ({} ticks in {} ms)",
         irq::ticks() - start,
         desktop::uptime_ms() - t0
+    );
+}
+
+static COUNTERS: [core::sync::atomic::AtomicU64; 3] = [
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+];
+
+extern "C" fn spinner(i: usize) {
+    // never yields: only preemption can let the other threads run
+    loop {
+        COUNTERS[i].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+extern "C" fn sleeper(i: usize) {
+    for _ in 0..5 {
+        COUNTERS[i].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        sched::sleep_ms(20);
+    }
+}
+
+fn sched_selftest() {
+    use core::sync::atomic::Ordering::Relaxed;
+    let a = sched::spawn("spin-a", spinner, 0);
+    let b = sched::spawn("spin-b", spinner, 1);
+    sched::spawn("sleeper", sleeper, 2);
+    let t0 = desktop::uptime_ms();
+    while desktop::uptime_ms() < t0 + 3000 {
+        irq::wait();
+        if COUNTERS[0].load(Relaxed) > 0
+            && COUNTERS[1].load(Relaxed) > 0
+            && COUNTERS[2].load(Relaxed) >= 5
+        {
+            break;
+        }
+    }
+    let c: alloc::vec::Vec<u64> = COUNTERS.iter().map(|x| x.load(Relaxed)).collect();
+    assert!(
+        c[0] > 0 && c[1] > 0 && c[2] >= 5,
+        "scheduler did not run all threads: {c:?}"
+    );
+    sched::kill(a);
+    sched::kill(b);
+    sched::yield_now();
+    println!(
+        "selftest: scheduler OK (3 threads preempted, {} switches' worth of work)",
+        c[0].min(c[1]) > 0
     );
 }
 

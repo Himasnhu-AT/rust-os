@@ -42,7 +42,7 @@ impl Host for KernelHost {
         MemInfo {
             total_kib: (total * mm::PAGE / 1024) as u64,
             free_kib: (free * mm::PAGE / 1024) as u64,
-            heap_used_kib: (crate::ALLOC.lock().used() / 1024) as u64,
+            heap_used_kib: (crate::ALLOC.used() / 1024) as u64,
             heap_total_kib: (mm::HEAP_FRAMES * mm::PAGE / 1024) as u64,
         }
     }
