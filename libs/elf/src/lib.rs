@@ -52,16 +52,22 @@ impl<'a> Elf<'a> {
     }
 }
 
+/// n bytes at offset o; an offset so large that o + n overflows is out of range, not a wrap-around.
+fn field(d: &[u8], o: usize, n: usize) -> Result<&[u8], Error> {
+    d.get(o..o.checked_add(n).ok_or(Error::TooShort)?)
+        .ok_or(Error::TooShort)
+}
+
 fn u16le(d: &[u8], o: usize) -> Result<u64, Error> {
-    let b = d.get(o..o + 2).ok_or(Error::TooShort)?;
+    let b = field(d, o, 2)?;
     Ok(u16::from_le_bytes([b[0], b[1]]) as u64)
 }
 fn u32le(d: &[u8], o: usize) -> Result<u64, Error> {
-    let b = d.get(o..o + 4).ok_or(Error::TooShort)?;
+    let b = field(d, o, 4)?;
     Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64)
 }
 fn u64le(d: &[u8], o: usize) -> Result<u64, Error> {
-    let b = d.get(o..o + 8).ok_or(Error::TooShort)?;
+    let b = field(d, o, 8)?;
     let mut a = [0u8; 8];
     a.copy_from_slice(b);
     Ok(u64::from_le_bytes(a))
@@ -83,7 +89,7 @@ pub fn parse(data: &[u8], lo: u64, hi: u64) -> Result<Elf<'_>, Error> {
         return Err(Error::Unsupported); // ET_EXEC for EM_AARCH64 only
     }
     let entry = u64le(data, 24)?;
-    let phoff = u64le(data, 32)? as usize;
+    let phoff = usize::try_from(u64le(data, 32)?).map_err(|_| Error::BadHeader)?;
     let phentsize = u16le(data, 54)? as usize;
     let phnum = u16le(data, 56)? as usize;
     if phentsize != 56 || phnum == 0 || phnum > 64 {
@@ -118,16 +124,21 @@ pub fn parse(data: &[u8], lo: u64, hi: u64) -> Result<Elf<'_>, Error> {
             return Err(Error::WriteExec);
         }
         let fend = offset.checked_add(filesz).ok_or(Error::BadHeader)?;
-        let file = data
-            .get(offset as usize..fend as usize)
+        let file = usize::try_from(offset)
+            .ok()
+            .zip(usize::try_from(fend).ok())
+            .and_then(|(a, b)| data.get(a..b))
             .ok_or(Error::TooShort)?;
         if elf.count == MAX_SEGMENTS {
             return Err(Error::TooManySegments);
         }
         // reject overlaps at page granularity (two segments sharing a page would need merged perms)
-        let (pa, pb) = (vaddr & !0xfff, (vend + 0xfff) & !0xfff);
+        let (pa, pb) = (vaddr & !0xfff, vend.saturating_add(0xfff) & !0xfff);
         for s in elf.segments() {
-            let (sa, sb) = (s.vaddr & !0xfff, (s.vaddr + s.mem_size + 0xfff) & !0xfff);
+            let (sa, sb) = (
+                s.vaddr & !0xfff,
+                s.vaddr.saturating_add(s.mem_size).saturating_add(0xfff) & !0xfff,
+            );
             if pa < sb && sa < pb {
                 return Err(Error::Overlap);
             }
@@ -248,6 +259,16 @@ mod tests {
         let mut tr = ok.clone();
         tr.truncate(64 + 56 + 2);
         assert_eq!(parse(&tr, LO, HI).err(), Some(Error::TooShort));
+    }
+
+    #[test]
+    fn huge_header_offsets_do_not_overflow() {
+        // found by the fuzzer: a program-header offset near usize::MAX made o + 2 wrap
+        let mut e = build(LO, &[(LO, 0x1000, PF_R | PF_X, &[0; 4])]);
+        e[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(parse(&e, LO, HI).err(), Some(Error::TooShort));
+        e[32..40].copy_from_slice(&(u64::MAX - 1).to_le_bytes());
+        assert_eq!(parse(&e, LO, HI).err(), Some(Error::TooShort));
     }
 
     #[test]

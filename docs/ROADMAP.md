@@ -104,7 +104,7 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 | Unlink of an open file: data lives until the last close; link counts correct (ch. 39-40) | P (in-memory VFS has link/unlink; open-file semantics not modelled) |
 | `rename` is atomic: after a crash the old or the new name exists, never neither | P |
 | Directory cycles and `..` handling; path longer than limit; names with `/` or NUL | partial (VFS path normalisation T; limits P) |
-| Fuzzing the on-disk parser (`forbid(unsafe_code)`, cargo-fuzz) (#5) | P |
+| Fuzzing the on-disk parser (`forbid(unsafe_code)`, cargo-fuzz) (#5) | partial (cargo-fuzz scaffolding and CI for the elf, fdt and fsh parsers, seed corpus replayed by `libs/*/tests/corpus.rs` T; the on-disk FS parser has no target until it exists) |
 
 ### M7 Shell & core utilities — POSIX utility behaviour, LFS for layout
 | Edge case | Status |
