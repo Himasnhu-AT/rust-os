@@ -10,6 +10,10 @@ static KLOG: spin::Mutex<Vec<String>> = spin::Mutex::new(Vec::new());
 
 /// Appends a line to the kernel log (shown by 'dmesg').
 pub fn klog(msg: &str) {
+    crate::sched::without_irq(|| klog_locked(msg))
+}
+
+fn klog_locked(msg: &str) {
     let mut l = KLOG.lock();
     if l.len() >= 200 {
         l.remove(0);
@@ -50,7 +54,7 @@ impl Host for KernelHost {
         self.screen
     }
     fn kernel_log(&self) -> Vec<String> {
-        KLOG.lock().clone()
+        crate::sched::without_irq(|| KLOG.lock().clone())
     }
     fn processes(&self) -> Vec<Proc> {
         self.procs.clone()

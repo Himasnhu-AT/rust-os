@@ -73,6 +73,7 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 |---|---|
 | No lost wake-up: waiters become Blocked while holding the endpoint lock and re-check their condition after every wake-up (ch. 30) | T (stress test: 4 senders, 200 messages, sum checked) |
 | Lock order endpoint -> scheduler is never reversed (ch. 32, deadlock) | T by construction; documented in `ipc.rs`; P for a lockdep-style debug check |
+| Every lock reachable from the scheduler or an interrupt is taken with IRQs masked (the frame allocator was not, and deadlocked on slow CI when a process was reaped while `kmain` held it) | fixed; no regression test (P: debug assertion that such locks are only taken masked) |
 | Rights only shrink: derived capability cannot gain rights; receive-only handle cannot send | T (echo-client) |
 | Bad or closed handle returns an error | T (echo-client) |
 | Capability table full: creating a handle fails cleanly; recv refuses to block when a transferred capability would be dropped | T (capfill) |
