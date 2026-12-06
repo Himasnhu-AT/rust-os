@@ -43,7 +43,7 @@ fn main() {
     let st = cmd.status().expect("failed to run cargo for userland");
     assert!(st.success(), "building userland failed");
     let rel = target_dir.join("aarch64-unknown-none-softfloat/release");
-    for name in ["hello", "ptrcheck"] {
+    for name in ["hello", "ptrcheck", "init", "echo-server", "echo-client"] {
         fs::copy(rel.join(name), out.join(format!("{name}.elf")))
             .unwrap_or_else(|e| panic!("copy {name}: {e}"));
     }

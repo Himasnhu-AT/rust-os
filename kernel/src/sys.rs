@@ -67,8 +67,10 @@ impl Host for KernelHost {
         klog("power off requested");
         crate::semihosting::exit(0);
     }
-    fn spawn_demo(&mut self, name: &str) -> Option<u32> {
-        crate::proc::spawn_demo(name).map(|id| 500 + id)
+    fn spawn_demo(&mut self, name: &str) -> Result<u32, String> {
+        crate::proc::spawn_demo(name)
+            .map(|id| 500 + id)
+            .map_err(|e| alloc::format!("{e}"))
     }
     fn sleep_ms(&mut self, ms: u64) {
         let end = crate::desktop::uptime_ms() + ms;
@@ -78,50 +80,46 @@ impl Host for KernelHost {
     }
 }
 
-/// Locates the device tree: x0 if the loader provided one, otherwise a scan of RAM (QEMU places the
-/// blob somewhere in RAM when booting a bare ELF and leaves x0 empty). Logs what it describes.
+/// Reads the device tree the loader passed in x0 and checks it against the memory layout the kernel
+/// was built for. QEMU passes the blob when the kernel is booted as an arm64 Image (see boot.rs); a
+/// missing or different layout is a configuration error, so this panics instead of guessing.
 pub fn probe_dtb(x0: usize) {
     let (ram_lo, ram_hi) = (mm::RAM_BASE, mm::RAM_BASE + mm::RAM_SIZE);
-    let image = (mm::RAM_BASE, mm::kernel_end());
-    let candidates = core::iter::once(x0).chain((ram_lo..ram_hi).step_by(4096));
-    for base in candidates {
-        if base == 0
-            || base % 8 != 0
-            || !(ram_lo..ram_hi - 8).contains(&base)
-            || (image.0..image.1).contains(&base) && base >= 0x4008_0000
-        {
-            continue;
-        }
-        // SAFETY: base lies inside RAM that is mapped read/write; only 8 bytes are read here.
-        let head = unsafe { core::slice::from_raw_parts(base as *const u8, 8) };
-        if head[..4] != [0xd0, 0x0d, 0xfe, 0xed] {
-            continue;
-        }
-        let total = u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize;
-        if !(64..=(1 << 20)).contains(&total) || base + total > ram_hi {
-            continue;
-        }
-        // SAFETY: range checked above to be inside mapped RAM.
-        let blob = unsafe { core::slice::from_raw_parts(base as *const u8, total) };
-        if let Ok(f) = fdt::Fdt::parse(blob) {
-            let mem = f.memory();
-            crate::println!(
-                "dtb: {} bytes at {:#x}, model '{}', {} cpu(s), memory {:?}",
-                total,
-                base,
-                f.string("", "model").unwrap_or("?"),
-                f.cpu_count(),
-                mem
-            );
-            if let Some((b, s)) = mem
-                && (b as usize != mm::RAM_BASE || s as usize != mm::RAM_SIZE)
-            {
-                crate::println!(
-                    "dtb: warning: RAM differs from the built-in layout (run QEMU with -m 512M)"
-                );
-            }
-            return;
-        }
-    }
-    crate::println!("dtb: not found (x0={x0:#x})");
+    assert!(
+        x0 != 0,
+        "no device tree: x0 is 0 (boot the kernel image with QEMU -kernel; ELF boots pass no DTB)"
+    );
+    assert!(
+        x0.is_multiple_of(8) && (ram_lo..ram_hi - 8).contains(&x0),
+        "device tree pointer {x0:#x} is outside RAM"
+    );
+    // SAFETY: x0 lies inside RAM that is mapped read/write; only the 8-byte header is read here.
+    let head = unsafe { core::slice::from_raw_parts(x0 as *const u8, 8) };
+    assert!(
+        head[..4] == [0xd0, 0x0d, 0xfe, 0xed],
+        "device tree magic missing at {x0:#x}"
+    );
+    let total = u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize;
+    assert!(
+        (64..=(1 << 20)).contains(&total) && x0 + total <= ram_hi,
+        "device tree size {total} is implausible"
+    );
+    // SAFETY: range checked above to be inside mapped RAM.
+    let blob = unsafe { core::slice::from_raw_parts(x0 as *const u8, total) };
+    let f = fdt::Fdt::parse(blob).expect("device tree is malformed");
+    let (base, size) = f.memory().expect("device tree has no memory node");
+    crate::println!(
+        "dtb: {} bytes at {:#x}, model '{}', {} cpu(s), memory {:?}",
+        total,
+        x0,
+        f.string("", "model").unwrap_or("unknown"),
+        f.cpu_count(),
+        (base, size)
+    );
+    assert!(
+        base as usize == mm::RAM_BASE && size as usize == mm::RAM_SIZE,
+        "RAM layout {base:#x}+{size:#x} differs from the built-in {:#x}+{:#x}: run QEMU with -m 512M (dynamic RAM sizing is not implemented)",
+        mm::RAM_BASE,
+        mm::RAM_SIZE
+    );
 }

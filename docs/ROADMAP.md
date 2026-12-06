@@ -32,5 +32,7 @@ Stretch: x86_64 port, USB, audio, package manager, WASM app sandbox, Raspberry P
 See DEPENDENCIES.md. Pure-Rust, `no_std`, minimal. No `-sys` crates, no libc, no C/C++ build chains (enforced by `cargo deny`).
 
 ## Status notes
+
+- M5 (#12): capability tables, synchronous rendezvous IPC, capability transfer and shared memory are implemented and boot-tested (init spawns an echo server and client). Failure paths are explicit: no silent fallbacks for DTB, GIC, timer or spawn errors.
 Completed tasks (closed via PR): #6 frame allocator, #9 exception vectors + fault reporting, #10 GICv3 + timer tick, #19 virtio-input, #20 virtio-gpu.
 Partly done (kept open): #3 (identity map with W^X; higher-half still to do), #4 (heap done; guard pages still to do), #14/#18 (shell and utils run in-kernel as the `fsh` crate; userspace port comes with M4/M5), #21 (canvas + font live in the kernel; to be split into a crate).

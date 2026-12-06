@@ -64,8 +64,8 @@ pub trait Host {
     fn power(&mut self, reboot: bool);
     fn sleep_ms(&mut self, ms: u64);
     /// Starts a built-in user-mode demo program (EL0) and returns its pid.
-    fn spawn_demo(&mut self, _name: &str) -> Option<u32> {
-        None
+    fn spawn_demo(&mut self, _name: &str) -> Result<u32, String> {
+        Err("user programs are not supported by this host".into())
     }
 }
 

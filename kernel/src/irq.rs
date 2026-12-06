@@ -34,8 +34,12 @@ pub fn init() {
     let waker = r32(GICR + 0x14);
     w32(GICR + 0x14, waker & !(1 << 1));
     let mut spins = 0u32;
-    while r32(GICR + 0x14) & (1 << 2) != 0 && spins < 1_000_000 {
+    while r32(GICR + 0x14) & (1 << 2) != 0 {
         spins += 1;
+        assert!(
+            spins < 10_000_000,
+            "GICv3 redistributor did not wake up (GICR_WAKER.ChildrenAsleep stuck)"
+        );
     }
     // Timer PPI: group 1, priority, enable.
     w32(SGI + 0x80, r32(SGI + 0x80) | (1 << TIMER_PPI));

@@ -1,7 +1,7 @@
 //! Per-process address spaces: a private level-1 table that shares the kernel mappings (EL1-only)
 //! and adds user pages (EL0 accessible) in the window starting at USER_BASE.
 use super::{PAGE, frame, mmu};
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 
 /// First user virtual address (L1 index 4 = 4 GiB). Everything below is kernel-only.
 pub const USER_BASE: usize = 0x1_0000_0000;
@@ -11,7 +11,7 @@ pub const USER_END: usize = USER_BASE + (1 << 30);
 const AP_EL0_RW: u64 = 0b01 << 6;
 const AP_EL0_RO: u64 = 0b11 << 6;
 
-#[allow(dead_code, clippy::enum_variant_names)] // ReadOnly/write are used by the ELF loader next
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Perm {
     ReadOnly,
@@ -26,8 +26,45 @@ pub enum MapError {
     Overlap,
 }
 
+/// Physical frames shared between processes; freed when the last capability and mapping is gone.
+pub struct Shm {
+    pub frames: Vec<usize>,
+}
+
+impl Shm {
+    pub fn new(pages: usize) -> Option<Shm> {
+        let mut frames = Vec::new();
+        for _ in 0..pages {
+            match zero_frame() {
+                Some(f) => frames.push(f),
+                None => {
+                    for f in frames {
+                        frame::free(f);
+                    }
+                    return None;
+                }
+            }
+        }
+        Some(Shm { frames })
+    }
+}
+
+impl Drop for Shm {
+    fn drop(&mut self) {
+        for &f in &self.frames {
+            frame::free(f);
+        }
+    }
+}
+
+/// Window of user addresses where shared memory can be mapped.
+pub const SHM_BASE: usize = USER_BASE + 0x1000_0000;
+pub const SHM_END: usize = USER_BASE + 0x2000_0000;
+
 pub struct AddrSpace {
     l1: usize,
+    /// Shared-memory objects mapped here; keeps the frames alive while mapped.
+    pins: Vec<Arc<Shm>>,
     /// Frames holding page tables and mapped pages; freed on drop.
     owned: Vec<usize>,
 }
@@ -48,6 +85,7 @@ impl AddrSpace {
         }
         Some(AddrSpace {
             l1,
+            pins: Vec::new(),
             owned: alloc::vec![l1],
         })
     }
@@ -123,6 +161,30 @@ impl AddrSpace {
         Ok(())
     }
 
+    /// Maps a shared-memory object at va (inside the SHM window). Fails if any page is already mapped.
+    pub fn map_shm(&mut self, va: usize, shm: &Arc<Shm>, writable: bool) -> Result<(), MapError> {
+        let len = shm.frames.len() * PAGE;
+        if va < SHM_BASE
+            || va.checked_add(len).is_none_or(|e| e > SHM_END)
+            || !va.is_multiple_of(PAGE)
+        {
+            return Err(MapError::BadAddress);
+        }
+        if (0..shm.frames.len()).any(|i| self.translate(va + i * PAGE).is_some()) {
+            return Err(MapError::Overlap);
+        }
+        let perm = if writable {
+            Perm::ReadWrite
+        } else {
+            Perm::ReadOnly
+        };
+        for (i, &f) in shm.frames.iter().enumerate() {
+            self.map_page(va + i * PAGE, f, perm)?;
+        }
+        self.pins.push(shm.clone());
+        Ok(())
+    }
+
     /// Physical address of a mapped user page, and whether it is writable.
     pub fn translate(&self, va: usize) -> Option<(usize, bool)> {
         if !(USER_BASE..USER_END).contains(&va) {
@@ -167,7 +229,6 @@ impl AddrSpace {
     }
 
     /// Copies bytes into user memory; fails unless every page is mapped writable for EL0.
-    #[allow(dead_code)]
     pub fn write(&self, va: usize, data: &[u8]) -> bool {
         let mut cur = va;
         let mut off = 0;

@@ -23,6 +23,19 @@ macro_rules! opts {
     };
 }
 
+/// Numeric option with a default; an invalid number returns exit status 2 from the command.
+macro_rules! numopt {
+    ($io:expr, $argv:expr, $o:expr, $c:expr, $d:expr) => {
+        match $o.count($c) {
+            Ok(v) => v.unwrap_or($d),
+            Err(e) => {
+                $io.error(&$argv[0], &e);
+                return 2;
+            }
+        }
+    };
+}
+
 #[derive(Default, Debug)]
 pub struct Opts {
     pub flags: Vec<char>,
@@ -115,6 +128,17 @@ impl Opts {
             o.pos.push(a.clone());
         }
         Ok(o)
+    }
+
+    /// Numeric value of option c: Ok(None) if absent, Err if present but not a non-negative integer.
+    pub fn count(&self, c: char) -> Result<Option<usize>, String> {
+        self.val(c)
+            .map(|v| {
+                v.trim_start_matches('+')
+                    .parse::<usize>()
+                    .map_err(|_| alloc::format!("invalid argument for -{c}: '{v}'"))
+            })
+            .transpose()
     }
 
     pub fn has(&self, c: char) -> bool {

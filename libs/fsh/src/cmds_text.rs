@@ -81,12 +81,6 @@ pub(crate) fn lines_of(data: &[u8]) -> Vec<String> {
     v
 }
 
-fn num(o: &Opts, c: char, default: usize) -> usize {
-    o.val(c)
-        .and_then(|v| v.trim_start_matches('+').parse().ok())
-        .unwrap_or(default)
-}
-
 // ------------------------------------------------------------------ head / tail / wc
 
 fn head(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 {
@@ -102,15 +96,23 @@ fn head(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 
             ));
         }
         if let Some(c) = o.val('c') {
-            let n: usize = c.parse().unwrap_or(0);
+            let Ok(n) = c.parse::<usize>() else {
+                io.error("head", &format!("invalid number of bytes: '{c}'"));
+                return 1;
+            };
             io.out.extend_from_slice(&data[..n.min(data.len())]);
         } else {
             let n = o.val('n').unwrap_or("10");
             let ls = lines_of(data);
-            let take = if let Some(neg) = n.strip_prefix('-') {
-                ls.len().saturating_sub(neg.parse().unwrap_or(0))
+            let parsed = n.strip_prefix('-').unwrap_or(n).parse::<usize>();
+            let Ok(k) = parsed else {
+                io.error("head", &format!("invalid number of lines: '{n}'"));
+                return 1;
+            };
+            let take = if n.starts_with('-') {
+                ls.len().saturating_sub(k)
             } else {
-                n.parse().unwrap_or(10)
+                k
             };
             for l in ls.iter().take(take) {
                 io.line(l);
@@ -136,7 +138,10 @@ fn tail(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 
             ));
         }
         if let Some(c) = o.val('c') {
-            let n: usize = c.trim_start_matches('+').parse().unwrap_or(0);
+            let Ok(n) = c.trim_start_matches('+').parse::<usize>() else {
+                io.error("tail", &format!("invalid number of bytes: '{c}'"));
+                return 1;
+            };
             let start = if c.starts_with('+') {
                 n.saturating_sub(1).min(data.len())
             } else {
@@ -146,13 +151,14 @@ fn tail(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 
         } else {
             let n = o.val('n').unwrap_or("10");
             let ls = lines_of(data);
-            let start = if let Some(p) = n.strip_prefix('+') {
-                p.parse::<usize>()
-                    .unwrap_or(1)
-                    .saturating_sub(1)
-                    .min(ls.len())
+            let Ok(k) = n.trim_start_matches('+').parse::<usize>() else {
+                io.error("tail", &format!("invalid number of lines: '{n}'"));
+                return 1;
+            };
+            let start = if n.starts_with('+') {
+                k.saturating_sub(1).min(ls.len())
             } else {
-                ls.len().saturating_sub(n.parse().unwrap_or(10))
+                ls.len().saturating_sub(k)
             };
             for l in &ls[start..] {
                 io.line(l);
@@ -668,8 +674,8 @@ fn grep(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 
         }
         best
     };
-    let after = num(&o, 'A', num(&o, 'C', 0));
-    let before = num(&o, 'B', num(&o, 'C', 0));
+    let after = numopt!(io, argv, o, 'A', numopt!(io, argv, o, 'C', 0));
+    let before = numopt!(io, argv, o, 'B', numopt!(io, argv, o, 'C', 0));
     let maxc = o.val('m').and_then(|m| m.parse::<usize>().ok());
     // gather inputs (recursive directory walk with -r)
     let recursive = o.has('r') || o.has('R');
@@ -1215,7 +1221,7 @@ fn paste(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32
 
 fn fold(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 {
     let o = opts!(io, "fold", &argv[1..], "w", "s");
-    let w = num(&o, 'w', 80).max(1);
+    let w = numopt!(io, argv, o, 'w', 80).max(1);
     let (ins, st) = read_inputs(sh, io, "fold", &o.pos);
     for (_, d) in ins {
         for l in lines_of(&d) {
@@ -1241,7 +1247,7 @@ fn fold(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 
 
 fn expand(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 {
     let o = opts!(io, "expand", &argv[1..], "t", "");
-    let ts = num(&o, 't', 8).max(1);
+    let ts = numopt!(io, argv, o, 't', 8).max(1);
     let (ins, st) = read_inputs(sh, io, "expand", &o.pos);
     for (_, d) in ins {
         for l in lines_of(&d) {
@@ -1601,7 +1607,7 @@ fn diff(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 
         return 1;
     }
     if o.has('u') || o.val('U').is_some() {
-        let ctx = num(&o, 'U', 3);
+        let ctx = numopt!(io, argv, o, 'U', 3);
         io.line(&format!("--- {}", o.pos[0]));
         io.line(&format!("+++ {}", o.pos[1]));
         let mut i = 0;
@@ -1833,7 +1839,7 @@ fn xxd(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 {
 fn base64(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 {
     let o = opts!(io, "base64", &argv[1..], "w", "d");
     let (ins, st) = read_inputs(sh, io, "base64", &o.pos);
-    let wrap = num(&o, 'w', 76);
+    let wrap = numopt!(io, argv, o, 'w', 76);
     for (_, d) in ins {
         if o.has('d') {
             match base64_decode(&String::from_utf8_lossy(&d)) {
@@ -1867,7 +1873,7 @@ fn sha256sum(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) ->
 
 fn strings(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 {
     let o = opts!(io, "strings", &argv[1..], "n", "");
-    let min = num(&o, 'n', 4);
+    let min = numopt!(io, argv, o, 'n', 4);
     let (ins, st) = read_inputs(sh, io, "strings", &o.pos);
     for (_, d) in ins {
         let mut cur = String::new();
