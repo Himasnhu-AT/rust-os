@@ -178,6 +178,58 @@ impl<'a> Fdt<'a> {
     }
 }
 
+/// Boot options the kernel understands, from the `ferrite.*` words of the /chosen bootargs string
+/// (QEMU's `-append`). Words without the `ferrite.` prefix belong to someone else and are ignored;
+/// a `ferrite.` word that is not known, or has a value other than `1`, is an error, so a mistyped
+/// option can never silently do nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BootOptions {
+    /// `ferrite.login-test=1`: run the scripted login scenario (it reads the console, which a
+    /// test harness feeds).
+    pub login_test: bool,
+    /// `ferrite.login=1`: start the interactive login on the console after the self-tests.
+    pub login: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptionError<'a> {
+    Unknown(&'a str),
+    BadValue(&'a str),
+    /// The same option twice.
+    Duplicate(&'a str),
+    /// `ferrite.login=1` and `ferrite.login-test=1` together: both would own the console.
+    Conflict,
+}
+
+impl BootOptions {
+    pub fn parse(bootargs: &str) -> Result<BootOptions, OptionError<'_>> {
+        let mut o = BootOptions::default();
+        let (mut seen_test, mut seen_login) = (false, false);
+        for word in bootargs.split(' ').filter(|w| !w.is_empty()) {
+            let Some(opt) = word.strip_prefix("ferrite.") else {
+                continue;
+            };
+            let (key, value) = opt.split_once('=').unwrap_or((opt, ""));
+            let (slot, seen) = match key {
+                "login-test" => (&mut o.login_test, &mut seen_test),
+                "login" => (&mut o.login, &mut seen_login),
+                _ => return Err(OptionError::Unknown(word)),
+            };
+            if value != "1" {
+                return Err(OptionError::BadValue(word));
+            }
+            if core::mem::replace(seen, true) {
+                return Err(OptionError::Duplicate(word));
+            }
+            *slot = true;
+        }
+        if o.login && o.login_test {
+            return Err(OptionError::Conflict);
+        }
+        Ok(o)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -269,5 +321,59 @@ mod tests {
             }
             b[i] = old;
         }
+    }
+
+    #[test]
+    fn boot_options() {
+        assert_eq!(BootOptions::parse(""), Ok(BootOptions::default()));
+        assert_eq!(
+            BootOptions::parse("console=ttyAMA0 quiet"),
+            Ok(BootOptions::default())
+        );
+        let t = BootOptions::parse("quiet ferrite.login-test=1  x=y").unwrap();
+        assert!(t.login_test && !t.login);
+        let l = BootOptions::parse("ferrite.login=1").unwrap();
+        assert!(l.login && !l.login_test);
+    }
+
+    #[test]
+    fn boot_options_are_strict() {
+        assert_eq!(
+            BootOptions::parse("ferrite.logn=1"),
+            Err(OptionError::Unknown("ferrite.logn=1"))
+        );
+        assert_eq!(
+            BootOptions::parse("ferrite."),
+            Err(OptionError::Unknown("ferrite."))
+        );
+        assert_eq!(
+            BootOptions::parse("ferrite.login"),
+            Err(OptionError::BadValue("ferrite.login"))
+        );
+        assert_eq!(
+            BootOptions::parse("ferrite.login=0"),
+            Err(OptionError::BadValue("ferrite.login=0"))
+        );
+        assert_eq!(
+            BootOptions::parse("ferrite.login=1x"),
+            Err(OptionError::BadValue("ferrite.login=1x"))
+        );
+        assert_eq!(
+            BootOptions::parse("ferrite.login=1 ferrite.login=1"),
+            Err(OptionError::Duplicate("ferrite.login=1"))
+        );
+        assert_eq!(
+            BootOptions::parse("ferrite.login=1 ferrite.login-test=1"),
+            Err(OptionError::Conflict)
+        );
+        // a similarly named word that is not ours is not ours
+        assert_eq!(
+            BootOptions::parse("myferrite.login=7"),
+            Ok(BootOptions::default())
+        );
+        assert_eq!(
+            BootOptions::parse("FERRITE.login=7"),
+            Ok(BootOptions::default())
+        );
     }
 }

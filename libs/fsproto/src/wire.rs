@@ -39,6 +39,11 @@ pub const ELOOP: i32 = -40;
 pub const EPROTO: i32 = -71;
 pub const EBUSY: i32 = -16;
 
+/// Most supplementary groups a Bind carries (the same limit as perm::MAX_GROUPS).
+pub const MAX_GROUPS: usize = 16;
+/// In Chown, "leave this id as it is" (not a valid id).
+pub const NO_ID: u32 = u32::MAX;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireError {
     /// Opcode not known.
@@ -110,6 +115,38 @@ pub enum Request<'a> {
         path: &'a str,
         index: u32,
     },
+    /// Permission bits (0..=0o777) of a file the caller owns (or root).
+    Chmod {
+        path: &'a str,
+        mode: u16,
+    },
+    /// Owner and group of a file; [NO_ID] leaves one unchanged. Only root changes the owner; the
+    /// owner may give the file to a group they are in.
+    Chown {
+        path: &'a str,
+        uid: u32,
+        gid: u32,
+    },
+    /// Reply: a = the session's uid, b = its gid. What the file service itself believes, not what
+    /// the client claims.
+    Whoami,
+    /// Reply: a = uid, b = gid of the file.
+    Owner {
+        path: &'a str,
+    },
+    /// Control channel only (the unbadged capability): sessions arriving with this badge act as
+    /// this user from now on. Until a badge is bound its holder gets EACCES.
+    Bind {
+        badge: u64,
+        uid: u32,
+        gid: u32,
+        groups: [u32; MAX_GROUPS],
+        ngroups: u8,
+    },
+    /// Control channel only: forget the binding of a badge and end its session.
+    Unbind {
+        badge: u64,
+    },
 }
 
 const OP_ATTACH_REPLY: u8 = 1;
@@ -126,6 +163,12 @@ const OP_UNLINK: u8 = 11;
 const OP_RMDIR: u8 = 12;
 const OP_RENAME: u8 = 13;
 const OP_READDIR: u8 = 14;
+const OP_CHMOD: u8 = 15;
+const OP_CHOWN: u8 = 16;
+const OP_WHOAMI: u8 = 17;
+const OP_OWNER: u8 = 18;
+const OP_BIND: u8 = 19;
+const OP_UNBIND: u8 = 20;
 
 struct Out<'b> {
     buf: &'b mut [u8],
@@ -279,6 +322,45 @@ impl<'a> Request<'a> {
                 o.put(&index.to_le_bytes())?;
                 o.str(path)?;
             }
+            Request::Chmod { path, mode } => {
+                o.put(&[OP_CHMOD])?;
+                o.put(&mode.to_le_bytes())?;
+                o.str(path)?;
+            }
+            Request::Chown { path, uid, gid } => {
+                o.put(&[OP_CHOWN])?;
+                o.put(&uid.to_le_bytes())?;
+                o.put(&gid.to_le_bytes())?;
+                o.str(path)?;
+            }
+            Request::Whoami => o.put(&[OP_WHOAMI])?,
+            Request::Owner { path } => {
+                o.put(&[OP_OWNER])?;
+                o.str(path)?;
+            }
+            Request::Bind {
+                badge,
+                uid,
+                gid,
+                groups,
+                ngroups,
+            } => {
+                if ngroups as usize > MAX_GROUPS {
+                    return Err(WireError::TooLong);
+                }
+                o.put(&[OP_BIND])?;
+                o.put(&badge.to_le_bytes())?;
+                o.put(&uid.to_le_bytes())?;
+                o.put(&gid.to_le_bytes())?;
+                o.put(&[ngroups])?;
+                for g in &groups[..ngroups as usize] {
+                    o.put(&g.to_le_bytes())?;
+                }
+            }
+            Request::Unbind { badge } => {
+                o.put(&[OP_UNBIND])?;
+                o.put(&badge.to_le_bytes())?;
+            }
         }
         Ok(o.n)
     }
@@ -329,6 +411,42 @@ impl<'a> Request<'a> {
                     path: i.str()?,
                 }
             }
+            OP_CHMOD => {
+                let mode = u16::from_le_bytes([i.u8()?, i.u8()?]);
+                Request::Chmod {
+                    mode,
+                    path: i.str()?,
+                }
+            }
+            OP_CHOWN => {
+                let (uid, gid) = (i.u32()?, i.u32()?);
+                Request::Chown {
+                    uid,
+                    gid,
+                    path: i.str()?,
+                }
+            }
+            OP_WHOAMI => Request::Whoami,
+            OP_OWNER => Request::Owner { path: i.str()? },
+            OP_BIND => {
+                let (badge, uid, gid) = (i.u64()?, i.u32()?, i.u32()?);
+                let ngroups = i.u8()?;
+                if ngroups as usize > MAX_GROUPS {
+                    return Err(WireError::TooLong);
+                }
+                let mut groups = [0u32; MAX_GROUPS];
+                for g in groups.iter_mut().take(ngroups as usize) {
+                    *g = i.u32()?;
+                }
+                Request::Bind {
+                    badge,
+                    uid,
+                    gid,
+                    groups,
+                    ngroups,
+                }
+            }
+            OP_UNBIND => Request::Unbind { badge: i.u64()? },
             _ => return Err(WireError::BadOp),
         };
         i.done()?;
@@ -443,6 +561,7 @@ pub fn status_msg(s: i32) -> &'static str {
         ENOSYS => "operation not supported",
         ENOTEMPTY => "directory not empty",
         ELOOP => "too many levels of symbolic links",
+        EACCES => "permission denied",
         EPROTO => "protocol error",
         _ => "unknown error",
     }
@@ -450,9 +569,10 @@ pub fn status_msg(s: i32) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
 
-    fn all() -> [Request<'static>; 15] {
+    fn all() -> [Request<'static>; 24] {
         [
             Request::AttachReply,
             Request::AttachShm { pages: 4 },
@@ -486,6 +606,42 @@ mod tests {
                 index: 9,
             },
             Request::Open { flags: 0, path: "" },
+            Request::Chmod {
+                path: "/etc/shadow",
+                mode: 0o600,
+            },
+            Request::Chown {
+                path: "/etc/shadow",
+                uid: 50,
+                gid: NO_ID,
+            },
+            Request::Whoami,
+            Request::Owner { path: "/home" },
+            Request::Bind {
+                badge: u64::MAX,
+                uid: 1000,
+                gid: 100,
+                groups: [0; MAX_GROUPS],
+                ngroups: 0,
+            },
+            Request::Bind {
+                badge: 7,
+                uid: 0,
+                gid: 0,
+                groups: [
+                    10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+                ],
+                ngroups: 16,
+            },
+            Request::Bind {
+                badge: 8,
+                uid: 1,
+                gid: 2,
+                groups: [3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                ngroups: 2,
+            },
+            Request::Unbind { badge: 9 },
+            Request::Chmod { path: "/", mode: 0 },
         ]
     }
 
@@ -567,6 +723,68 @@ mod tests {
         assert_eq!(
             Request::decode(&[OP_OPEN, 64, 0, 0, 0, 1, b'/']).err(),
             Some(WireError::BadFlags)
+        );
+    }
+
+    #[test]
+    fn bind_is_strict_about_the_group_list() {
+        let mut b = [0u8; MAX_MSG];
+        let mut bind = Request::Bind {
+            badge: 1,
+            uid: 1,
+            gid: 1,
+            groups: [0; MAX_GROUPS],
+            ngroups: 17,
+        };
+        assert_eq!(bind.encode(&mut b).err(), Some(WireError::TooLong));
+        // hand-built: 17 groups declared
+        let mut raw = std::vec![OP_BIND];
+        raw.extend_from_slice(&1u64.to_le_bytes());
+        raw.extend_from_slice(&[0; 8]);
+        raw.push(17);
+        raw.extend_from_slice(&[0; 68]);
+        assert_eq!(Request::decode(&raw).err(), Some(WireError::TooLong));
+        // declared 2 groups but only one present
+        bind = Request::Bind {
+            badge: 1,
+            uid: 1,
+            gid: 1,
+            groups: [5; MAX_GROUPS],
+            ngroups: 2,
+        };
+        let n = bind.encode(&mut b).unwrap();
+        assert_eq!(n, 1 + 8 + 4 + 4 + 1 + 8);
+        assert_eq!(
+            Request::decode(&b[..n - 4]).err(),
+            Some(WireError::Truncated)
+        );
+        // unused group slots are not on the wire: decoding gives zeros there
+        let Request::Bind { groups, .. } = Request::decode(&b[..n]).unwrap() else {
+            panic!()
+        };
+        assert_eq!(&groups[..3], &[5, 5, 0]);
+    }
+
+    #[test]
+    fn chmod_and_chown_fields() {
+        let mut b = [0u8; MAX_MSG];
+        let n = Request::Chmod {
+            path: "/a",
+            mode: 0o7777,
+        }
+        .encode(&mut b)
+        .unwrap();
+        // the mode is carried as is; the server decides what is allowed
+        assert_eq!(
+            Request::decode(&b[..n]).unwrap(),
+            Request::Chmod {
+                path: "/a",
+                mode: 0o7777
+            }
+        );
+        assert_eq!(
+            Request::decode(&[OP_CHMOD, 0, 0]).err(),
+            Some(WireError::Truncated)
         );
     }
 

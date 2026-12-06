@@ -81,6 +81,19 @@ impl Host for KernelHost {
     }
 }
 
+static LOGIN_TEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static LOGIN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// `ferrite.login-test=1` was given: run the scripted login scenario (it needs console input).
+pub fn login_test() -> bool {
+    LOGIN_TEST.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// `ferrite.login=1` was given: start the interactive login on the console.
+pub fn login() -> bool {
+    LOGIN.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Reads the device tree the loader passed in x0 and checks it against the memory layout the kernel
 /// was built for. QEMU passes the blob when the kernel is booted as an arm64 Image (see boot.rs); a
 /// missing or different layout is a configuration error, so this panics instead of guessing.
@@ -110,6 +123,11 @@ pub fn probe_dtb(x0: usize) {
     // SAFETY: range checked above to be inside mapped RAM.
     let blob = unsafe { core::slice::from_raw_parts(blob_va as *const u8, total) };
     let f = fdt::Fdt::parse(blob).expect("device tree is malformed");
+    let bootargs = f.string("chosen", "bootargs").unwrap_or("");
+    let opts = fdt::BootOptions::parse(bootargs)
+        .unwrap_or_else(|e| panic!("bad boot argument in '{bootargs}': {e:?}"));
+    LOGIN_TEST.store(opts.login_test, core::sync::atomic::Ordering::Relaxed);
+    LOGIN.store(opts.login, core::sync::atomic::Ordering::Relaxed);
     let (base, size) = f.memory().expect("device tree has no memory node");
     crate::println!(
         "dtb: {} bytes at {:#x}, model '{}', {} cpu(s), memory {:?}",

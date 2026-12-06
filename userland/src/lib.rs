@@ -1,6 +1,7 @@
 //! Tiny user-space runtime for Ferrite: raw syscalls and a panic handler.
 #![no_std]
 
+pub mod console;
 pub mod fs;
 
 use core::arch::asm;
@@ -22,6 +23,7 @@ pub const SYS_WAIT: u64 = 14;
 pub const SYS_SLEEP: u64 = 15;
 pub const SYS_KILL: u64 = 16;
 pub const SYS_PS: u64 = 17;
+pub const SYS_CONSOLE_READ: u64 = 18;
 
 pub const R_SEND: u64 = 1;
 pub const R_RECV: u64 = 2;
@@ -47,6 +49,32 @@ pub fn write(fd: u64, buf: &[u8]) -> i64 {
 
 pub fn print(s: &str) {
     write(1, s.as_bytes());
+}
+
+/// Console output for core::fmt (no allocation): `uprint!("{} {}", a, b)`.
+pub struct ConsoleWriter;
+
+impl core::fmt::Write for ConsoleWriter {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        print(s);
+        Ok(())
+    }
+}
+
+#[macro_export]
+macro_rules! uprint {
+    ($($a:tt)*) => {{
+        use core::fmt::Write as _;
+        let _ = write!($crate::ConsoleWriter, $($a)*);
+    }};
+}
+
+#[macro_export]
+macro_rules! uprintln {
+    ($($a:tt)*) => {{
+        $crate::uprint!($($a)*);
+        $crate::print("\n");
+    }};
 }
 
 pub fn exit(code: u64) -> ! {
@@ -95,6 +123,7 @@ pub fn syscall5(n: u64, a: [u64; 5]) -> (i64, i64) {
 pub const FOREVER: u64 = u64::MAX;
 pub const ETIMEDOUT: i64 = -110;
 pub const ECHILD: i64 = -10;
+pub const EOVERFLOW: i64 = -75;
 
 /// Sends a message (and optionally transfers a capability); blocks until received.
 pub fn send(ep: u64, msg: &[u8], xfer: u64) -> i64 {
@@ -187,14 +216,57 @@ pub fn cap_derive_badged(h: u64, mask: u64, badge: u64) -> i64 {
     syscall(SYS_CAP_DERIVE, h, mask, badge)
 }
 
-/// Starts a program from the kernel's built-in set, giving it capability 'cap' (rights masked) as handle 0.
+/// Starts a program from the kernel's built-in set, giving it capability 'cap' (rights masked) as
+/// handle 0 and no arguments.
 pub fn spawn(name: &str, cap: u64, mask: u64) -> i64 {
+    spawn_blob(name, cap, mask, &[])
+}
+
+/// Like [spawn], with arguments: the child's entry point receives (pointer, length) of the block in
+/// its first two arguments; decode it with [args]. Fails with -E2BIG / -EINVAL when the arguments
+/// do not fit the limits of [spawnargs].
+pub fn spawn_args(name: &str, args: &[&str], cap: u64, mask: u64) -> i64 {
+    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    match spawnargs::encode(args, &mut blob) {
+        Ok(n) => spawn_blob(name, cap, mask, &blob[..n]),
+        Err(_) => -22, // EINVAL
+    }
+}
+
+/// Spawn with a raw argument blob (for tests that send malformed ones); empty means no arguments.
+pub fn spawn_blob(name: &str, cap: u64, mask: u64, blob: &[u8]) -> i64 {
+    spawn_raw(name, cap, mask, blob.as_ptr() as u64, blob.len() as u64)
+}
+
+/// Spawn with an argument pointer and length exactly as given (for tests of hostile values).
+pub fn spawn_raw(name: &str, cap: u64, mask: u64, ptr: u64, len: u64) -> i64 {
     let r: u64;
-    // SAFETY: svc into the kernel with four arguments; the kernel validates the name buffer.
+    // SAFETY: svc into the kernel with six arguments; the kernel validates the name and argument
+    // buffers and never reads them when the length is zero.
     unsafe {
-        asm!("svc #0", in("x8") SYS_SPAWN, inlateout("x0") name.as_ptr() as u64 => r, in("x1") name.len() as u64, in("x2") cap, in("x3") mask, options(nostack));
+        asm!("svc #0", in("x8") SYS_SPAWN, inlateout("x0") name.as_ptr() as u64 => r, in("x1") name.len() as u64,
+             in("x2") cap, in("x3") mask, in("x4") ptr, in("x5") len, options(nostack));
     }
     r as i64
+}
+
+/// The arguments a process was started with: pass the first two arguments of the entry point.
+/// The kernel validated the block before starting the process; it is decoded again here, strictly.
+pub fn args<'a>(ptr: usize, len: usize) -> Result<spawnargs::Args<'a>, spawnargs::ArgsError> {
+    if len == 0 {
+        return spawnargs::parse(&[]);
+    }
+    // SAFETY: a non-zero length means the kernel placed an argument block of exactly this many
+    // bytes at this address in the (read-write, never unmapped) top of this process's stack, and
+    // nothing writes it afterwards; it stays valid for the life of the process.
+    spawnargs::parse(unsafe { core::slice::from_raw_parts(ptr as *const u8, len) })
+}
+
+/// Reads console input into buf: waits until at least one byte arrives (returns how many), or
+/// timeout_ms passes (-ETIMEDOUT; FOREVER waits without limit, 0 only looks), or input was lost
+/// since the last call (-EOVERFLOW, nothing consumed), or the process is killed.
+pub fn console_read(buf: &mut [u8], timeout_ms: u64) -> i64 {
+    syscall(SYS_CONSOLE_READ, buf.as_mut_ptr() as u64, buf.len() as u64, timeout_ms)
 }
 
 #[panic_handler]

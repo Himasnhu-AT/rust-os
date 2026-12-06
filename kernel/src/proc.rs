@@ -16,8 +16,8 @@ enter_user:
     msr     sp_el0, x1
     msr     spsr_el1, xzr
     mov     sp, x2
-    mov     x0, xzr
-    mov     x1, xzr
+    mov     x0, x3              // first two arguments of the entry point: argument block address, length
+    mov     x1, x4
     mov     x2, xzr
     mov     x3, xzr
     mov     x4, xzr
@@ -98,7 +98,7 @@ user_badwrite_end:
 );
 
 unsafe extern "C" {
-    fn enter_user(entry: usize, user_sp: usize, kstack_top: usize) -> !;
+    fn enter_user(entry: usize, user_sp: usize, kstack_top: usize, a0: usize, a1: usize) -> !;
     static user_hello_start: u8;
     static user_hello_end: u8;
     static user_badread_start: u8;
@@ -109,15 +109,18 @@ unsafe extern "C" {
 
 /// Entry point of every user process's kernel thread: drops to EL0.
 pub extern "C" fn user_main(_arg: usize) {
-    let (entry, sp, ktop) = sched::with_current(|t| (t.user_entry, t.user_sp, t.kstack_top));
+    let (entry, sp, ktop, (a0, a1)) =
+        sched::with_current(|t| (t.user_entry, t.user_sp, t.kstack_top, t.user_args));
     // SAFETY: the address space is active (the scheduler switched TTBR0 before running this thread),
-    // entry/sp are mapped user addresses, and ktop is this thread's kernel stack top.
-    unsafe { enter_user(entry, sp, ktop & !15) }
+    // entry/sp are mapped user addresses, a0/a1 are an argument block inside the user stack (or 0, 0),
+    // and ktop is this thread's kernel stack top.
+    unsafe { enter_user(entry, sp, ktop & !15, a0, a1) }
 }
 
 #[derive(Debug)]
 pub enum SpawnError {
     UnknownProgram,
+    BadArguments,
     Elf(elf::Error),
     Map(crate::mm::uspace::MapError),
     NoMemory,
@@ -128,6 +131,7 @@ impl core::fmt::Display for SpawnError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             SpawnError::UnknownProgram => write!(f, "no such program"),
+            SpawnError::BadArguments => write!(f, "invalid program arguments"),
             SpawnError::Elf(e) => write!(f, "invalid ELF: {e:?}"),
             SpawnError::Map(e) => write!(f, "cannot map memory: {e:?}"),
             SpawnError::NoMemory => write!(f, "out of memory"),
@@ -150,7 +154,8 @@ pub fn spawn_code(name: &str, code: &[u8]) -> Result<u32, SpawnError> {
             &[],
         )
         .map_err(SpawnError::Map)?;
-    sched::spawn_user(name, space, USER_BASE, STACK_TOP, None).ok_or(SpawnError::TooManyProcesses)
+    sched::spawn_user(name, space, USER_BASE, STACK_TOP, None, (0, 0))
+        .ok_or(SpawnError::TooManyProcesses)
 }
 
 /// Cleans the data cache and invalidates the instruction cache over freshly written code.
@@ -174,6 +179,7 @@ pub fn spawn_elf(
     name: &str,
     data: &[u8],
     boot_cap: Option<crate::ipc::Cap>,
+    args: &[u8],
 ) -> Result<u32, SpawnError> {
     let stack_bottom = STACK_TOP - STACK_PAGES * 4096;
     let elf = elf::parse(data, USER_BASE as u64, stack_bottom as u64).map_err(SpawnError::Elf)?;
@@ -200,8 +206,26 @@ pub fn spawn_elf(
     space
         .map_new(stack_bottom, STACK_PAGES * 4096, Perm::ReadWrite, &[])
         .map_err(SpawnError::Map)?;
-    sched::spawn_user(name, space, elf.entry as usize, STACK_TOP, boot_cap)
-        .ok_or(SpawnError::TooManyProcesses)
+    // The argument block (already validated) sits at the very top of the stack; the initial stack
+    // pointer is below it, 16-byte aligned.
+    let (user_sp, user_args) = if args.is_empty() {
+        (STACK_TOP, (0, 0))
+    } else {
+        let at = STACK_TOP - args.len().next_multiple_of(16);
+        if !space.write(at, args) {
+            return Err(SpawnError::NoMemory);
+        }
+        (at, (at, args.len()))
+    };
+    sched::spawn_user(
+        name,
+        space,
+        elf.entry as usize,
+        user_sp,
+        boot_cap,
+        user_args,
+    )
+    .ok_or(SpawnError::TooManyProcesses)
 }
 
 /// ELF programs built from userland/ and embedded in the kernel image.
@@ -300,6 +324,38 @@ pub static PROGRAMS: &[(&str, &[u8])] = &[
         include_bytes!(concat!(env!("OUT_DIR"), "/capfill.elf")),
     ),
     (
+        "contest",
+        include_bytes!(concat!(env!("OUT_DIR"), "/contest.elf")),
+    ),
+    (
+        "blocker-console",
+        include_bytes!(concat!(env!("OUT_DIR"), "/blocker-console.elf")),
+    ),
+    (
+        "argcheck",
+        include_bytes!(concat!(env!("OUT_DIR"), "/argcheck.elf")),
+    ),
+    (
+        "args-demo",
+        include_bytes!(concat!(env!("OUT_DIR"), "/args-demo.elf")),
+    ),
+    (
+        "installer",
+        include_bytes!(concat!(env!("OUT_DIR"), "/installer.elf")),
+    ),
+    (
+        "authd",
+        include_bytes!(concat!(env!("OUT_DIR"), "/authd.elf")),
+    ),
+    (
+        "login",
+        include_bytes!(concat!(env!("OUT_DIR"), "/login.elf")),
+    ),
+    (
+        "login-demo",
+        include_bytes!(concat!(env!("OUT_DIR"), "/login-demo.elf")),
+    ),
+    (
         "echo-server",
         include_bytes!(concat!(env!("OUT_DIR"), "/echo-server.elf")),
     ),
@@ -314,10 +370,21 @@ fn blob(start: *const u8, end: *const u8) -> &'static [u8] {
     unsafe { core::slice::from_raw_parts(start, end as usize - start as usize) }
 }
 
+/// Starts an embedded ELF program with arguments.
+pub fn spawn_program_args(which: &str, args: &[&str]) -> Result<u32, SpawnError> {
+    let (_, data) = PROGRAMS
+        .iter()
+        .find(|(n, _)| *n == which)
+        .ok_or(SpawnError::UnknownProgram)?;
+    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    let n = spawnargs::encode(args, &mut blob).map_err(|_| SpawnError::BadArguments)?;
+    spawn_elf(which, data, None, &blob[..n])
+}
+
 /// Starts a built-in program by name: an embedded ELF, or one of the raw assembly demos.
 pub fn spawn_demo(which: &str) -> Result<u32, SpawnError> {
     if let Some((_, data)) = PROGRAMS.iter().find(|(n, _)| *n == which) {
-        return spawn_elf(which, data, None);
+        return spawn_elf(which, data, None, &[]);
     }
     let code = match which {
         "asm-hello" => blob(&raw const user_hello_start, &raw const user_hello_end),

@@ -4,13 +4,16 @@
 //!
 //! Honest limits, all enforced with explicit errors rather than approximations:
 //! - Utilities are built-ins of this one program. A name that is not a built-in is "command not
-//!   found"; real programs are started with `run NAME` / `bg NAME` (the kernel's built-in program
-//!   set; no arguments, and their output goes straight to the console).
+//!   found"; real programs are started with `run NAME [ARG...]` / `bg NAME [ARG...]` (the kernel's
+//!   built-in program set; at most [spawnargs::MAX_ARGS] arguments of [spawnargs::MAX_BYTES] bytes
+//!   in all, and their output goes straight to the console).
 //! - A pipeline runs its stages one after another; each stage's stdout is collected in memory
 //!   (at most [Shell::pipe_max] bytes, overflow is an error) and becomes the next stage's stdin.
 //! - `<`, `>` and `>>` open real files (O_READ, O_TRUNC, O_APPEND). `2>`, `2>&1`, `&`, `$(..)`,
 //!   variables and wildcards are errors; the only expansions are `$?` and `$!`.
-//! - There is no console input system call, so the shell only runs scripts (`sh FILE`).
+//! - Reading command lines from the console is the job of the `sh` program (line editing is in the
+//!   `lineedit` crate); this crate runs one line at a time, so scripts (`sh FILE`) and the
+//!   interactive shell behave the same.
 //! - Error messages go to the console, never into a pipe.
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -75,8 +78,11 @@ pub trait Sys {
     fn rename(&mut self, from: &str, to: &str) -> Res<()>;
     /// Writes to the console (standard output and standard error).
     fn console(&mut self, bytes: &[u8]);
-    /// Starts a built-in program; returns its pid.
-    fn spawn(&mut self, name: &str) -> Res<u64>;
+    /// Starts a built-in program with these arguments (already checked against the limits of
+    /// [spawnargs]); returns its pid.
+    fn spawn(&mut self, name: &str, args: &[String]) -> Res<u64>;
+    /// The (uid, gid) the file service says this shell acts as.
+    fn whoami(&mut self) -> Res<(u32, u32)>;
     /// Waits for any child: (pid, exit status). ECHILD when there is none.
     fn wait_any(&mut self) -> Res<(u64, i64)>;
     /// Kills a child this process started.

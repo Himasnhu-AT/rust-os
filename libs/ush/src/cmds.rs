@@ -9,7 +9,7 @@ use fsproto::wire::*;
 const LS_MAX: usize = 4096;
 
 const HELP: &str = "built-ins: echo cat ls cp mv rm mkdir rmdir touch pwd cd stat wc head tail grep\n\
-                    processes: ps kill run bg wait sleep uptime\n\
+                    processes: ps kill run bg wait sleep uptime id\n\
                     shell: sh true false exit help\n\
                     syntax: ; && || | < > >> 'quotes' \"quotes\" $? $!  (no wildcards, variables, 2>, &)\n";
 
@@ -38,6 +38,7 @@ pub(crate) fn dispatch<S: Sys>(cx: &mut Cx<'_, S>, name: &str, args: &[String]) 
         "wait" => wait(cx, args),
         "sleep" => sleep(cx, args),
         "uptime" => uptime(cx, args),
+        "id" => id(cx, args),
         "sh" => sh(cx, args),
         "true" => no_args(cx, "true", args, 0),
         "false" => no_args(cx, "false", args, 1),
@@ -895,11 +896,31 @@ fn kill<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
 }
 
 fn spawn<S: Sys>(cx: &mut Cx<'_, S>, who: &str, args: &[String]) -> Option<u64> {
-    let [name] = args else {
-        cx.err(who, "usage: NAME (programs take no arguments)");
+    let Some((name, prog_args)) = args.split_first() else {
+        cx.err(who, "usage: NAME [ARG...]");
         return None;
     };
-    match cx.sys.spawn(name) {
+    let refs: Vec<&str> = prog_args.iter().map(String::as_str).collect();
+    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    if let Err(e) = spawnargs::encode(&refs, &mut blob) {
+        let why = match e {
+            spawnargs::ArgsError::TooMany => {
+                format!("too many arguments (at most {})", spawnargs::MAX_ARGS)
+            }
+            spawnargs::ArgsError::TooLong | spawnargs::ArgsError::NoSpace => {
+                format!(
+                    "arguments too long (at most {} bytes in all, counting one per argument)",
+                    spawnargs::MAX_BYTES
+                )
+            }
+            spawnargs::ArgsError::BadString | spawnargs::ArgsError::Unterminated => {
+                "invalid argument".into()
+            }
+        };
+        cx.err(who, &why);
+        return None;
+    }
+    match cx.sys.spawn(name, prog_args) {
         Ok(pid) => {
             cx.sh.children.push(pid);
             Some(pid)
@@ -989,6 +1010,26 @@ fn sleep<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
         Ok(()) => 0,
         Err(e) => {
             cx.err("sleep", errmsg(e));
+            1
+        }
+    }
+}
+
+fn id<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
+    if !args.is_empty() {
+        cx.err("id", "usage: id");
+        return 2;
+    }
+    match cx.sys.whoami() {
+        Ok((uid, gid)) => {
+            if cx.put_str(&format!("uid={uid} gid={gid}\n")) {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            cx.err("id", errmsg(e));
             1
         }
     }

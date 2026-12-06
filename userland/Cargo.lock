@@ -3,10 +3,16 @@
 version = 4
 
 [[package]]
-name = "font8x8"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "875488b8711a968268c7cf5d139578713097ca4635a76044e8fe8eedf831d07e"
+name = "authd"
+version = "0.1.0"
+dependencies = [
+ "authproto",
+ "perm",
+]
+
+[[package]]
+name = "authproto"
+version = "0.1.0"
 
 [[package]]
 name = "fsh"
@@ -29,11 +35,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "gfx"
+name = "lineedit"
 version = "0.1.0"
-dependencies = [
- "font8x8",
-]
 
 [[package]]
 name = "linked_list_allocator"
@@ -72,11 +75,16 @@ name = "sh"
 version = "0.1.0"
 dependencies = [
  "fsproto",
+ "lineedit",
  "linked_list_allocator",
  "psinfo",
  "userland",
  "ush",
 ]
+
+[[package]]
+name = "spawnargs"
+version = "0.1.0"
 
 [[package]]
 name = "spinning_top"
@@ -91,7 +99,13 @@ dependencies = [
 name = "userland"
 version = "0.1.0"
 dependencies = [
+ "authd",
+ "authproto",
  "fsproto",
+ "lineedit",
+ "linked_list_allocator",
+ "perm",
+ "spawnargs",
 ]
 
 [[package]]
@@ -101,6 +115,7 @@ dependencies = [
  "fsh",
  "fsproto",
  "psinfo",
+ "spawnargs",
 ]
 
 [[package]]
@@ -119,20 +134,4 @@ dependencies = [
  "linked_list_allocator",
  "perm",
  "userland",
-]
-
-[[package]]
-name = "wm"
-version = "0.1.0"
-dependencies = [
- "gfx",
-]
-
-[[package]]
-name = "wmdemo"
-version = "0.1.0"
-dependencies = [
- "linked_list_allocator",
- "userland",
- "wm",
 ]

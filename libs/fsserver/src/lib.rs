@@ -17,6 +17,10 @@ use vfs::{Errno, Ino, Kind, Vfs};
 
 pub const MAX_SESSIONS: usize = 8;
 pub const MAX_HANDLES: usize = 16;
+/// Badges that can be bound to a user at once.
+pub const MAX_BINDINGS: usize = 16;
+
+const _: () = assert!(MAX_GROUPS == perm::MAX_GROUPS);
 
 /// The shared-memory buffer of a session. Implemented with volatile copies in the server program,
 /// because the client can write to it while the server reads (a plain slice would be a data race).
@@ -57,6 +61,10 @@ struct Session {
 pub struct Server {
     vfs: Vfs,
     sessions: [Option<Session>; MAX_SESSIONS],
+    /// Slots that can never hold a session again (see [Server::retire_slot]).
+    retired: [bool; MAX_SESSIONS],
+    /// Who each badge acts as, set over the control channel by the login authority.
+    bindings: [Option<(u64, Cred)>; MAX_BINDINGS],
 }
 
 fn status(e: Errno) -> i32 {
@@ -96,6 +104,8 @@ impl Server {
         Server {
             vfs,
             sessions: [const { None }; MAX_SESSIONS],
+            retired: [false; MAX_SESSIONS],
+            bindings: [const { None }; MAX_BINDINGS],
         }
     }
 
@@ -129,10 +139,8 @@ impl Server {
                 Err(EPERM)
             };
         }
-        let i = self
-            .sessions
-            .iter()
-            .position(|s| s.is_none())
+        let i = (0..MAX_SESSIONS)
+            .find(|&i| self.sessions[i].is_none() && !self.retired[i])
             .ok_or(EMFILE)?;
         self.sessions[i] = Some(Session {
             badge,
@@ -140,6 +148,100 @@ impl Server {
             handles: [None; MAX_HANDLES],
         });
         Ok(i)
+    }
+
+    /// Makes a free slot unusable for new sessions. The server program calls this for a slot whose
+    /// shared-memory window cannot be mapped again (there is no unmap yet), so the next client is
+    /// never given a slot it cannot attach to. A slot with a live session cannot be retired.
+    pub fn retire_slot(&mut self, slot: usize) -> Result<(), i32> {
+        match self.sessions.get(slot) {
+            Some(None) => {
+                self.retired[slot] = true;
+                Ok(())
+            }
+            Some(Some(_)) => Err(EBUSY),
+            None => Err(EINVAL),
+        }
+    }
+
+    /// Sessions that can still be created.
+    pub fn free_slots(&self) -> usize {
+        (0..MAX_SESSIONS)
+            .filter(|&i| self.sessions[i].is_none() && !self.retired[i])
+            .count()
+    }
+
+    /// Binds a badge to the credentials its holder acts with. Binding the same badge again with the
+    /// same credentials is a no-op; different credentials are refused (unbind first), so a bound
+    /// identity is never changed silently under a running session.
+    pub fn bind(&mut self, badge: u64, cred: Cred) -> Result<(), i32> {
+        if badge == 0 {
+            return Err(EINVAL);
+        }
+        if let Some((_, c)) = self.bindings.iter().flatten().find(|(b, _)| *b == badge) {
+            return if *c == cred { Ok(()) } else { Err(EEXIST) };
+        }
+        let free = self
+            .bindings
+            .iter_mut()
+            .find(|b| b.is_none())
+            .ok_or(EMFILE)?;
+        *free = Some((badge, cred));
+        Ok(())
+    }
+
+    /// Forgets a binding and ends the badge's session (if it had one). An unbound badge is ENOENT.
+    pub fn unbind(&mut self, badge: u64) -> Result<(), i32> {
+        let b = self
+            .bindings
+            .iter_mut()
+            .find(|b| b.as_ref().is_some_and(|(x, _)| *x == badge))
+            .ok_or(ENOENT)?;
+        *b = None;
+        self.close_session(badge);
+        Ok(())
+    }
+
+    pub fn bound(&self, badge: u64) -> Option<&Cred> {
+        self.bindings
+            .iter()
+            .flatten()
+            .find(|(b, _)| *b == badge)
+            .map(|(_, c)| c)
+    }
+
+    /// The session for a badge that has been bound to a user (EACCES if it has not).
+    pub fn session_for(&mut self, badge: u64) -> Result<usize, i32> {
+        let cred = *self.bound(badge).ok_or(EACCES)?;
+        self.open_session(badge, cred)
+    }
+
+    /// Executes a request that arrived on the control channel. Only Bind and Unbind are control
+    /// requests; everything else is refused with EPERM, and Bind/Unbind are refused on a session.
+    pub fn control(&mut self, req: Request<'_>) -> Reply {
+        let r = match req {
+            Request::Bind {
+                badge,
+                uid,
+                gid,
+                groups,
+                ngroups,
+            } => {
+                // u32::MAX is not an id (it means "unchanged" in Chown)
+                if uid == NO_ID || gid == NO_ID || groups[..ngroups as usize].contains(&NO_ID) {
+                    return Reply::err(EINVAL);
+                }
+                Cred::new(uid, gid, &groups[..ngroups as usize])
+                    .map_err(|_| EINVAL)
+                    .and_then(|c| self.bind(badge, c))
+            }
+            Request::Unbind { badge } => self.unbind(badge),
+            _ => Err(EPERM),
+        };
+        match r {
+            Ok(()) => Reply::new(OK, 0, 0),
+            Err(e) => Reply::err(e),
+        }
     }
 
     pub fn slot(&self, badge: u64) -> Option<usize> {
@@ -205,6 +307,41 @@ impl Server {
         }
         match req {
             Request::AttachReply | Request::AttachShm { .. } => Err(Reply::err(EPROTO)),
+            Request::Bind { .. } | Request::Unbind { .. } => Err(Reply::err(EPERM)),
+            Request::Whoami => {
+                let cred = self.cred_of(slot)?;
+                Ok(Reply::new(OK, cred.uid() as u64, cred.gid() as u64))
+            }
+            Request::Owner { path } => {
+                let cred = self.cred_of(slot)?;
+                let ino = self
+                    .vfs
+                    .resolve_as(&cred, "/", abs(path)?, true)
+                    .map_err(fail)?;
+                let st = self.vfs.stat_ino(ino).map_err(fail)?;
+                Ok(Reply::new(OK, st.uid as u64, st.gid as u64))
+            }
+            Request::Chmod { path, mode } => {
+                let cred = self.cred_of(slot)?;
+                let ino = self
+                    .vfs
+                    .resolve_as(&cred, "/", abs(path)?, true)
+                    .map_err(fail)?;
+                self.vfs.chmod_as(&cred, ino, mode).map_err(fail)?;
+                Ok(Reply::new(OK, 0, 0))
+            }
+            Request::Chown { path, uid, gid } => {
+                let cred = self.cred_of(slot)?;
+                let ino = self
+                    .vfs
+                    .resolve_as(&cred, "/", abs(path)?, true)
+                    .map_err(fail)?;
+                let keep = |v: u32| (v != NO_ID).then_some(v);
+                self.vfs
+                    .chown_as(&cred, ino, keep(uid), keep(gid))
+                    .map_err(fail)?;
+                Ok(Reply::new(OK, 0, 0))
+            }
             Request::Open { flags, path } => self.open(slot, flags, abs(path)?),
             Request::Close { handle } => {
                 let h = self.handle_of(slot, handle, 0)?;

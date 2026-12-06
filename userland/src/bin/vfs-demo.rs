@@ -13,6 +13,20 @@ pub extern "C" fn _start() -> ! {
     if vfsd < 0 {
         exit(1);
     }
+    // bind both badges to root through the control channel (the unbadged capability); a badge that
+    // is not bound would be refused
+    let ctl_cap = cap_derive(ep, R_SEND);
+    if ctl_cap < 0 {
+        exit(5);
+    }
+    {
+        let Ok(ctl) = userland::fs::Control::connect(ctl_cap as u64) else {
+            exit(6)
+        };
+        if ctl.bind(1, 0, 0, &[]).is_err() || ctl.bind(2, 0, 0, &[]).is_err() {
+            exit(7);
+        }
+    }
     // each client gets a send-only capability stamped with its own badge
     let mut clients = 0;
     for (name, badge) in [("vfs-client", 1u64), ("vfs-client2", 2u64)] {
