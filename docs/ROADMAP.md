@@ -21,6 +21,32 @@ Each milestone is a GitHub milestone; each task is an issue with acceptance crit
 | M12 | Networking | virtio-net, own `no_std` stack (no smoltcp), DHCP/DNS, ping tool (sockets, TCP and curl-like tool: not done, see M12 table) |
 | M13 | Hardening & release | ASLR, PAC/BTI, fuzzing, Miri, SMP, v0.1 image |
 
+### Phase 2: from tested parts to a fully functional system (M14-M22)
+
+An independent review of a comparable, larger hobby OS (about 260k lines: SMP microkernel, copy-on-write filesystem, TCP/IP, TLS 1.3, SSH server,
+compositor desktop with a dozen apps) was used to set the bar. Its strengths we must match and its weaknesses we intend to beat are below. Phase 1
+produced verified building blocks; phase 2 connects them into a system a person can use, and keeps the stricter engineering rules.
+
+| # | Milestone | Done when | Beats the reference by |
+|---|---|---|---|
+| M14 | Persistent system | `vfsd` serves `ffs` over virtio-blk; files survive reboot; power-cut test at VM level; `/etc` persisted, installer runs once | per-block checksums on **file data** too (the reference protects metadata only); fsck in CI |
+| M15 | SMP scheduler | PSCI bring-up, per-CPU run queues, IPIs, stealing, priority classes with inheritance for IPC servers; tests run at 1 and 4 CPUs | priority classes and inheritance (reference has fair share only); SMP in the default CI run, not manual |
+| M16 | Real desktop | compositor owns virtio-gpu/input; window protocol over IPC with shared-memory surfaces; terminal (EL0 `sh` on a pty), files, editor, settings, monitor, calculator; graphical login | popup/subsurface window types, clipboard with drag and drop, keyboard layout set beyond two, UTF-8 beyond Latin via a fallback font chain |
+| M17 | Sockets and TCP | TCP (NewReno, window scaling, reassembly, RFC 5961, randomised ISN), UDP sockets API, `curl`/`nc`/`host` tools, loopback | IPv6 and SACK are in scope (reference: IPv4 only, no SACK) |
+| M18 | Crypto and secure transport | AES-GCM, ChaCha20-Poly1305, X25519, Ed25519, SHA-2, HKDF, constant-time, Wycheproof/CAVP vectors; TLS 1.3 client and server; entropy from virtio-rng with CSPRNG | TLS server and 1.2 fallback decision documented; **no** hand-rolled ECDSA/RSA verification without differential tests against a reference |
+| M19 | Remote access | SSH server (strict KEX, ed25519, key auth), SFTP; audited against a stock OpenSSH client in CI | passwords and SFTP (reference: no SFTP, no passwords) |
+| M20 | Resource control and isolation | per-process memory quota and OOM policy; kernel heap exhaustion returns errors instead of aborting; **no ambient authority**: file access through directory capabilities, service names require a registration capability; futexes across processes | closes the reference's three largest security gaps (no quota, ambient filesystem, first-come service names) |
+| M21 | Hardening | KASLR, user ASLR, PAC/BTI, stack protector, Miri on host crates, cargo-fuzz targets run in CI for every parser, sanitiser builds | reference has none of these |
+| M22 | Release and CI | GitHub Actions matrix (HVF/TCG x debug/release x 1/4 CPUs x direct/UEFI), PASS-marker test protocol, **no silent test skips** (a missing host tool fails the job), reproducible image, signed release, docs for every service | reference has no CI and one squashed commit |
+
+Lessons adopted from the review (design choices worth copying):
+- user-memory access through unprivileged load/store (LDTR/STTR) with PAN and fault fix-up ranges; generation-tagged handles with rights that cannot grow; atomic handle transfer; IPC memory charged per process with a collector for handle cycles;
+- libraries are pure (time, entropy and I/O passed in), so the kernel links exactly the code the host tests run;
+- the guest prints machine-readable PASS/FAIL markers and powers off through PSCI so the exit code is the test result; hermetic loopback servers for network and TLS tests; headless pixel/checksum end-to-end tests;
+- document invariants and lock order in the code and a limits module in the ABI.
+
+Mistakes to avoid (observed in the review): ambient filesystem/service authority; no memory quota or OOM policy; kernel paths that abort on allocation failure; no exploit mitigations; tests that silently skip when a host tool is missing; single-user system without permissions; no CI and no history; a contract document so large (50+ KB) that it cannot be read; unvetted scope creep into the kernel repository.
+
 Stretch: x86_64 port, USB, audio, package manager, WASM app sandbox, Raspberry Pi boot.
 
 ## How to use the references
