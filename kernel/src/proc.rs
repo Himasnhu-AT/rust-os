@@ -284,6 +284,10 @@ pub static PROGRAMS: &[(&str, &[u8])] = &[
         include_bytes!(concat!(env!("OUT_DIR"), "/sh-demo.elf")),
     ),
     (
+        "wmdemo",
+        include_bytes!(concat!(env!("OUT_DIR"), "/wmdemo.elf")),
+    ),
+    (
         "vfs-demo",
         include_bytes!(concat!(env!("OUT_DIR"), "/vfs-demo.elf")),
     ),

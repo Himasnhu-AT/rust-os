@@ -360,6 +360,18 @@ fn ipc_selftest() {
         "the shell session did not finish"
     );
     login_selftest();
+    // headless compositor: renders the wm demo scene into a heap framebuffer and checks its checksum
+    let ok_wm = syscall::EXITS_OK.load(Relaxed);
+    proc::spawn_demo("wmdemo").unwrap_or_else(|e| panic!("spawn wmdemo: {e}"));
+    let t_wm = desktop::uptime_ms();
+    while desktop::uptime_ms() < t_wm + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok_wm + 1 {
+        irq::wait();
+    }
+    assert_eq!(
+        syscall::EXITS_OK.load(Relaxed),
+        ok_wm + 1,
+        "wmdemo did not exit with status 0"
+    );
     // kill a receiver and a sender (carrying a shared-memory capability) while they are blocked
     for (name, what) in [
         ("blocker-recv", "receiver"),
