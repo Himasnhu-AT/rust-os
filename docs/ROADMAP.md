@@ -84,7 +84,12 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 | IPC timeouts | P |
 | Priority inversion through a server (ch. 32 / Mars Pathfinder): a low-priority client holding a server blocks a high-priority one | P (needs priorities first) |
 | Many-to-one fairness: one flooding sender must not starve the others (FIFO queue) | P |
-| init starts servers and restarts one that dies (#11) | P |
+| init starts services in order, collects exit status with `wait`, restarts a failing service a bounded number of times, then reports it as failed | T (init + crasher: 3 restarts then give up) |
+| Exit status distinguishes normal exit, kill (137) and fault (139) | partly T (fault/kill paths run, codes not asserted) (P) |
+| Uncollected exit records are bounded (oldest dropped per parent) | P |
+| Readiness protocol: init waits until a service is ready before starting its dependents (LFS-style ordered start) | P |
+| Restart backoff (needs a user sleep syscall) | P |
+| init survives and keeps supervising when a service floods it with exits | P |
 
 ### M6 Storage & filesystem — OSTEP ch. 36-44
 | Edge case | Status |

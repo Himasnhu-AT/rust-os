@@ -18,6 +18,7 @@ pub const SYS_SHM_MAP: u64 = 10;
 pub const SYS_CAP_CLOSE: u64 = 11;
 pub const SYS_CAP_DERIVE: u64 = 12;
 pub const SYS_SPAWN: u64 = 13;
+pub const SYS_WAIT: u64 = 14;
 
 pub const ENOSYS: u64 = (-38i64) as u64;
 pub const EFAULT: u64 = (-14i64) as u64;
@@ -46,6 +47,7 @@ const EBADF: u64 = (-9i64) as u64;
 const ENOMEM: u64 = (-12i64) as u64;
 const EAGAIN: u64 = (-11i64) as u64;
 const EINTR: u64 = (-4i64) as u64;
+const ECHILD: u64 = (-10i64) as u64;
 const NONE: u64 = u64::MAX;
 
 /// Looks up a capability of the calling process.
@@ -96,7 +98,7 @@ fn dispatch(f: &mut Frame) {
             if a0 == 0 {
                 EXITS_OK.fetch_add(1, Ordering::Relaxed);
             }
-            sched::exit_current()
+            sched::exit_current(a0)
         }
         SYS_YIELD => {
             sched::yield_now();
@@ -239,10 +241,24 @@ fn dispatch(f: &mut Frame) {
                 }
             };
             match crate::proc::spawn_elf(name, image, boot) {
-                Ok(id) => 500 + id as u64,
+                Ok(id) => {
+                    sched::set_parent(id, current_id());
+                    500 + id as u64
+                }
                 Err(crate::proc::SpawnError::NoMemory | crate::proc::SpawnError::Map(_)) => ENOMEM,
                 Err(crate::proc::SpawnError::TooManyProcesses) => EAGAIN,
                 Err(_) => EINVAL,
+            }
+        }
+        SYS_WAIT => {
+            // returns the child's pid in x0 and its exit status in x1
+            match sched::wait_child() {
+                Ok((id, code)) => {
+                    f.x[1] = code;
+                    500 + id as u64
+                }
+                Err(sched::WaitError::NoChild) => ECHILD,
+                Err(sched::WaitError::Killed) => EINTR,
             }
         }
         _ => ENOSYS,
@@ -262,7 +278,7 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
         dispatch(f);
         // a process killed while it waited exits here, with its kernel stack fully unwound
         if sched::killed_user() {
-            sched::exit_current();
+            sched::exit_current(sched::EXIT_KILLED);
         }
         return;
     }
@@ -278,5 +294,5 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
         far
     );
     USER_FAULTS.fetch_add(1, Ordering::Relaxed);
-    sched::exit_current()
+    sched::exit_current(sched::EXIT_FAULT)
 }

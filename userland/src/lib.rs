@@ -16,6 +16,7 @@ pub const SYS_SHM_MAP: u64 = 10;
 pub const SYS_CAP_CLOSE: u64 = 11;
 pub const SYS_CAP_DERIVE: u64 = 12;
 pub const SYS_SPAWN: u64 = 13;
+pub const SYS_WAIT: u64 = 14;
 
 pub const R_SEND: u64 = 1;
 pub const R_RECV: u64 = 2;
@@ -88,6 +89,11 @@ pub fn send(ep: u64, msg: &[u8], xfer: u64) -> i64 {
 /// Receives a message into buf: returns (length or negative error, received capability handle or -1).
 pub fn recv(ep: u64, buf: &mut [u8]) -> (i64, i64) {
     syscall2(SYS_RECV, ep, buf.as_mut_ptr() as u64, buf.len() as u64)
+}
+
+/// Waits for any child to exit: returns (pid or negative error, exit status). -10 means no children.
+pub fn wait() -> (i64, i64) {
+    syscall2(SYS_WAIT, 0, 0, 0)
 }
 
 pub fn shm_create(pages: u64) -> i64 {

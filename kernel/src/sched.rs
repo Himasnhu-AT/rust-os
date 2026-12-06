@@ -79,6 +79,9 @@ pub struct Thread {
     /// Set by kill(): a user thread exits at its next kernel exit boundary (syscall return or IRQ
     /// return), after its kernel stack has unwound so every Arc and lock it held was released.
     pub killed: bool,
+    /// Process that spawned this one (it can collect the exit status with wait()).
+    pub parent: Option<u32>,
+    pub exit_code: u64,
     pub mailbox: Option<(Vec<u8>, Option<Cap>)>,
 }
 
@@ -91,7 +94,23 @@ struct Sched {
     ready: bool,
     /// Id of the idle thread: runs only when nothing else is Ready, so schedule() always has a target.
     idle: u32,
+    /// Exit statuses of finished children that their parent has not collected yet.
+    exits: Vec<ExitRec>,
 }
+
+struct ExitRec {
+    parent: u32,
+    child: u32,
+    code: u64,
+}
+
+/// Cap on uncollected exit records. A parent that never calls wait() loses its oldest record when the
+/// cap is hit, so a careless parent cannot grow kernel memory without bound.
+const MAX_EXIT_RECORDS: usize = 256;
+
+/// Exit codes the kernel reports for processes it ended itself.
+pub const EXIT_KILLED: u64 = 137;
+pub const EXIT_FAULT: u64 = 139;
 
 static SCHED: Mutex<Sched> = Mutex::new(Sched {
     threads: Vec::new(),
@@ -99,6 +118,7 @@ static SCHED: Mutex<Sched> = Mutex::new(Sched {
     next_id: 1,
     ready: false,
     idle: 0,
+    exits: Vec::new(),
 });
 
 /// Upper bound on live threads so a spawn loop cannot exhaust kernel memory.
@@ -151,6 +171,8 @@ pub fn init() {
             kstack_top: 0,
             caps: CapTable::default(),
             killed: false,
+            parent: None,
+            exit_code: 0,
             mailbox: None,
         }));
         s.ready = true;
@@ -236,6 +258,8 @@ fn spawn_inner(
                 })
                 .unwrap_or_default(),
             killed: false,
+            parent: None,
+            exit_code: 0,
             mailbox: None,
         }));
         Some(id)
@@ -322,7 +346,7 @@ pub fn tick() {
     // A killed user thread is only ever preempted at EL0 (syscalls run with IRQs masked), so this
     // IRQ frame holds no locks or Arcs and the thread can be torn down here.
     if killed_user() {
-        exit_current();
+        exit_current(EXIT_KILLED);
     }
 }
 
@@ -360,6 +384,36 @@ extern "C" fn thread_exit() -> ! {
         let mut s = SCHED.lock();
         let c = s.current;
         s.threads[c].state = State::Dead;
+        let (me, code, parent) = (s.threads[c].id, s.threads[c].exit_code, s.threads[c].parent);
+        // children of a dead process can no longer be collected
+        s.exits.retain(|e| e.parent != me);
+        if let Some(p) = parent
+            && let Some(pt) = s
+                .threads
+                .iter_mut()
+                .find(|t| t.id == p && t.state != State::Dead)
+        {
+            // a parent blocked anywhere is woken; waiters re-check their condition, so this is safe
+            if pt.state == State::Blocked {
+                pt.state = State::Ready;
+            }
+            if s.exits.len() >= MAX_EXIT_RECORDS {
+                // drop this parent's oldest record rather than grow without bound
+                match s.exits.iter().position(|e| e.parent == p) {
+                    Some(i) => {
+                        s.exits.remove(i);
+                    }
+                    None => {
+                        s.exits.remove(0);
+                    }
+                }
+            }
+            s.exits.push(ExitRec {
+                parent: p,
+                child: me,
+                code,
+            });
+        }
     }
     schedule();
     loop {
@@ -409,9 +463,55 @@ pub fn with_current<R>(f: impl FnOnce(&mut Thread) -> R) -> R {
     })
 }
 
-/// Terminates the calling thread/process.
-pub fn exit_current() -> ! {
+/// Terminates the calling thread/process with an exit status the parent can collect.
+pub fn exit_current(code: u64) -> ! {
+    with_current(|t| t.exit_code = code);
     thread_exit()
+}
+
+/// Records who spawned a process. Call right after spawn, before the child can run.
+pub fn set_parent(child: u32, parent: u32) {
+    without_irq(|| {
+        if let Some(t) = SCHED.lock().threads.iter_mut().find(|t| t.id == child) {
+            t.parent = Some(parent);
+        }
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum WaitError {
+    /// The caller has no children left (alive or uncollected).
+    NoChild,
+    Killed,
+}
+
+/// Blocks until a child of the calling process exits; returns (child id, exit status).
+pub fn wait_child() -> Result<(u32, u64), WaitError> {
+    let d = irq_save();
+    let r = loop {
+        let mut s = SCHED.lock();
+        let c = s.current;
+        let me = s.threads[c].id;
+        if let Some(i) = s.exits.iter().position(|e| e.parent == me) {
+            let e = s.exits.remove(i);
+            break Ok((e.child, e.code));
+        }
+        if !s
+            .threads
+            .iter()
+            .any(|t| t.parent == Some(me) && t.state != State::Dead)
+        {
+            break Err(WaitError::NoChild);
+        }
+        if s.threads[c].killed {
+            break Err(WaitError::Killed);
+        }
+        s.threads[c].state = State::Blocked;
+        drop(s);
+        schedule();
+    };
+    irq_restore(d);
+    r
 }
 
 /// Marks the calling thread Blocked. Call while holding the lock of the object it waits on (lock

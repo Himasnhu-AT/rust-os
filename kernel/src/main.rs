@@ -213,7 +213,7 @@ fn user_selftest() {
         irq::wait();
     }
     // init -> echo-server + echo-client: capabilities, rendezvous IPC and shared memory
-    proc::spawn_demo("init").unwrap_or_else(|e| panic!("spawn init: {e}"));
+    proc::spawn_demo("ipc-demo").unwrap_or_else(|e| panic!("spawn ipc-demo: {e}"));
     let t1 = desktop::uptime_ms();
     while desktop::uptime_ms() < t1 + 3000 && syscall::EXITS_OK.load(Relaxed) < 6 {
         irq::wait();
@@ -221,7 +221,7 @@ fn user_selftest() {
     assert_eq!(
         syscall::EXITS_OK.load(Relaxed),
         6,
-        "init/echo-server/echo-client did not all succeed"
+        "ipc-demo/echo-server/echo-client did not all succeed"
     );
     for _ in 0..5 {
         sched::yield_now();
@@ -299,6 +299,19 @@ fn ipc_selftest() {
         assert!(sched::kill(id), "kill refused for blocked {what}");
         wait_gone(id);
     }
+    // init supervises crasher (restarted 3 times, then given up), capfill and hello
+    proc::spawn_demo("init").unwrap_or_else(|e| panic!("spawn init: {e}"));
+    let ok1 = syscall::EXITS_OK.load(Relaxed);
+    let t1 = desktop::uptime_ms();
+    // init + capfill + hello exit with status 0
+    while desktop::uptime_ms() < t1 + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok1 + 3 {
+        irq::wait();
+    }
+    assert_eq!(
+        syscall::EXITS_OK.load(Relaxed),
+        ok1 + 3,
+        "init did not settle its services"
+    );
     assert!(!sched::kill(0), "kmain must not be killable");
     println!("selftest: ipc OK (stress, cap table limits, kill while blocked in recv and send)");
 }

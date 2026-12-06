@@ -215,6 +215,14 @@ pub static PROGRAMS: &[(&str, &[u8])] = &[
         include_bytes!(concat!(env!("OUT_DIR"), "/init.elf")),
     ),
     (
+        "ipc-demo",
+        include_bytes!(concat!(env!("OUT_DIR"), "/ipc-demo.elf")),
+    ),
+    (
+        "crasher",
+        include_bytes!(concat!(env!("OUT_DIR"), "/crasher.elf")),
+    ),
+    (
         "stress",
         include_bytes!(concat!(env!("OUT_DIR"), "/stress.elf")),
     ),
