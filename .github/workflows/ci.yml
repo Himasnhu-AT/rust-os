@@ -14,5 +14,7 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
       - name: Boot test (QEMU TCG)
         run: sh scripts/ktest.sh
+      - name: Boot test without a disk (explicit virtio-blk skip)
+        run: KTEST_NO_DISK=1 sh scripts/ktest.sh
       - name: Fault tests (W^X, stack overflow, heap exhaustion)
         run: sh scripts/fault-tests.sh

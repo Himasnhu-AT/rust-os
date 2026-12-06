@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "blkdev"
+version = "0.1.0"
+
+[[package]]
 name = "elf"
 version = "0.1.0"
 
@@ -50,6 +54,7 @@ dependencies = [
 name = "kernel"
 version = "0.0.3"
 dependencies = [
+ "blkdev",
  "elf",
  "fdt",
  "fsh",
