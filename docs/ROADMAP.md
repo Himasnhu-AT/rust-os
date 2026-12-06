@@ -96,15 +96,15 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 ### M6 Storage & filesystem — OSTEP ch. 36-44
 | Edge case | Status |
 |---|---|
-| Crash consistency: kill QEMU at random points during writes, remount, replay the journal, run an offline check; metadata must be consistent (ch. 42) | P |
-| Journal write ordering: data/metadata blocks reach the disk before the commit record; flush (virtio-blk FLUSH) between them | P |
-| Torn and misdirected writes, bit rot: per-block checksums that include the block's own address (ch. 44) | P |
-| Lost write detection (checksums on the parent pointer) | P |
-| Out of space and out of inodes return errors and leave the filesystem consistent | P |
-| Unlink of an open file: data lives until the last close; link counts correct (ch. 39-40) | P (in-memory VFS has link/unlink; open-file semantics not modelled) |
-| `rename` is atomic: after a crash the old or the new name exists, never neither | P |
-| Directory cycles and `..` handling; path longer than limit; names with `/` or NUL | partial (VFS path normalisation T; limits P) |
-| Fuzzing the on-disk parser (`forbid(unsafe_code)`, cargo-fuzz) (#5) | partial (cargo-fuzz scaffolding and CI for the elf, fdt and fsh parsers, seed corpus replayed by `libs/*/tests/corpus.rs` T; the on-disk FS parser has no target until it exists) |
+| Crash consistency: kill QEMU at random points during writes, remount, replay the journal, run an offline check; metadata must be consistent (ch. 42) | T in `libs/ffs/tests/crash.rs`: power cut at every device write of an 18-operation workload (also torn writes and lost/reordered unflushed writes), then mount, replay, `check()` clean and the state equals an operation boundary; crash during the replay itself also tested. Kill-QEMU-at-random-points run P (needs the virtio-blk driver) |
+| Journal write ordering: data/metadata blocks reach the disk before the commit record; flush (virtio-blk FLUSH) between them | T in `libs/ffs` (journal, flush, commit record, flush, checkpoint, flush, idle, flush; flush count asserted, and the crash test fails when the pre-commit flush is removed); wiring to virtio-blk FLUSH P |
+| Torn and misdirected writes, bit rot: per-block checksums that include the block's own address (ch. 44) | T in `libs/ffs/tests/corruption.rs`: bit flip in every block at four bit positions, misdirected write (injected and copied), torn write: always `Checksum`, never wrong data |
+| Lost write detection (checksums on the parent pointer) | P (ffs detects torn and misdirected writes; a write that never happened leaves an old, validly sealed block, which is not yet caught) |
+| Out of space and out of inodes return errors and leave the filesystem consistent | T (`libs/ffs/tests/basic.rs`; failed copy-on-write overwrite keeps the old content) |
+| Unlink of an open file: data lives until the last close; link counts correct (ch. 39-40) | T at the `libs/ffs` API level (open-handle count; an unlinked-but-open file left by a crash is freed at mount); the in-memory VFS and the syscall layer do not model it yet P |
+| `rename` is atomic: after a crash the old or the new name exists, never neither | T (`libs/ffs`: single journal transaction; included in the crash-at-every-write workload, including replace-existing and directory moves across parents) |
+| Directory cycles and `..` handling; path longer than limit; names with `/` or NUL | T for `libs/ffs` (rename into own subtree, `..` at root, 59-byte names, 1024-byte paths, NUL and `/` rejected); VFS server enforcement P |
+| Fuzzing the on-disk parser (`forbid(unsafe_code)`, cargo-fuzz) (#5) | partial (cargo-fuzz scaffolding and CI for the elf, fdt and fsh parsers, seed corpus replayed by `libs/*/tests/corpus.rs` T; `libs/ffs/tests/fuzz.rs` mounts 4000 randomly mutated images (checksums re-sealed so the structural parser is reached) and exercises them without panics, T; found and fixed an unbounded allocation from a corrupt inode size; a cargo-fuzz target for ffs P) |
 
 ### M7 Shell & core utilities — POSIX utility behaviour, LFS for layout
 | Edge case | Status |
