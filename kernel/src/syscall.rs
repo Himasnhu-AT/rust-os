@@ -19,6 +19,8 @@ pub const SYS_CAP_CLOSE: u64 = 11;
 pub const SYS_CAP_DERIVE: u64 = 12;
 pub const SYS_SPAWN: u64 = 13;
 pub const SYS_WAIT: u64 = 14;
+pub const SYS_SLEEP: u64 = 15;
+pub const SYS_KILL: u64 = 16;
 
 pub const ENOSYS: u64 = (-38i64) as u64;
 pub const EFAULT: u64 = (-14i64) as u64;
@@ -48,6 +50,20 @@ const ENOMEM: u64 = (-12i64) as u64;
 const EAGAIN: u64 = (-11i64) as u64;
 const EINTR: u64 = (-4i64) as u64;
 const ECHILD: u64 = (-10i64) as u64;
+const ETIMEDOUT: u64 = (-110i64) as u64;
+const ESRCH: u64 = (-3i64) as u64;
+
+/// Longest time a process may sleep or wait in one call.
+const MAX_TIMEOUT_MS: u64 = 60_000;
+
+/// Decodes a user timeout argument: u64::MAX means wait forever.
+fn deadline_arg(ms: u64) -> Result<Option<u64>, u64> {
+    match ms {
+        NONE => Ok(None),
+        0..=MAX_TIMEOUT_MS => Ok(Some(sched::deadline_after_ms(ms))),
+        _ => Err(EINVAL),
+    }
+}
 const NONE: u64 = u64::MAX;
 
 /// Looks up a capability of the calling process.
@@ -134,9 +150,14 @@ fn dispatch(f: &mut Frame) {
                     None => return f.x[0] = EBADF,
                 }
             };
-            match ipc::send(&ep, current_id(), data, xfer) {
+            let deadline = match deadline_arg(f.x[4]) {
+                Ok(d) => d,
+                Err(e) => return f.x[0] = e,
+            };
+            match ipc::send(&ep, current_id(), data, xfer, deadline) {
                 Ok(()) => 0,
-                Err(ipc::Killed) => EINTR,
+                Err(ipc::IpcError::Killed) => EINTR,
+                Err(ipc::IpcError::Timeout) => ETIMEDOUT,
             }
         }
         SYS_RECV => {
@@ -163,8 +184,14 @@ fn dispatch(f: &mut Frame) {
             if !user_write(a1, &[0u8; ipc::MAX_MSG]) {
                 return f.x[0] = EFAULT;
             }
-            let Ok((data, cap)) = ipc::recv(&ep, current_id()) else {
-                return f.x[0] = EINTR;
+            let deadline = match deadline_arg(a3) {
+                Ok(d) => d,
+                Err(e) => return f.x[0] = e,
+            };
+            let (data, cap) = match ipc::recv(&ep, current_id(), deadline) {
+                Ok(m) => m,
+                Err(ipc::IpcError::Killed) => return f.x[0] = EINTR,
+                Err(ipc::IpcError::Timeout) => return f.x[0] = ETIMEDOUT,
             };
             if !user_write(a1, &data) {
                 return f.x[0] = EFAULT; // the buffer was unmapped while we slept (cannot happen yet)
@@ -252,13 +279,36 @@ fn dispatch(f: &mut Frame) {
         }
         SYS_WAIT => {
             // returns the child's pid in x0 and its exit status in x1
-            match sched::wait_child() {
+            let deadline = match deadline_arg(a0) {
+                Ok(d) => d,
+                Err(e) => return f.x[0] = e,
+            };
+            match sched::wait_child(deadline) {
                 Ok((id, code)) => {
                     f.x[1] = code;
                     500 + id as u64
                 }
                 Err(sched::WaitError::NoChild) => ECHILD,
                 Err(sched::WaitError::Killed) => EINTR,
+                Err(sched::WaitError::Timeout) => ETIMEDOUT,
+            }
+        }
+        SYS_SLEEP => {
+            if a0 > MAX_TIMEOUT_MS {
+                return f.x[0] = EINVAL;
+            }
+            sched::sleep_ms(a0);
+            0
+        }
+        SYS_KILL => {
+            // a0 = pid of a process this one spawned
+            let Some(id) = a0.checked_sub(500).and_then(|i| u32::try_from(i).ok()) else {
+                return f.x[0] = ESRCH;
+            };
+            if sched::kill_child(current_id(), id) {
+                0
+            } else {
+                ESRCH
             }
         }
         _ => ENOSYS,

@@ -223,6 +223,34 @@ pub static PROGRAMS: &[(&str, &[u8])] = &[
         include_bytes!(concat!(env!("OUT_DIR"), "/crasher.elf")),
     ),
     (
+        "svc-ok",
+        include_bytes!(concat!(env!("OUT_DIR"), "/svc-ok.elf")),
+    ),
+    (
+        "svc-dep",
+        include_bytes!(concat!(env!("OUT_DIR"), "/svc-dep.elf")),
+    ),
+    (
+        "svc-late",
+        include_bytes!(concat!(env!("OUT_DIR"), "/svc-late.elf")),
+    ),
+    (
+        "svc-orphan",
+        include_bytes!(concat!(env!("OUT_DIR"), "/svc-orphan.elf")),
+    ),
+    (
+        "spin",
+        include_bytes!(concat!(env!("OUT_DIR"), "/spin.elf")),
+    ),
+    (
+        "timeouts",
+        include_bytes!(concat!(env!("OUT_DIR"), "/timeouts.elf")),
+    ),
+    (
+        "segv",
+        include_bytes!(concat!(env!("OUT_DIR"), "/segv.elf")),
+    ),
+    (
         "stress",
         include_bytes!(concat!(env!("OUT_DIR"), "/stress.elf")),
     ),
