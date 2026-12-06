@@ -299,7 +299,26 @@ fn print_entries(sh: &Shell, io: &mut Io, ents: &mut Vec<Ent>, o: &Opts, in_dir:
 
 fn cd(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 {
     let target = match argv.get(1).map(String::as_str) {
-        None | Some("~") => sh.home(),
+        None | Some("~") => {
+            let Some(home) = sh.env.get("HOME").cloned().filter(|h| !h.is_empty()) else {
+                io.error("cd", "HOME not set");
+                return 1;
+            };
+            let home_ok = sh
+                .vfs
+                .stat("/", &sh.abs(&home), true)
+                .is_ok_and(|s| s.kind == 'd');
+            if !home_ok {
+                io.error(
+                    "cd",
+                    &format!(
+                        "home directory '{home}' does not exist (HOME is set to it); give a path"
+                    ),
+                );
+                return 1;
+            }
+            home
+        }
         Some("-") => {
             let old = sh
                 .env
@@ -395,7 +414,11 @@ fn rmdir(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32
                 }
             }
             Err(e) => {
-                io.error("rmdir", &format!("failed to remove '{p}': {}", e.msg()));
+                if e == Errno::Perm {
+                    removal_error(io, "rmdir", "remove", p, e);
+                } else {
+                    io.error("rmdir", &format!("failed to remove '{p}': {}", e.msg()));
+                }
                 st = 1;
             }
         }
@@ -423,16 +446,81 @@ fn touch(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32
     st
 }
 
-fn remove_tree(sh: &mut Shell, abs: &str) -> Result<(), Errno> {
-    let st = sh.vfs.stat("/", abs, false)?;
-    if st.kind == 'd' {
-        let ino = sh.vfs.resolve("/", abs, false)?;
-        for (name, _) in sh.vfs.readdir(ino)? {
-            remove_tree(sh, &format!("{}/{name}", abs.trim_end_matches('/')))?;
+/// Text for a refused or failed removal/move: a Perm from the filesystem is the system-path
+/// protection (nothing else in the shell's filesystem returns it for these operations).
+fn removal_error(io: &mut Io, who: &str, verb: &str, shown: &str, e: Errno) {
+    if e == Errno::Perm {
+        io.error(
+            who,
+            &format!(
+                "cannot {verb} '{shown}': protected system path ({})",
+                e.msg()
+            ),
+        );
+    } else {
+        io.error(who, &format!("cannot {verb} '{shown}': {}", e.msg()));
+    }
+}
+
+/// Removes abs and everything below it that the filesystem allows. Every refusal or failure is
+/// reported on its own line and the walk goes on with the siblings; nothing is skipped silently.
+/// A protected operand is refused as a whole without descending into it. Returns true when abs
+/// itself is gone.
+fn remove_tree(sh: &mut Shell, io: &mut Io, abs: &str, verbose: bool) -> bool {
+    if sh.vfs.is_protected("/", abs) {
+        io.error(
+            "rm",
+            &format!("refusing to remove protected system path '{abs}'"),
+        );
+        return false;
+    }
+    let st = match sh.vfs.stat("/", abs, false) {
+        Ok(s) => s,
+        Err(e) => {
+            removal_error(io, "rm", "remove", abs, e);
+            return false;
+        }
+    };
+    let r = if st.kind == 'd' {
+        let children = sh
+            .vfs
+            .resolve("/", abs, false)
+            .and_then(|ino| sh.vfs.readdir(ino));
+        let children = match children {
+            Ok(c) => c,
+            Err(e) => {
+                removal_error(io, "rm", "remove", abs, e);
+                return false;
+            }
+        };
+        let mut all = true;
+        for (name, _) in children {
+            all &= remove_tree(
+                sh,
+                io,
+                &format!("{}/{name}", abs.trim_end_matches('/')),
+                verbose,
+            );
+        }
+        if !all {
+            // the failures were reported above; the directory cannot be empty
+            return false;
         }
         sh.vfs.rmdir("/", abs)
     } else {
         sh.vfs.unlink("/", abs)
+    };
+    match r {
+        Ok(()) => {
+            if verbose {
+                io.line(&format!("removed '{abs}'"));
+            }
+            true
+        }
+        Err(e) => {
+            removal_error(io, "rm", "remove", abs, e);
+            false
+        }
     }
 }
 
@@ -450,8 +538,12 @@ fn rm(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 {
     let mut st = 0;
     for p in &o.pos {
         let abs = sh.abs(p);
-        if abs == "/" && recursive {
-            io.error("rm", "it is dangerous to operate recursively on '/'");
+        // -f never softens this: a protected operand (also one a glob expanded to) is an error
+        if sh.vfs.is_protected("/", &abs) {
+            io.error(
+                "rm",
+                &format!("refusing to remove protected system path '{abs}' (given as '{p}')"),
+            );
             st = 1;
             continue;
         }
@@ -463,10 +555,14 @@ fn rm(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 {
                 }
             }
             Ok(s) => {
+                if s.kind == 'd' && recursive {
+                    if !remove_tree(sh, io, &abs, o.has('v')) {
+                        st = 1;
+                    }
+                    continue;
+                }
                 let r = if s.kind == 'd' {
-                    if recursive {
-                        remove_tree(sh, &abs)
-                    } else if o.has('d') {
+                    if o.has('d') {
                         sh.vfs.rmdir(&cwd, p)
                     } else {
                         Err(Errno::IsDir)
@@ -481,7 +577,7 @@ fn rm(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 {
                         }
                     }
                     Err(e) => {
-                        io.error("rm", &format!("cannot remove '{p}': {}", e.msg()));
+                        removal_error(io, "rm", "remove", p, e);
                         st = 1;
                     }
                 }
@@ -500,7 +596,7 @@ fn unlink(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i3
     match sh.vfs.unlink(&cwd, p) {
         Ok(()) => 0,
         Err(e) => {
-            io.error("unlink", &format!("cannot unlink '{p}': {}", e.msg()));
+            removal_error(io, "unlink", "unlink", p, e);
             1
         }
     }
@@ -667,7 +763,7 @@ fn mv(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 {
                 st = 1;
             }
             Err(e) => {
-                io.error("mv", &format!("cannot move '{s}' to '{dabs}': {}", e.msg()));
+                removal_error(io, "mv", "move", &format!("{s}' to '{dabs}"), e);
                 st = 1;
             }
         }
@@ -707,7 +803,11 @@ fn ln(sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 {
         link
     };
     if o.has('f') {
-        let _ = sh.vfs.unlink(&cwd, &link);
+        // -f replaces an existing name; a protected one is refused, not swallowed
+        if let Err(Errno::Perm) = sh.vfs.unlink(&cwd, &link) {
+            removal_error(io, "ln", "replace", &link, Errno::Perm);
+            return 1;
+        }
     }
     let r = if o.has('s') {
         sh.vfs.symlink(&target, &cwd, &link)
