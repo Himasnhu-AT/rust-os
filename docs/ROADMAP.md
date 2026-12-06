@@ -73,6 +73,7 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 |---|---|
 | No lost wake-up: waiters become Blocked while holding the endpoint lock and re-check their condition after every wake-up (ch. 30) | T (stress test: 4 senders, 200 messages, sum checked) |
 | Lock order endpoint -> scheduler is never reversed (ch. 32, deadlock) | T by construction; documented in `ipc.rs`; P for a lockdep-style debug check |
+| Every lock reachable from the scheduler or an interrupt is taken with IRQs masked (the frame allocator was not, and deadlocked on slow CI when a process was reaped while `kmain` held it) | fixed; no regression test (P: debug assertion that such locks are only taken masked) |
 | Rights only shrink: derived capability cannot gain rights; receive-only handle cannot send | T (echo-client) |
 | Bad or closed handle returns an error | T (echo-client) |
 | Capability table full: creating a handle fails cleanly; recv refuses to block when a transferred capability would be dropped | T (capfill) |
@@ -84,7 +85,12 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 | IPC timeouts | P |
 | Priority inversion through a server (ch. 32 / Mars Pathfinder): a low-priority client holding a server blocks a high-priority one | P (needs priorities first) |
 | Many-to-one fairness: one flooding sender must not starve the others (FIFO queue) | P |
-| init starts servers and restarts one that dies (#11) | P |
+| init starts services in order, collects exit status with `wait`, restarts a failing service a bounded number of times, then reports it as failed | T (init + crasher: 3 restarts then give up) |
+| Exit status distinguishes normal exit, kill (137) and fault (139) | partly T (fault/kill paths run, codes not asserted) (P) |
+| Uncollected exit records are bounded (oldest dropped per parent) | P |
+| Readiness protocol: init waits until a service is ready before starting its dependents (LFS-style ordered start) | P |
+| Restart backoff (needs a user sleep syscall) | P |
+| init survives and keeps supervising when a service floods it with exits | P |
 
 ### M6 Storage & filesystem — OSTEP ch. 36-44
 | Edge case | Status |

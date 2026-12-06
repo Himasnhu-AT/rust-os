@@ -47,6 +47,8 @@ fn main() {
         "hello",
         "ptrcheck",
         "init",
+        "ipc-demo",
+        "crasher",
         "echo-server",
         "echo-client",
         "stress",

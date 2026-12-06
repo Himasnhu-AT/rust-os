@@ -29,18 +29,26 @@ impl Frames {
     }
 }
 
+/// Runs f on the allocator with IRQs masked. The scheduler frees frames (reaping dead processes)
+/// from inside the timer interrupt path, so a thread preempted while it holds this lock would
+/// deadlock the CPU: every access must therefore be IRQ-masked.
+fn with_frames<R>(f: impl FnOnce(&mut Frames) -> R) -> R {
+    crate::sched::without_irq(|| f(&mut FRAMES_ALLOC.lock()))
+}
+
 /// Marks everything from first_free to the end of RAM as free.
 pub fn init(first_free: usize) {
-    let mut f = FRAMES_ALLOC.lock();
-    let start = (first_free - RAM_BASE).div_ceil(PAGE);
-    for i in start..FRAMES {
-        f.set(i, false);
-    }
-    f.free = FRAMES - start;
+    with_frames(|f| {
+        let start = (first_free - RAM_BASE).div_ceil(PAGE);
+        for i in start..FRAMES {
+            f.set(i, false);
+        }
+        f.free = FRAMES - start;
+    })
 }
 
 pub fn free_count() -> usize {
-    FRAMES_ALLOC.lock().free
+    with_frames(|f| f.free)
 }
 pub const fn total() -> usize {
     FRAMES
@@ -48,27 +56,29 @@ pub const fn total() -> usize {
 
 /// Allocates n physically contiguous zeroed frames; returns the physical address.
 pub fn alloc_contig(n: usize) -> Option<usize> {
-    let mut f = FRAMES_ALLOC.lock();
-    let mut run = 0;
-    for i in 0..FRAMES {
-        if f.is_used(i) {
-            run = 0;
-            continue;
-        }
-        run += 1;
-        if run == n {
-            let first = i + 1 - n;
-            for j in first..=i {
-                f.set(j, true);
+    let addr = with_frames(|f| {
+        let mut run = 0;
+        for i in 0..FRAMES {
+            if f.is_used(i) {
+                run = 0;
+                continue;
             }
-            f.free -= n;
-            let addr = RAM_BASE + first * PAGE;
-            // SAFETY: frames were free, so nothing else references them; identity-mapped RW.
-            unsafe { core::ptr::write_bytes(addr as *mut u8, 0, n * PAGE) };
-            return Some(addr);
+            run += 1;
+            if run == n {
+                let first = i + 1 - n;
+                for j in first..=i {
+                    f.set(j, true);
+                }
+                f.free -= n;
+                return Some(RAM_BASE + first * PAGE);
+            }
         }
-    }
-    None
+        None
+    })?;
+    // SAFETY: the frames were marked used above, so nothing else references them; identity-mapped RW.
+    // Zeroed outside the lock so large allocations do not keep interrupts masked.
+    unsafe { core::ptr::write_bytes(addr as *mut u8, 0, n * PAGE) };
+    Some(addr)
 }
 
 pub fn alloc() -> Option<usize> {
@@ -76,9 +86,10 @@ pub fn alloc() -> Option<usize> {
 }
 
 pub fn free(addr: usize) {
-    let mut f = FRAMES_ALLOC.lock();
-    let i = (addr - RAM_BASE) / PAGE;
-    assert!(f.is_used(i), "double free of frame {addr:#x}");
-    f.set(i, false);
-    f.free += 1;
+    with_frames(|f| {
+        let i = (addr - RAM_BASE) / PAGE;
+        assert!(f.is_used(i), "double free of frame {addr:#x}");
+        f.set(i, false);
+        f.free += 1;
+    })
 }
