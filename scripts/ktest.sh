@@ -145,6 +145,8 @@ echo "$out" | tr -d '\r' | grep -qxF "argcheck: [empty-arg] [] [x] []"
 echo "$out" | tr -d '\r' | grep -qxF "argcheck: [utf8] [héllo] [日本]"
 echo "$out" | tr -d '\r' | grep -qxF "argcheck: [one]"
 echo "$out" | tr -d '\r' | grep -qxF "argcheck:"
+# headless compositor scene rendered on aarch64 through wm + gfx; the checksum is the one the host tests pin
+echo "$out" | grep -q "wm-demo: compositor scene checksum 5d7959f4ab195aef OK"
 # scripted shell session (sh-demo stores userland/sh/session.sh as /test.sh, sh runs it): every line is an
 # exact, whole-line match; the pids and tick counts in the ps lines are matched as numbers
 # the serial console ends lines with CR LF; printf (not echo) keeps backslashes in the output intact
