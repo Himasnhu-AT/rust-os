@@ -61,6 +61,8 @@ pub struct Seen {
     pub len: usize,
 }
 
+pub type DropFn = Box<dyn FnMut(&Seen) -> bool>;
+
 pub struct Pipe {
     q: Vec<Pkt>,
     rng: Rng,
@@ -71,7 +73,7 @@ pub struct Pipe {
     pub reorder: u64,
     pub reorder_ms: u64,
     pub delay: u64,
-    pub drop_if: Option<Box<dyn FnMut(&Seen) -> bool>>,
+    pub drop_if: Option<DropFn>,
     pub sent: usize,
     pub dropped: usize,
     pub trace: Vec<Seen>,

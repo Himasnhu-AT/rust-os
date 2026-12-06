@@ -38,7 +38,7 @@ impl Conn {
     }
 
     /// A segment as B would send it to A on this connection.
-    fn from_b(&self, flags: u8, seq: u32, ack: u32, payload: &[u8]) -> Vec<u8> {
+    fn seg_from_b(&self, flags: u8, seq: u32, ack: u32, payload: &[u8]) -> Vec<u8> {
         let h = Header {
             src_port: 80,
             dst_port: self.port,
@@ -75,7 +75,7 @@ impl Conn {
 fn rst_with_the_exact_sequence_number_resets() {
     let mut k = Conn::new();
     let i = k.a_info();
-    let rst = k.from_b(RST, i.rcv_nxt, 0, &[]);
+    let rst = k.seg_from_b(RST, i.rcv_nxt, 0, &[]);
     assert!(k.inject(&rst).is_empty());
     let st = k.d.a.status(k.c).unwrap();
     assert_eq!(st.state, State::Closed);
@@ -87,7 +87,7 @@ fn rst_inside_the_window_but_not_exact_gets_a_challenge_ack() {
     let mut k = Conn::new();
     let i = k.a_info();
     for delta in [1u32, 100, 8000] {
-        let rst = k.from_b(RST, i.rcv_nxt.wrapping_add(delta), 0, &[]);
+        let rst = k.seg_from_b(RST, i.rcv_nxt.wrapping_add(delta), 0, &[]);
         let out = k.inject(&rst);
         assert_eq!(out.len(), 1, "delta {delta}");
         assert_eq!(out[0].flags, ACK);
@@ -108,7 +108,7 @@ fn rst_outside_the_window_is_dropped_silently() {
         i.rcv_nxt.wrapping_add(1 << 30),
         i.rcv_nxt ^ 0x8000_0000,
     ] {
-        let rst = k.from_b(RST, seq, 0, &[]);
+        let rst = k.seg_from_b(RST, seq, 0, &[]);
         assert!(k.inject(&rst).is_empty(), "seq {seq:#x} must be ignored");
     }
     assert_eq!(k.d.a.status(k.c).unwrap().state, State::Established);
@@ -151,7 +151,7 @@ fn challenge_acks_are_rate_limited() {
     let i = k.a_info();
     let mut sent = 0;
     for n in 0..60u32 {
-        let rst = k.from_b(RST, i.rcv_nxt.wrapping_add(1 + n), 0, &[]);
+        let rst = k.seg_from_b(RST, i.rcv_nxt.wrapping_add(1 + n), 0, &[]);
         sent += k.inject(&rst).len();
     }
     assert_eq!(sent, 10, "10 per second");
@@ -160,7 +160,7 @@ fn challenge_acks_are_rate_limited() {
     assert_eq!(st.challenge_suppressed, 50);
     // a second later the budget is back
     k.d.run(1100);
-    let rst = k.from_b(RST, i.rcv_nxt.wrapping_add(7), 0, &[]);
+    let rst = k.seg_from_b(RST, i.rcv_nxt.wrapping_add(7), 0, &[]);
     assert_eq!(k.inject(&rst).len(), 1);
 }
 
@@ -173,7 +173,7 @@ fn acks_for_unsent_data_or_from_the_distant_past_are_challenged() {
         i.snd_nxt.wrapping_add(100_000),
         i.snd_una.wrapping_sub(1 << 20),
     ] {
-        let seg = k.from_b(ACK, i.rcv_nxt, ack, &[]);
+        let seg = k.seg_from_b(ACK, i.rcv_nxt, ack, &[]);
         let out = k.inject(&seg);
         assert_eq!(out.len(), 1, "ack {ack:#x}");
         assert_eq!(out[0].ack, i.rcv_nxt);
@@ -186,7 +186,7 @@ fn acks_for_unsent_data_or_from_the_distant_past_are_challenged() {
 fn data_outside_the_window_is_not_accepted() {
     let mut k = Conn::new();
     let i = k.a_info();
-    let far = k.from_b(ACK, i.rcv_nxt.wrapping_add(1 << 20), i.snd_nxt, b"forged");
+    let far = k.seg_from_b(ACK, i.rcv_nxt.wrapping_add(1 << 20), i.snd_nxt, b"forged");
     let out = k.inject(&far);
     assert_eq!(out.len(), 1, "answered with an ACK");
     assert_eq!(k.d.a.status(k.c).unwrap().readable, 0);
@@ -198,16 +198,16 @@ fn data_outside_the_window_is_not_accepted() {
 fn overlapping_retransmissions_are_trimmed_not_duplicated() {
     let mut k = Conn::new();
     let i = k.a_info();
-    let s1 = k.from_b(ACK, i.rcv_nxt, i.snd_nxt, b"abcdef");
+    let s1 = k.seg_from_b(ACK, i.rcv_nxt, i.snd_nxt, b"abcdef");
     k.inject(&s1);
     // the same bytes again plus new ones: only the new part is taken
-    let s2 = k.from_b(ACK, i.rcv_nxt.wrapping_add(3), i.snd_nxt, b"defghi");
+    let s2 = k.seg_from_b(ACK, i.rcv_nxt.wrapping_add(3), i.snd_nxt, b"defghi");
     k.inject(&s2);
     let mut b = [0u8; 32];
     let n = k.d.a.recv(k.c, &mut b).unwrap();
     assert_eq!(&b[..n], b"abcdefghi");
     // entirely old data changes nothing but is acknowledged again
-    let s3 = k.from_b(ACK, i.rcv_nxt, i.snd_nxt, b"abc");
+    let s3 = k.seg_from_b(ACK, i.rcv_nxt, i.snd_nxt, b"abc");
     let out = k.inject(&s3);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].ack, i.rcv_nxt.wrapping_add(9));
@@ -223,12 +223,12 @@ fn time_wait_ignores_rst_and_reacks_a_retransmitted_fin() {
     assert_eq!(k.d.a.status(k.c).unwrap().state, State::TimeWait);
     let i = k.a_info();
     // a RST (even an exact one) does not shorten TIME-WAIT (RFC 1337)
-    let rst = k.from_b(RST, i.rcv_nxt, 0, &[]);
+    let rst = k.seg_from_b(RST, i.rcv_nxt, 0, &[]);
     assert!(k.inject(&rst).is_empty());
     assert_eq!(k.d.a.status(k.c).unwrap().state, State::TimeWait);
     // B's FIN arrives again: acknowledged, and the timer restarts
     k.d.run(300);
-    let fin = k.from_b(FIN | ACK, i.rcv_nxt.wrapping_sub(1), i.snd_nxt, &[]);
+    let fin = k.seg_from_b(FIN | ACK, i.rcv_nxt.wrapping_sub(1), i.snd_nxt, &[]);
     let t0 = k.d.now;
     k.inject(&fin);
     k.d.a.poll(t0, &mut |_, _, _| Ok(()));
@@ -393,7 +393,7 @@ fn segments_for_closed_ports_get_a_rate_limited_rst() {
 fn malformed_segments_are_rejected_before_any_socket_sees_them() {
     let mut k = Conn::new();
     let i = k.a_info();
-    let good = k.from_b(ACK, i.rcv_nxt, i.snd_nxt, b"data");
+    let good = k.seg_from_b(ACK, i.rcv_nxt, i.snd_nxt, b"data");
     let now = k.d.now;
     let mut try_seg = |seg: &[u8]| {
         k.d.a
@@ -609,7 +609,7 @@ fn a_sender_that_ignores_the_window_cannot_overrun_the_receive_buffer() {
     let i = k.a_info();
     let mut seq = i.rcv_nxt;
     for _ in 0..8 {
-        let seg = k.from_b(ACK, seq, i.snd_nxt, &[0x5a; 1400]);
+        let seg = k.seg_from_b(ACK, seq, i.snd_nxt, &[0x5a; 1400]);
         k.inject(&seg);
         seq = seq.wrapping_add(1400);
     }
@@ -622,7 +622,7 @@ fn a_sender_that_ignores_the_window_cannot_overrun_the_receive_buffer() {
     assert_eq!(n, 8 * 1024);
     assert!(buf[..n].iter().all(|b| *b == 0x5a));
     // a FIN beyond the trimmed data is not taken either
-    let fin = k.from_b(FIN | ACK, seq, i.snd_nxt, &[]);
+    let fin = k.seg_from_b(FIN | ACK, seq, i.snd_nxt, &[]);
     k.inject(&fin);
     assert_ne!(k.d.a.status(k.c).unwrap().state, State::CloseWait);
 }

@@ -467,10 +467,10 @@ fn zero_window_is_probed_with_backoff_and_reopens() {
     // the connection survived and no data was lost: B reads, the window opens, A continues
     let mut got = Vec::new();
     d.run_until(300_000, |d| {
-        if sent < data.len() {
-            if let Ok(n) = d.a.send(c, &data[sent..]) {
-                sent += n;
-            }
+        if sent < data.len()
+            && let Ok(n) = d.a.send(c, &data[sent..])
+        {
+            sent += n;
         }
         let mut b = [0u8; 2048];
         if let Ok(n) = d.b.recv(s, &mut b) {
