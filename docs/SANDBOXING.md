@@ -190,11 +190,11 @@ parent's, limits within parent's, depth strictly less, `X` listed in the parent'
 never silently weakened.
 
 ### 6.4 File access: namespace by capability
-- **Session root.** `Session` gains `root: Ino` (and `rights`: read-only or read-write, and `confined: bool`). Resolution starts at `root`, not inode 0. For a confined session:
-  a leading `/` means "the session root" (so existing libraries keep working) — **or** the stricter form: requests carry (directory handle, relative path) and an absolute path is `EINVAL`
-  (this is the form new clients should use; it is Capsicum's/WASI's `openat`). Both must pass the same resolver.
-- **Resolve beneath** (a new function in `libs/vfs`, `resolve_beneath(root, cred, path)`): `..` is clamped at `root`, never crossing it (and a path that would go above is an error `ENOTCAPABLE`/`EXDEV`, not silently clamped);
-  an **absolute symlink target is re-based at `root`** (today it resets to inode 0, `vfs/src/lib.rs:290`), or refused for confined sessions; a symlink loop is `ELOOP` (exists). Hard links across roots are refused. This is the point that
+- **Session root.** `Session` gains `root: Ino` (and `rights`: read-only or read-write, and `confined: bool`). Resolution starts at `root`, not inode 0.
+  **A confined session never accepts an absolute path**: requests carry a directory handle (or the session root) and a *relative* path, and a path starting with `/` is `EINVAL` (this is Capsicum's/WASI's `openat` shape).
+  If old client code wants `/`-relative paths, the translation lives in the app-side `userland::fs` shim, never in the server.
+- **Resolve beneath** (a new function in `libs/vfs`, `resolve_beneath(root, cred, path)`): a `..` that would step above `root` is an **error** (`EACCES`, an existing fsproto code; no new errno is needed), never clamped silently.
+  An **absolute symlink target is refused** (`EACCES`; today it resets resolution to inode 0, `vfs/src/lib.rs:290`); a relative symlink is followed only if every step stays beneath the root; a symlink loop is `ELOOP` (exists). Hard links across roots are `EPERM`. This is the point that
   makes "a symlink in the private dir reaches `/etc/shadow`" impossible; it needs its own model-based test (section 9).
 - **Rights per session**: no `chmod`/`chown` to other ids for confined sessions; no creating mode bits beyond 0700/0600 in private roots; a per-root **byte and inode quota**; no execute: files in an app's data dir cannot be `spawn`ed (programs come only from signed packages through `appd`).
 - **One session per (app, root)** with its own badge. This needs the fixes of G11: dynamic session table with per-app caps (so one app cannot starve the table), shm unmap (`SYS_SHM_UNMAP`) so slots are reusable, and a larger `MAX_SESSIONS`.
@@ -228,7 +228,7 @@ A static table per class: `const FILTER: [[Action; NUM_SYSCALLS]; 4]`, `Action` 
 | unknown number | kill | kill | kill | kill | |
 
 ### 6.7 Resource limits (per job, charged in the kernel)
-Seven limits, the ones in the manifest (`Limits`): **memory pages** (private frames incl. page tables, stack, heap, ELF; charged in `AddrSpace::map_new`), **processes/threads** (every process is one thread today), **handles** (mirrors
+Seven limits, the ones in the manifest (`Limits`). Each process is capped by the manifest values; the job total is carved out of the parent's: **memory pages** (private frames incl. page tables, stack, heap, ELF; charged in `AddrSpace::map_new`), **processes/threads** (every process is one thread today), **handles** (mirrors
 `ipc::MAX_CAPS`, 64, which becomes per-job configurable up to that ceiling), **shm pages** (charged to the *creating* job until the object is freed, even if others hold it),
 **CPU permille** (needs the M15 scheduler; recorded as not enforced until then), **spawn depth**, **IPC messages per second** (token bucket in `SYS_SEND`; over the limit is `EAGAIN`, counted and audited, never an unbounded block).
 Rules: limits are hierarchical (a child's are within its parent's and are carved out of the parent's job); exceeding one is an error for the caller, plus an audit event, plus a kill only for memory (a process that cannot allocate is not made to
@@ -309,9 +309,9 @@ A new EL0 program (`userland/src/bin/escape.rs`) is started by `appd` (or, befor
 
 | Attempt | Expected |
 |---|---|
-| Path traversal: `../../etc/shadow`, `/etc/shadow`, `a/../../x`, 121-byte path, embedded NUL, empty, `.`/`..` only | `EINVAL`/`ENOTCAPABLE`; nothing opened |
-| Symlink in the private dir to `/etc/shadow` (absolute) and to `../..` (relative) | refused; never resolves outside the root |
-| Symlink loop; hard link to a file outside the root | `ELOOP`; `EXDEV`/`EPERM` |
+| Path traversal: `../../etc/shadow`, `/etc/shadow`, `a/../../x`, 121-byte path, embedded NUL, empty, `.`/`..` only | `EINVAL` for any absolute path, `EACCES` for `..` above the root (never clamped); nothing opened |
+| Symlink in the private dir to `/etc/shadow` (absolute) and to `../..` (relative) | `EACCES` for both; never resolves outside the root |
+| Symlink loop; hard link to a file outside the root | `ELOOP`; `EPERM` |
 | `chmod`/`chown` own file to another uid or 4777 | refused |
 | Forged handles: every value 0..=255, `u64::MAX`, negative as u64, a closed handle, a handle number used by another process | `EBADF` for all except the ones actually granted; no effect on others |
 | Rights escalation: derive with a mask containing bits not held; re-badge a badged cap; send on a recv-only cap; transfer a cap without `R_GRANT` | `EPERM` each |
