@@ -1,40 +1,66 @@
 # Ferrite OS
 
-A from-scratch, memory-safe operating system in Rust (aarch64). See [docs/ROADMAP.md](docs/ROADMAP.md).
+A from-scratch, memory-safe operating system written in Rust for aarch64 (QEMU `virt`). Microkernel-style design: the kernel owns memory,
+scheduling, IPC and capabilities; the file service, login, shell, networking logic and window manager are separate, host-tested `no_std` libraries
+wrapped by thin programs. Every claim in this file is backed by a test named below; what is missing is listed under [Status](#status) and in
+[docs/ROADMAP.md](docs/ROADMAP.md).
 
-## Run (needs qemu-system-aarch64)
-```
-cargo krun      # boots Ferrite in a QEMU window: desktop, mouse, keyboard
-sh scripts/ktest.sh   # headless boot test (what CI runs)
-cargo kbuild    # build only
-cargo hosttest  # host-side unit tests of no_std libraries
-```
-Display: virtio-gpu follows the QEMU window size (resize, fullscreen); screens 2560x1400 and larger use a 2x UI scale.
-If the host backend does not report resizes, the guest uses the size set with ${'`-device virtio-gpu-device,xres=W,yres=H`'}.
+## Quick start
 
-In the window: drag windows by their title bar, drag the bottom-right grip to resize, green dot = maximize, red dot = close,
-click the dock to open apps, type in the Terminal
-(try `help`, `mem`, `uptime`, `shutdown`). Ctrl-Alt-G releases the mouse if QEMU grabs it.
+Requirements: a Rust toolchain (pinned by `rust-toolchain.toml`) and `qemu-system-aarch64`. On Apple Silicon QEMU uses the TCG emulator for the
+kernel tests; nothing else is needed.
 
-## Text login
+| What | Command | What it proves |
+|---|---|---|
+| Host unit tests of all `no_std` libraries | `cargo hosttest` | parsers, filesystem, crypto-free logic, network stack, compositor, permissions |
+| Full headless boot test | `sh scripts/ktest.sh` | boots the kernel in QEMU and checks 100+ output lines: MMU audit, scheduler, IPC, file service, shell session, **scripted login**, virtio-blk, virtio-net (DHCP + ping), compositor checksum |
+| Same, without devices | `KTEST_NO_DISK=1 sh scripts/ktest.sh`, `KTEST_NO_NET=1 sh scripts/ktest.sh` | the explicit "device missing" paths |
+| Kernel fault tests | `sh scripts/fault-tests.sh` | W^X violation, kernel stack overflow (thread and boot stack), heap exhaustion each end in the expected diagnostic |
+| Desktop in a window | `cargo krun` | virtio-gpu desktop with mouse and keyboard, dock, Terminal running `fsh` |
+| Build only | `cargo kbuild` | |
 
-Boot test: `sh scripts/ktest.sh` boots with `-append "ferrite.login-test=1"` and a feeder types a scripted session into the serial console
-(unknown user, wrong passwords, lockout, a real login, shell commands, line editing).
-Interactive: `ferrite.login=1` (QEMU `-append`, with a display) starts `login-demo --interactive` on the serial console: the first-boot installer creates
-`/etc/passwd`, `/etc/group` and `/etc/shadow`, authd serves logins and `login` starts `sh -i` as the user. The file service is in memory, so
-accounts are recreated at every boot.
+Heavy commands are best run one at a time; the boot test takes about a minute after the first build.
 
-**Development accounts (public, for development only; the salts are fixed because the OS has no entropy source yet):**
+### Trying the login and shell by hand
+`ferrite.login=1` (QEMU `-append`) starts the text login on the serial console; the first-boot installer creates `/etc/passwd`, `/etc/group`
+and `/etc/shadow`. The file service is still in memory, so accounts are recreated at every boot.
 
-| user | password | uid:gid | notes |
-|---|---|---|---|
-| root | `ferrite` | 0:0 | home `/root` |
-| alice | `wonderland` | 1000:100 | groups users, wheel |
-| bob | `builder` | 1001:100 | group users |
-| authd | none | 50:50 | service account, owns `/etc/shadow` (0600) |
+**Development accounts (public, development only; fixed salts because there is no entropy source yet):**
 
-They live in `libs/authd/src/defaults.rs`. Passwords are hashed with Argon2id (4 MiB, 2 passes: below OWASP's 19 MiB minimum because a user
-program's image has an 8 MiB window) and 3 failed attempts are free; the 4th locks the name for 3 s, then 6 s, 12 s and so on.
+| user | password | uid:gid |
+|---|---|---|
+| root | `ferrite` | 0:0 |
+| alice | `wonderland` | 1000:100 |
+| bob | `builder` | 1001:100 |
+| authd | none | 50:50 (service account) |
+
+Passwords use Argon2id (4 MiB, 2 passes; below the 19 MiB recommendation because a user image window is 8 MiB). The 4th wrong attempt locks the
+name for 3 s, then 6 s, 12 s, ...
 
 ## Status
-M0 foundations, M1 boot, M2 memory (higher-half kernel in TTBR1 with W^X and no identity map, frame allocator, heap), M3 traps/GICv3/timer done; an EL0 shell (`userland/sh`, logic in `libs/ush`) runs scripts with built-in utilities over the file service (boot-tested); the Terminal runs `fsh`, a Rust shell with 180+ Linux-style commands (pipes, redirects, globs, `$(..)`, tab completion, history) over an in-memory filesystem (`libs/vfs`, `libs/fsh`, host-tested); visual desktop on virtio-gpu (ramfb fallback) + virtio-input; virtio-net with a host-tested `no_std` network stack (ARP, IPv4, ICMP, UDP, DHCP, DNS; no TCP yet) and an EL0 `ping` tool, boot-tested against QEMU user networking.
+
+Working and tested:
+- **Boot and memory:** higher-half kernel (TTBR1), W^X, no identity map, per-page audit at boot, frame allocator, heap, kernel stack guard pages.
+- **Processes:** EL0 programs from ELF, preemptive round-robin scheduler, kill, wait, timeouts, supervisor (`init`) with readiness and restart backoff.
+- **IPC and capabilities:** endpoints, badges, rights that only shrink, shared memory, bounded tables, leak checks at the end of the boot test.
+- **File service:** `vfsd` with sessions per badge, bounded handle tables, access modes, shared-buffer transfers, permissions checked per path component.
+- **Users:** `authd` (Argon2id verified against RFC 9106 vectors), lockout, `login`, `sh`, uid/gid permission checks.
+- **Storage:** `ffs` (checksummed, journaled, fsck-checked; crash-tested at every write) and a virtio-blk driver, as libraries; not yet mounted by `vfsd`.
+- **Network:** virtio-net, ARP, IPv4, ICMP, UDP, DHCP, DNS (host-tested, boot-tested against QEMU user networking). No TCP or sockets yet.
+- **GUI:** the compositor and widget toolkit exist as host-tested libraries and render a checksummed scene headlessly; the on-screen desktop still runs
+  the older in-kernel Terminal. They are not connected yet.
+
+Not done (see the roadmap for the plan): persistent root filesystem, TCP/sockets/TLS, SMP, graphical session on the new compositor and apps, memory
+quotas, KASLR/PAC/BTI, CI matrix with fuzzing and Miri. Known weak spot: the kernel scheduler is a single-CPU round-robin without priorities.
+
+## Layout
+`kernel/` kernel; `libs/` host-testable `no_std` crates (vfs, ffs, fsproto, fsserver, authd, perm, net, wm, widget, gfx, kvm, elf, fdt, ...);
+`userland/` separate workspace of EL0 programs (vfsd, sh, login, installer, authd, ping, ...); `scripts/` boot and fault tests; `docs/` roadmap,
+architecture, dependency policy; `fuzz/` cargo-fuzz targets.
+
+## Contributing and quality rules
+No unexplained fallbacks: errors are explicit and parsers strict. Every `unsafe` block has a `SAFETY` comment. Logic that can be tested on the
+host lives in `forbid(unsafe_code)` crates with edge-case tests. Dependencies are vetted by `cargo-deny` and `cargo-vet` (`docs/DEPENDENCIES.md`).
+
+## License
+BSD 3-Clause, see [LICENSE](LICENSE).

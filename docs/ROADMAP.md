@@ -21,6 +21,30 @@ Each milestone is a GitHub milestone; each task is an issue with acceptance crit
 | M12 | Networking | virtio-net, own `no_std` stack (no smoltcp), DHCP/DNS, ping tool (sockets, TCP and curl-like tool: not done, see M12 table) |
 | M13 | Hardening & release | ASLR, PAC/BTI, fuzzing, Miri, SMP, v0.1 image |
 
+### Phase 2: from tested parts to a fully functional system (M14-M22)
+
+Phase 1 produced verified building blocks; phase 2 connects them into a system a person can use, and keeps the strict engineering rules (explicit errors, tested edge cases, no silent test skips).
+
+| # | Milestone | Done when | Quality bar |
+|---|---|---|---|
+| M14 | Persistent system | `vfsd` serves `ffs` over virtio-blk; files survive reboot; power-cut test at VM level; `/etc` persisted, installer runs once | per-block checksums on **file data** too; fsck in CI |
+| M15 | SMP scheduler | PSCI bring-up, per-CPU run queues, IPIs, stealing, priority classes with inheritance for IPC servers; tests run at 1 and 4 CPUs | priority classes and inheritance; SMP in the default CI run, not manual |
+| M16 | Real desktop | compositor owns virtio-gpu/input; window protocol over IPC with shared-memory surfaces; terminal (EL0 `sh` on a pty), files, editor, settings, monitor, calculator; graphical login | popup/subsurface window types, clipboard with drag and drop, keyboard layout set beyond two, UTF-8 beyond Latin via a fallback font chain |
+| M17 | Sockets and TCP | TCP (NewReno, window scaling, reassembly, RFC 5961, randomised ISN), UDP sockets API, `curl`/`nc`/`host` tools, loopback | IPv6 and SACK are in scope |
+| M18 | Crypto and secure transport | AES-GCM, ChaCha20-Poly1305, X25519, Ed25519, SHA-2, HKDF, constant-time, Wycheproof/CAVP vectors; TLS 1.3 client and server; entropy from virtio-rng with CSPRNG | TLS server and 1.2 fallback decision documented; **no** hand-rolled ECDSA/RSA verification without differential tests against an independent implementation |
+| M19 | Remote access | SSH server (strict KEX, ed25519, key auth), SFTP; audited against a stock OpenSSH client in CI | passwords and SFTP |
+| M20 | Resource control and isolation | per-process memory quota and OOM policy; kernel heap exhaustion returns errors instead of aborting; **no ambient authority**: file access through directory capabilities, service names require a registration capability; futexes across processes | no quota-free processes, no ambient filesystem or service-name authority |
+| M21 | Hardening | KASLR, user ASLR, PAC/BTI, stack protector, Miri on host crates, cargo-fuzz targets run in CI for every parser, sanitiser builds | mitigations are measured, not assumed |
+| M22 | Release and CI | GitHub Actions matrix (HVF/TCG x debug/release x 1/4 CPUs x direct/UEFI), PASS-marker test protocol, **no silent test skips** (a missing host tool fails the job), reproducible image, signed release, docs for every service | every merge is gated by the full matrix |
+
+Design rules for phase 2:
+- user-memory access through unprivileged load/store (LDTR/STTR) with PAN and fault fix-up ranges; generation-tagged handles with rights that cannot grow; atomic handle transfer; IPC memory charged per process with a collector for handle cycles;
+- libraries are pure (time, entropy and I/O passed in), so the kernel links exactly the code the host tests run;
+- the guest prints machine-readable PASS/FAIL markers and powers off through PSCI so the exit code is the test result; hermetic loopback servers for network and TLS tests; headless pixel/checksum end-to-end tests;
+- document invariants and lock order in the code and a limits module in the ABI.
+
+Pitfalls to avoid: ambient filesystem/service authority; no memory quota or OOM policy; kernel paths that abort on allocation failure; no exploit mitigations; tests that silently skip when a host tool is missing; a single-user system without permissions.
+
 Stretch: x86_64 port, USB, audio, package manager, WASM app sandbox, Raspberry Pi boot.
 
 ## How to use the references
