@@ -1,0 +1,572 @@
+//! The user database: /etc/passwd, /etc/group and /etc/shadow, parsed strictly.
+//!
+//! passwd: `name:x:uid:gid:comment:home:shell` (7 fields)
+//! group:  `name:x:gid:member,member` (4 fields)
+//! shadow: `name:hash` (2 fields; hash is a PHC argon2id string, or `!` for an account with no
+//!         password login)
+//!
+//! Strictness: every line ends in \n; no blank lines, comments, CR, control characters or extra
+//! fields; names are `[a-z_][a-z0-9_-]{0,31}`; ids are canonical decimal u32 (not 4294967295);
+//! names and ids are unique; every passwd gid, group member and shadow name must exist, and every
+//! user must have exactly one shadow line. Nothing is repaired or skipped: the first problem is an
+//! error naming the file and line.
+
+use crate::phc::{PasswordHash, PhcError};
+use alloc::{
+    string::{String, ToString},
+    vec::Vec,
+};
+use perm::{Cred, CredError};
+
+pub const MAX_NAME_LEN: usize = 32;
+pub const MAX_TEXT_LEN: usize = 255;
+pub const NO_PASSWORD: &str = "!";
+const INVALID_ID: u32 = u32::MAX;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DbFile {
+    Passwd,
+    Group,
+    Shadow,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Reason {
+    MissingNewline,
+    FieldCount,
+    BadName,
+    BadId,
+    /// the password field of passwd/group must be the literal x
+    BadPlaceholder,
+    BadText,
+    BadPath,
+    DuplicateName,
+    DuplicateId,
+    UnknownGroup,
+    UnknownUser,
+    DuplicateMember,
+    BadHash(PhcError),
+    MissingShadow,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ParseError {
+    pub file: DbFile,
+    /// 1-based; 0 when the problem is about the file as a whole (a user without a shadow line)
+    pub line: usize,
+    pub reason: Reason,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct User {
+    pub name: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub comment: String,
+    pub home: String,
+    pub shell: String,
+    /// None: no password login (shadow field `!`)
+    pub hash: Option<PasswordHash>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Group {
+    pub name: String,
+    pub gid: u32,
+    pub members: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct UserDb {
+    users: Vec<User>,
+    groups: Vec<Group>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NoSuchUser;
+
+pub fn valid_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= MAX_NAME_LEN
+        && (b[0].is_ascii_lowercase() || b[0] == b'_')
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
+}
+
+fn id(s: &str) -> Option<u32> {
+    if s.is_empty() || (s.len() > 1 && s.starts_with('0')) || !s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    s.parse().ok().filter(|v| *v != INVALID_ID)
+}
+
+fn text_ok(s: &str) -> bool {
+    s.len() <= MAX_TEXT_LEN && !s.chars().any(|c| c.is_control())
+}
+
+fn path_ok(s: &str) -> bool {
+    s.starts_with('/') && text_ok(s)
+}
+
+/// Splits into lines, requiring each to end in \n (so a truncated file is detected, not accepted).
+fn lines(text: &str, file: DbFile) -> Result<Vec<(usize, &str)>, ParseError> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    let mut n = 0;
+    while !rest.is_empty() {
+        n += 1;
+        let Some(i) = rest.find('\n') else {
+            return Err(ParseError {
+                file,
+                line: n,
+                reason: Reason::MissingNewline,
+            });
+        };
+        out.push((n, &rest[..i]));
+        rest = &rest[i + 1..];
+    }
+    Ok(out)
+}
+
+impl UserDb {
+    pub fn parse(passwd: &str, group: &str, shadow: &str) -> Result<UserDb, ParseError> {
+        let err = |file, line, reason| ParseError { file, line, reason };
+        // groups first (members are checked against users afterwards)
+        let mut groups: Vec<Group> = Vec::new();
+        let mut member_lines: Vec<usize> = Vec::new();
+        for (n, l) in lines(group, DbFile::Group)? {
+            let f: Vec<&str> = l.split(':').collect();
+            let [name, x, gid, members] = f[..] else {
+                return Err(err(DbFile::Group, n, Reason::FieldCount));
+            };
+            if !valid_name(name) {
+                return Err(err(DbFile::Group, n, Reason::BadName));
+            }
+            if x != "x" {
+                return Err(err(DbFile::Group, n, Reason::BadPlaceholder));
+            }
+            let gid = id(gid).ok_or(err(DbFile::Group, n, Reason::BadId))?;
+            if groups.iter().any(|g| g.name == name) {
+                return Err(err(DbFile::Group, n, Reason::DuplicateName));
+            }
+            if groups.iter().any(|g| g.gid == gid) {
+                return Err(err(DbFile::Group, n, Reason::DuplicateId));
+            }
+            let mut list: Vec<String> = Vec::new();
+            if !members.is_empty() {
+                for m in members.split(',') {
+                    if !valid_name(m) {
+                        return Err(err(DbFile::Group, n, Reason::BadName));
+                    }
+                    if list.iter().any(|x| x == m) {
+                        return Err(err(DbFile::Group, n, Reason::DuplicateMember));
+                    }
+                    list.push(m.to_string());
+                }
+            }
+            groups.push(Group {
+                name: name.to_string(),
+                gid,
+                members: list,
+            });
+            member_lines.push(n);
+        }
+
+        let mut users: Vec<User> = Vec::new();
+        for (n, l) in lines(passwd, DbFile::Passwd)? {
+            let f: Vec<&str> = l.split(':').collect();
+            let [name, x, uid, gid, comment, home, shell] = f[..] else {
+                return Err(err(DbFile::Passwd, n, Reason::FieldCount));
+            };
+            if !valid_name(name) {
+                return Err(err(DbFile::Passwd, n, Reason::BadName));
+            }
+            if x != "x" {
+                return Err(err(DbFile::Passwd, n, Reason::BadPlaceholder));
+            }
+            let uid = id(uid).ok_or(err(DbFile::Passwd, n, Reason::BadId))?;
+            let gid = id(gid).ok_or(err(DbFile::Passwd, n, Reason::BadId))?;
+            if !text_ok(comment) {
+                return Err(err(DbFile::Passwd, n, Reason::BadText));
+            }
+            if !path_ok(home) || !path_ok(shell) {
+                return Err(err(DbFile::Passwd, n, Reason::BadPath));
+            }
+            if users.iter().any(|u| u.name == name) {
+                return Err(err(DbFile::Passwd, n, Reason::DuplicateName));
+            }
+            if users.iter().any(|u| u.uid == uid) {
+                return Err(err(DbFile::Passwd, n, Reason::DuplicateId));
+            }
+            if !groups.iter().any(|g| g.gid == gid) {
+                return Err(err(DbFile::Passwd, n, Reason::UnknownGroup));
+            }
+            users.push(User {
+                name: name.to_string(),
+                uid,
+                gid,
+                comment: comment.to_string(),
+                home: home.to_string(),
+                shell: shell.to_string(),
+                hash: None,
+            });
+        }
+        for (g, n) in groups.iter().zip(&member_lines) {
+            if g.members
+                .iter()
+                .any(|m| !users.iter().any(|u| &u.name == m))
+            {
+                return Err(err(DbFile::Group, *n, Reason::UnknownUser));
+            }
+        }
+
+        let mut seen = alloc::vec![false; users.len()];
+        for (n, l) in lines(shadow, DbFile::Shadow)? {
+            let f: Vec<&str> = l.split(':').collect();
+            let [name, hash] = f[..] else {
+                return Err(err(DbFile::Shadow, n, Reason::FieldCount));
+            };
+            if !valid_name(name) {
+                return Err(err(DbFile::Shadow, n, Reason::BadName));
+            }
+            let i = users.iter().position(|u| u.name == name).ok_or(err(
+                DbFile::Shadow,
+                n,
+                Reason::UnknownUser,
+            ))?;
+            if seen[i] {
+                return Err(err(DbFile::Shadow, n, Reason::DuplicateName));
+            }
+            seen[i] = true;
+            users[i].hash = if hash == NO_PASSWORD {
+                None
+            } else {
+                Some(
+                    PasswordHash::parse(hash)
+                        .map_err(|e| err(DbFile::Shadow, n, Reason::BadHash(e)))?,
+                )
+            };
+        }
+        if seen.iter().any(|s| !s) {
+            return Err(err(DbFile::Shadow, 0, Reason::MissingShadow));
+        }
+        Ok(UserDb { users, groups })
+    }
+
+    pub fn to_passwd(&self) -> String {
+        let mut s = String::new();
+        for u in &self.users {
+            s += &alloc::format!(
+                "{}:x:{}:{}:{}:{}:{}\n",
+                u.name,
+                u.uid,
+                u.gid,
+                u.comment,
+                u.home,
+                u.shell
+            );
+        }
+        s
+    }
+
+    pub fn to_group(&self) -> String {
+        let mut s = String::new();
+        for g in &self.groups {
+            s += &alloc::format!("{}:x:{}:{}\n", g.name, g.gid, g.members.join(","));
+        }
+        s
+    }
+
+    pub fn to_shadow(&self) -> String {
+        let mut s = String::new();
+        for u in &self.users {
+            let h = u
+                .hash
+                .as_ref()
+                .map_or(NO_PASSWORD.to_string(), |h| h.encode());
+            s += &alloc::format!("{}:{}\n", u.name, h);
+        }
+        s
+    }
+
+    pub fn users(&self) -> &[User] {
+        &self.users
+    }
+    pub fn groups(&self) -> &[Group] {
+        &self.groups
+    }
+    pub fn user(&self, name: &str) -> Option<&User> {
+        self.users.iter().find(|u| u.name == name)
+    }
+    pub fn user_by_uid(&self, uid: u32) -> Option<&User> {
+        self.users.iter().find(|u| u.uid == uid)
+    }
+    pub fn group(&self, name: &str) -> Option<&Group> {
+        self.groups.iter().find(|g| g.name == name)
+    }
+    pub fn group_by_gid(&self, gid: u32) -> Option<&Group> {
+        self.groups.iter().find(|g| g.gid == gid)
+    }
+
+    /// Replaces a user's password hash (None locks password login).
+    pub fn set_hash(&mut self, name: &str, hash: Option<PasswordHash>) -> Result<(), NoSuchUser> {
+        let u = self
+            .users
+            .iter_mut()
+            .find(|u| u.name == name)
+            .ok_or(NoSuchUser)?;
+        u.hash = hash;
+        Ok(())
+    }
+
+    /// The credentials a login as this user carries: primary gid plus every group listing the user
+    /// as a member. More than perm::MAX_GROUPS is an error rather than a truncated identity.
+    pub fn credentials(&self, name: &str) -> Option<Result<Cred, CredError>> {
+        let u = self.user(name)?;
+        let sup: Vec<u32> = self
+            .groups
+            .iter()
+            .filter(|g| g.gid != u.gid && g.members.iter().any(|m| m == name))
+            .map(|g| g.gid)
+            .collect();
+        Some(Cred::new(u.uid, u.gid, &sup))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::argon2::{Params, ZERO_BLOCK};
+
+    const PW: &str = "root:x:0:0:Super User:/root:/bin/sh\nalice:x:1000:100:Alice A:/home/alice:/bin/sh\nbob:x:1001:100::/home/bob:/bin/sh\n";
+    const GR: &str = "root:x:0:\nusers:x:100:alice,bob\nwheel:x:10:alice\n";
+
+    fn hash(pw: &[u8]) -> String {
+        let p = Params {
+            m_kib: 16,
+            t: 1,
+            p: 1,
+        };
+        let mut mem = alloc::vec![ZERO_BLOCK; p.blocks()];
+        PasswordHash::create(p, pw, &[5; 16], &mut mem)
+            .unwrap()
+            .encode()
+    }
+    fn shadow() -> String {
+        alloc::format!("root:!\nalice:{}\nbob:{}\n", hash(b"a"), hash(b"b"))
+    }
+    fn parse(p: &str, g: &str, s: &str) -> Result<UserDb, ParseError> {
+        UserDb::parse(p, g, s)
+    }
+    fn reason(p: &str, g: &str, s: &str) -> (DbFile, usize, Reason) {
+        let e = parse(p, g, s).unwrap_err();
+        (e.file, e.line, e.reason)
+    }
+
+    #[test]
+    fn parses_and_roundtrips() {
+        let s = shadow();
+        let db = parse(PW, GR, &s).unwrap();
+        assert_eq!(db.users().len(), 3);
+        assert_eq!(db.user("alice").unwrap().uid, 1000);
+        assert_eq!(db.user_by_uid(1001).unwrap().name, "bob");
+        assert_eq!(db.group_by_gid(10).unwrap().members, ["alice"]);
+        assert!(db.user("root").unwrap().hash.is_none());
+        assert_eq!(db.user("bob").unwrap().comment, "");
+        assert_eq!(db.to_passwd(), PW);
+        assert_eq!(db.to_group(), GR);
+        assert_eq!(db.to_shadow(), s);
+    }
+
+    #[test]
+    fn empty_database_is_valid() {
+        assert_eq!(parse("", "", "").unwrap(), UserDb::default());
+    }
+
+    #[test]
+    fn credentials_collect_supplementary_groups() {
+        let db = parse(PW, GR, &shadow()).unwrap();
+        let a = db.credentials("alice").unwrap().unwrap();
+        assert_eq!((a.uid(), a.gid()), (1000, 100));
+        assert_eq!(a.supplementary(), [10]); // primary group 100 not repeated
+        let b = db.credentials("bob").unwrap().unwrap();
+        assert!(b.supplementary().is_empty());
+        let r = db.credentials("root").unwrap().unwrap();
+        assert!(r.is_root());
+        assert!(db.credentials("nobody").is_none());
+    }
+
+    #[test]
+    fn too_many_groups_is_an_error() {
+        let mut g = String::from("users:x:100:u\n");
+        for i in 0..=perm::MAX_GROUPS {
+            g += &alloc::format!("g{i}:x:{}:u\n", 200 + i);
+        }
+        let db = parse("u:x:1:100::/h:/s\n", &g, "u:!\n").unwrap();
+        assert_eq!(db.credentials("u").unwrap(), Err(CredError::TooManyGroups));
+    }
+
+    #[test]
+    fn passwd_rejections() {
+        let bad = |line: &str| reason(&alloc::format!("{line}\n"), GR, "root:!\n");
+        let cases: &[(&str, Reason)] = &[
+            ("root:x:0:0:c:/root", Reason::FieldCount),
+            ("root:x:0:0:c:/root:/bin/sh:extra", Reason::FieldCount),
+            ("Root:x:0:0:c:/root:/bin/sh", Reason::BadName),
+            (":x:0:0:c:/root:/bin/sh", Reason::BadName),
+            ("1root:x:0:0:c:/root:/bin/sh", Reason::BadName),
+            ("ro ot:x:0:0:c:/root:/bin/sh", Reason::BadName),
+            (
+                "a123456789012345678901234567890123:x:0:0:c:/r:/s",
+                Reason::BadName,
+            ),
+            ("root:*:0:0:c:/root:/bin/sh", Reason::BadPlaceholder),
+            ("root::0:0:c:/root:/bin/sh", Reason::BadPlaceholder),
+            ("root:x:00:0:c:/root:/bin/sh", Reason::BadId),
+            ("root:x:+0:0:c:/root:/bin/sh", Reason::BadId),
+            ("root:x:-1:0:c:/root:/bin/sh", Reason::BadId),
+            ("root:x::0:c:/root:/bin/sh", Reason::BadId),
+            ("root:x:0x0:0:c:/root:/bin/sh", Reason::BadId),
+            ("root:x:4294967295:0:c:/root:/bin/sh", Reason::BadId),
+            ("root:x:4294967296:0:c:/root:/bin/sh", Reason::BadId),
+            ("root:x:0:0:c\tc:/root:/bin/sh", Reason::BadText),
+            ("root:x:0:0:c\r:/root:/bin/sh", Reason::BadText),
+            ("root:x:0:0:c:root:/bin/sh", Reason::BadPath),
+            ("root:x:0:0:c::/bin/sh", Reason::BadPath),
+            ("root:x:0:0:c:/root:sh", Reason::BadPath),
+            ("root:x:0:0:c:/root:", Reason::BadPath),
+            ("root:x:0:77:c:/root:/bin/sh", Reason::UnknownGroup),
+        ];
+        for (line, want) in cases {
+            assert_eq!(bad(line), (DbFile::Passwd, 1, *want), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn passwd_duplicates_and_framing() {
+        let g = "root:x:0:\n";
+        let dup_name = "root:x:0:0::/r:/s\nroot:x:1:0::/r:/s\n";
+        let dup_uid = "root:x:0:0::/r:/s\nother:x:0:0::/r:/s\n";
+        assert_eq!(
+            reason(dup_name, g, "root:!\n"),
+            (DbFile::Passwd, 2, Reason::DuplicateName)
+        );
+        assert_eq!(
+            reason(dup_uid, g, "root:!\nother:!\n"),
+            (DbFile::Passwd, 2, Reason::DuplicateId)
+        );
+        // no trailing newline: possibly truncated, so rejected
+        assert_eq!(
+            reason("root:x:0:0::/r:/s", g, "root:!\n"),
+            (DbFile::Passwd, 1, Reason::MissingNewline)
+        );
+        // a blank line is not skipped
+        assert_eq!(
+            reason("root:x:0:0::/r:/s\n\n", g, "root:!\n"),
+            (DbFile::Passwd, 2, Reason::FieldCount)
+        );
+        // comments are not a thing
+        assert_eq!(
+            reason("# hi\nroot:x:0:0::/r:/s\n", g, "root:!\n"),
+            (DbFile::Passwd, 1, Reason::FieldCount)
+        );
+        assert_eq!(
+            reason("root:x:0:0::/r:/s\r\n", g, "root:!\n"),
+            (DbFile::Passwd, 1, Reason::BadPath)
+        );
+    }
+
+    #[test]
+    fn group_rejections() {
+        let p = "root:x:0:0::/r:/s\n";
+        let sh = "root:!\n";
+        let cases: &[(&str, Reason)] = &[
+            ("root:x:0\n", Reason::FieldCount),
+            ("root:x:0::\n", Reason::FieldCount),
+            ("root:*:0:\n", Reason::BadPlaceholder),
+            ("Root:x:0:\n", Reason::BadName),
+            ("root:x:0x:\n", Reason::BadId),
+            ("root:x:0:root,\n", Reason::BadName),
+            ("root:x:0:,root\n", Reason::BadName),
+            ("root:x:0:root,root\n", Reason::DuplicateMember),
+            ("root:x:0:ghost\n", Reason::UnknownUser),
+            ("root:x:0:\nroot:x:1:\n", Reason::DuplicateName),
+            ("root:x:0:\nother:x:0:\n", Reason::DuplicateId),
+        ];
+        for (g, want) in cases {
+            let e = parse(p, g, sh).unwrap_err();
+            assert_eq!((e.file, e.reason), (DbFile::Group, *want), "{g:?}");
+        }
+        assert_eq!(
+            parse(p, "root:x:0:", sh).unwrap_err().reason,
+            Reason::MissingNewline
+        );
+    }
+
+    #[test]
+    fn shadow_rejections() {
+        let p = "root:x:0:0::/r:/s\nbob:x:1:0::/r:/s\n";
+        let g = "root:x:0:\n";
+        let h = hash(b"x");
+        let cases: Vec<(String, Reason)> = alloc::vec![
+            ("root:!\n".into(), Reason::MissingShadow),
+            ("root:!\nbob:!\nroot:!\n".into(), Reason::DuplicateName),
+            ("root:!\nbob:!\nghost:!\n".into(), Reason::UnknownUser),
+            ("root:!\nbob\n".into(), Reason::FieldCount),
+            ("root:!\nbob:!:0\n".into(), Reason::FieldCount),
+            ("root:!\nbob:\n".into(), Reason::BadHash(PhcError::Syntax)), // empty hash is not "no password"
+            ("root:!\nbob:*\n".into(), Reason::BadHash(PhcError::Syntax)),
+            ("root:!\nbob:!!\n".into(), Reason::BadHash(PhcError::Syntax)),
+            (
+                "root:!\nbob:plaintext\n".into(),
+                Reason::BadHash(PhcError::Syntax)
+            ),
+            (
+                alloc::format!("root:!\nbob:{}\n", h.replace("argon2id", "md5")),
+                Reason::BadHash(PhcError::Algorithm)
+            ),
+            ("root:!\nBob:!\n".into(), Reason::BadName),
+        ];
+        for (s, want) in cases {
+            assert_eq!(parse(p, g, &s).unwrap_err().reason, want, "{s:?}");
+        }
+        assert_eq!(
+            parse(p, g, "root:!\nbob:!").unwrap_err().reason,
+            Reason::MissingNewline
+        );
+        let e = parse(p, g, "root:!\n").unwrap_err();
+        assert_eq!((e.file, e.line), (DbFile::Shadow, 0));
+    }
+
+    #[test]
+    fn name_rules() {
+        for ok in ["a", "_", "a-b", "a_b9", "abcdefghijklmnopqrstuvwxyz012345"] {
+            assert!(valid_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "-a",
+            "9a",
+            "A",
+            "a b",
+            "a:b",
+            "a/b",
+            "é",
+            "abcdefghijklmnopqrstuvwxyz0123456",
+            "a\n",
+        ] {
+            assert!(!valid_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn set_hash_updates_and_locks() {
+        let mut db = parse(PW, GR, &shadow()).unwrap();
+        assert_eq!(db.set_hash("ghost", None), Err(NoSuchUser));
+        db.set_hash("alice", None).unwrap();
+        assert!(db.to_shadow().contains("alice:!\n"));
+        assert!(parse(PW, GR, &db.to_shadow()).is_ok());
+    }
+}

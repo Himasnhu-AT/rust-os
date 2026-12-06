@@ -20,6 +20,11 @@ const SLOT_STRIDE: u64 = 0x1_0000;
 /// How long to wait for a client to take a reply before treating it as dead.
 const REPLY_TIMEOUT_MS: u64 = 200;
 
+/// Credentials every client acts with. No login service binds badges to authenticated users yet, so
+/// every client is root, exactly as before permissions existed. Giving a session another identity
+/// is one argument to open_session; what is missing is the authenticated source of that identity.
+const CLIENT_CRED: perm::Cred = perm::Cred::ROOT;
+
 #[global_allocator]
 static ALLOC: LockedHeap = LockedHeap::empty();
 
@@ -83,7 +88,7 @@ pub extern "C" fn _start() -> ! {
             exit(1);
         }
         let msg = &buf[..n as usize];
-        let Ok(slot) = server.open_session(badge) else {
+        let Ok(slot) = server.open_session(badge, CLIENT_CRED) else {
             // unbadged or too many clients: no session, so no way to answer; drop what came with it
             if cap >= 0 {
                 cap_close(cap as u64);

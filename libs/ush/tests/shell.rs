@@ -20,7 +20,7 @@ struct TestSys {
 impl TestSys {
     fn new() -> TestSys {
         let mut server = Server::new(1 << 20);
-        let slot = server.open_session(1).unwrap();
+        let slot = server.open_session(1, perm::Cred::ROOT).unwrap();
         TestSys {
             server,
             buf: vec![0; BUF_SIZE],

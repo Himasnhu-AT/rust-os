@@ -22,6 +22,8 @@ pub const OK: i32 = 0;
 pub const END: i32 = 1;
 pub const EPERM: i32 = -1;
 pub const ENOENT: i32 = -2;
+/// Permission denied: the session's credentials lack the needed read/write/search bits.
+pub const EACCES: i32 = -13;
 pub const EBADF: i32 = -9;
 pub const EEXIST: i32 = -17;
 pub const ENOTDIR: i32 = -20;

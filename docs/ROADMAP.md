@@ -146,10 +146,10 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 ### M8 Users & login — LFS userland conventions, OSTEP ch. 53 (security intro) as background
 | Edge case | Status |
 |---|---|
-| `/etc/passwd` and `/etc/shadow` format and permissions (shadow readable only by authd) | P |
-| Password hashing is Argon2id with per-user salt; comparison is constant-time | P |
-| Failed-login rate limiting; no user-enumeration timing difference | P |
-| Permission checks on every file operation (owner/group/other, execute on directories) | P |
+| `/etc/passwd`, `/etc/group` and `/etc/shadow` format and permissions (shadow readable only by authd) | partial: strict parser/serializer T (`libs/authd`: field counts, canonical ids, name rules, duplicates, dangling references, missing newline, `!` vs empty hash); shadow mode 0600 owned by authd unreadable to other users and to the owner's group T in `libs/fsserver/tests/perms.rs` on a hand-seeded fs; no boot-time creation of the files and no authd service yet P |
+| Password hashing is Argon2id with per-user salt; comparison is constant-time | T on the host (`libs/authd`: own Argon2id and BLAKE2b, matches the RFC 9106 test vector and reference-crate output for 1-4 lanes and 8 KiB to 19 MiB; PHC string parsing strict; comparison without early exit). The salt is an argument: an entropy source for new salts does not exist in the OS yet P; the 19 MiB default cost is not yet measured on the guest P |
+| Failed-login rate limiting; no user-enumeration timing difference | T for the backoff state machine and bounded table (`libs/authd`: free attempts, doubling to a cap, clock stepping back, overflow, flooding with made-up names reports Busy). Unknown name, wrong password and no-password account give the same error and run one hash (same cost only while stored hashes use the parameters the authenticator is configured with as its stand-in; tested for equal answers, wall-clock timing is not measured) |
+| Permission checks on every file operation (owner/group/other, execute on directories) | T on the host (`libs/perm`, `libs/vfs/tests/perms.rs`, `libs/fsserver/tests/perms.rs`: all 512 modes x 3 classes x 8 requests, owner class final, supplementary groups, root rules, search on every path component incl. `.`/`..`/symlinks, w+x to create/remove/rename, checked at open). vfsd serves every client as root until a login service binds badges to users, and chmod/chown are not on the wire protocol yet P; the in-kernel shell and ffs do not check P |
 | setuid-style privilege change is not provided; services get capabilities instead | n/a (design decision) |
 
 ### M9-M11 Graphics, GUI, apps
