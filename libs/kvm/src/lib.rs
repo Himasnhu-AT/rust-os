@@ -119,7 +119,7 @@ pub const fn leaf(level: u8, pa: u64, perm: Perm) -> Result<u64, DescError> {
     if pa >= SPACE {
         return Err(DescError::OutOfRange(pa));
     }
-    if pa % span != 0 {
+    if !pa.is_multiple_of(span) {
         return Err(DescError::Misaligned { pa, align: span });
     }
     let (attr, access) = match perm {
@@ -140,7 +140,7 @@ pub const fn table(pa: u64) -> Result<u64, DescError> {
     if pa >= SPACE {
         return Err(DescError::OutOfRange(pa));
     }
-    if pa % PAGE != 0 {
+    if !pa.is_multiple_of(PAGE) {
         return Err(DescError::Misaligned { pa, align: PAGE });
     }
     Ok(pa | VALID | NOT_BLOCK)
@@ -284,20 +284,20 @@ impl Layout {
     pub const fn validate(&self) -> Result<(), LayoutError> {
         let ram_end = self.ram_base + self.ram_size;
         if self.ram_size == 0
-            || self.ram_base % L2_SPAN != 0
-            || self.ram_size % L2_SPAN != 0
-            || self.ram_base % L1_SPAN != 0
+            || !self.ram_base.is_multiple_of(L2_SPAN)
+            || !self.ram_size.is_multiple_of(L2_SPAN)
+            || !self.ram_base.is_multiple_of(L1_SPAN)
             || ram_end > SPACE
         {
             return Err(LayoutError::BadRam);
         }
         let (ts, te) = self.text;
         let (rs, re) = self.rodata;
-        if ts % PAGE != 0
-            || te % PAGE != 0
-            || rs % PAGE != 0
-            || re % PAGE != 0
-            || self.kernel_end % PAGE != 0
+        if !ts.is_multiple_of(PAGE)
+            || !te.is_multiple_of(PAGE)
+            || !rs.is_multiple_of(PAGE)
+            || !re.is_multiple_of(PAGE)
+            || !self.kernel_end.is_multiple_of(PAGE)
             || ts >= te
             || te > rs
             || rs >= re
@@ -309,7 +309,7 @@ impl Layout {
         if self.kernel_end > self.ram_base + IMAGE_WINDOW {
             return Err(LayoutError::ImageTooLarge);
         }
-        if self.boot_guard % PAGE != 0
+        if !self.boot_guard.is_multiple_of(PAGE)
             || self.boot_guard < re
             || self.boot_guard + PAGE > self.kernel_end
         {
@@ -321,7 +321,7 @@ impl Layout {
             || a.ram_base != self.ram_base
             || a.ram_size != self.ram_size
             || a.l2_entries() * L2_SPAN > self.ram_size
-            || a.base() % L2_SPAN != 0
+            || !a.base().is_multiple_of(L2_SPAN)
             || a.base() < self.ram_base + IMAGE_WINDOW
         {
             return Err(LayoutError::BadArena);
