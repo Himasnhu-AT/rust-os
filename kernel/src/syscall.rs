@@ -27,6 +27,21 @@ pub const SYS_NET_INFO: u64 = 19;
 pub const SYS_NET_PING: u64 = 20;
 /// Returns the caller's sandbox identity: x0 = class (sandbox::Class number), x1 = uid | spawn depth << 32.
 pub const SYS_SANDBOX_INFO: u64 = 21;
+pub const SYS_SOCKET: u64 = 40;
+pub const SYS_CONNECT: u64 = 41;
+pub const SYS_BIND: u64 = 42;
+pub const SYS_LISTEN: u64 = 43;
+pub const SYS_ACCEPT: u64 = 44;
+pub const SYS_SOCK_SEND: u64 = 45;
+pub const SYS_SOCK_RECV: u64 = 46;
+pub const SYS_SHUTDOWN: u64 = 47;
+pub const SYS_RESOLVE: u64 = 48;
+pub const SYS_NET_DROP: u64 = 49;
+
+/// SYS_SPAWN: bit 32 of the rights argument withholds network access from the child.
+pub const SPAWN_NO_NET: u64 = 1 << 32;
+/// Most bytes one socket send or receive call moves.
+const SOCK_IO_MAX: u64 = 64 * 1024;
 
 pub const ENOSYS: u64 = (-38i64) as u64;
 pub const EFAULT: u64 = (-14i64) as u64;
@@ -80,6 +95,16 @@ fn deadline_arg(ms: u64) -> Result<Option<u64>, u64> {
 }
 const NONE: u64 = u64::MAX;
 
+/// Like [deadline_arg], but 0 means "only look": the deadline has already passed, so a socket call
+/// tries once and reports ETIMEDOUT instead of waiting for the next scheduler tick.
+fn net_deadline(ms: u64) -> Result<Option<u64>, u64> {
+    if ms == 0 {
+        Ok(Some(0))
+    } else {
+        deadline_arg(ms)
+    }
+}
+
 /// Looks up a capability of the calling process.
 fn cap_of(h: u64) -> Option<Cap> {
     sched::with_current(|t| t.caps.get(h).cloned())
@@ -99,6 +124,37 @@ fn user_write(ptr: u64, data: &[u8]) -> bool {
             .as_ref()
             .is_some_and(|s| s.write(ptr as usize, data))
     })
+}
+
+/// May the calling process create sockets, resolve names and query the interface?
+fn net_allowed() -> bool {
+    sched::with_current(|t| t.net_ok)
+}
+
+/// The socket behind a handle, if the capability is a socket with the rights `need`.
+fn sock_cap(h: u64, need: u8) -> Result<alloc::sync::Arc<crate::netdev::SockHandle>, u64> {
+    match cap_of(h) {
+        Some(Cap {
+            obj: Obj::Socket(s),
+            rights,
+            ..
+        }) => {
+            if rights & need == need {
+                Ok(s)
+            } else {
+                Err(EPERM)
+            }
+        }
+        Some(_) | None => Err(EBADF),
+    }
+}
+
+fn socket_cap(s: alloc::sync::Arc<crate::netdev::SockHandle>) -> Cap {
+    Cap {
+        obj: Obj::Socket(s),
+        rights: ipc::R_SEND | ipc::R_RECV | ipc::R_GRANT | ipc::R_CONNECT,
+        badge: 0,
+    }
 }
 
 fn add_cap(c: Cap) -> u64 {
@@ -343,7 +399,16 @@ fn dispatch(f: &mut Frame) {
                     None => return f.x[0] = EBADF,
                 }
             };
-            match crate::proc::spawn_elf(name, image, boot, &args, sched::Origin::Process) {
+            // the child inherits network access unless the spawner withholds it
+            let child_net = net_allowed() && a3 & SPAWN_NO_NET == 0;
+            match crate::proc::spawn_elf(
+                name,
+                image,
+                boot,
+                &args,
+                sched::Origin::Process,
+                child_net,
+            ) {
                 Ok(id) => 500 + id as u64,
                 Err(crate::proc::SpawnError::Denied(d)) => {
                     let n = sched::with_current(|t| (t.id, t.ident));
@@ -429,6 +494,8 @@ fn dispatch(f: &mut Frame) {
             }
             procs.len() as u64
         }
+        SYS_NET_INFO if !net_allowed() => EPERM,
+        SYS_NET_PING if !net_allowed() => EPERM,
         SYS_NET_INFO => {
             // a0 = buffer, a1 = its size (at least net::INFO_LEN): ip, mask, gateway, dns, mac
             if a1 < crate::netdev::INFO_LEN as u64 {
@@ -455,6 +522,157 @@ fn dispatch(f: &mut Frame) {
             let id = sched::with_current(|t| t.ident);
             f.x[1] = id.uid as u64 | (id.depth as u64) << 32;
             id.class.as_u64()
+        }
+        SYS_NET_DROP => {
+            // gives up the right to create sockets, resolve names and query the interface, for this
+            // process and everything it spawns from now on; sockets it already holds keep working
+            sched::with_current(|t| t.net_ok = false);
+            0
+        }
+        SYS_SOCKET => {
+            if !net_allowed() {
+                return f.x[0] = EPERM;
+            }
+            // reserve the capability slot first: a socket that cannot be handed out is not created
+            if !sched::with_current(|t| t.caps.has_free()) {
+                return f.x[0] = ENOMEM;
+            }
+            match crate::netdev::sock_open() {
+                Ok(s) => add_cap(socket_cap(s)),
+                Err(e) => e as u64,
+            }
+        }
+        SYS_CONNECT | SYS_BIND => {
+            // a0 = socket, a1 = IPv4 address (big-endian u32), a2 = port, a3 = timeout (connect only)
+            let s = match sock_cap(a0, ipc::R_CONNECT) {
+                Ok(s) => s,
+                Err(e) => return f.x[0] = e,
+            };
+            let (Ok(ip), Ok(port)) = (u32::try_from(a1), u16::try_from(a2)) else {
+                return f.x[0] = EINVAL;
+            };
+            if f.x[8] == SYS_BIND {
+                return f.x[0] = match crate::netdev::sock_bind(&s, ip.to_be_bytes(), port) {
+                    Ok(()) => 0,
+                    Err(e) => e as u64,
+                };
+            }
+            let deadline = match net_deadline(a3) {
+                Ok(d) => d,
+                Err(e) => return f.x[0] = e,
+            };
+            match crate::netdev::sock_connect(&s, (ip.to_be_bytes(), port), deadline) {
+                Ok(()) => 0,
+                Err(e) => e as u64,
+            }
+        }
+        SYS_LISTEN => {
+            let s = match sock_cap(a0, ipc::R_CONNECT) {
+                Ok(s) => s,
+                Err(e) => return f.x[0] = e,
+            };
+            match crate::netdev::sock_listen(&s, a1 as usize) {
+                Ok(()) => 0,
+                Err(e) => e as u64,
+            }
+        }
+        SYS_ACCEPT => {
+            // a0 = listener, a1 = timeout; returns the new socket's handle, its peer address in x1
+            // (big-endian u32) and port in x2
+            let s = match sock_cap(a0, ipc::R_RECV) {
+                Ok(s) => s,
+                Err(e) => return f.x[0] = e,
+            };
+            if !sched::with_current(|t| t.caps.has_free()) {
+                return f.x[0] = ENOMEM;
+            }
+            let deadline = match net_deadline(a1) {
+                Ok(d) => d,
+                Err(e) => return f.x[0] = e,
+            };
+            match crate::netdev::sock_accept(&s, deadline) {
+                Ok((c, (ip, port))) => {
+                    f.x[1] = u64::from(u32::from_be_bytes(ip));
+                    f.x[2] = u64::from(port);
+                    add_cap(socket_cap(c))
+                }
+                Err(e) => e as u64,
+            }
+        }
+        SYS_SOCK_SEND => {
+            // a0 = socket, a1/a2 = data, a3 = timeout; returns how many bytes were taken (at least 1)
+            let s = match sock_cap(a0, ipc::R_SEND) {
+                Ok(s) => s,
+                Err(e) => return f.x[0] = e,
+            };
+            if a2 == 0 || a2 > SOCK_IO_MAX {
+                return f.x[0] = EINVAL;
+            }
+            let Some(data) = user_read(a1, a2) else {
+                return f.x[0] = EFAULT;
+            };
+            let deadline = match net_deadline(a3) {
+                Ok(d) => d,
+                Err(e) => return f.x[0] = e,
+            };
+            match crate::netdev::sock_send(&s, &data, deadline) {
+                Ok(n) => n as u64,
+                Err(e) => e as u64,
+            }
+        }
+        SYS_SOCK_RECV => {
+            // a0 = socket, a1/a2 = buffer, a3 = timeout; returns the byte count, 0 at end of stream
+            let s = match sock_cap(a0, ipc::R_RECV) {
+                Ok(s) => s,
+                Err(e) => return f.x[0] = e,
+            };
+            if a2 == 0 || a2 > SOCK_IO_MAX {
+                return f.x[0] = EINVAL;
+            }
+            // the buffer must be writable before anything is consumed from the stream
+            if !user_write(a1, &alloc::vec![0u8; a2 as usize]) {
+                return f.x[0] = EFAULT;
+            }
+            let deadline = match net_deadline(a3) {
+                Ok(d) => d,
+                Err(e) => return f.x[0] = e,
+            };
+            let mut buf = alloc::vec![0u8; a2 as usize];
+            match crate::netdev::sock_recv(&s, &mut buf, deadline) {
+                Ok(n) if user_write(a1, &buf[..n]) => n as u64,
+                Ok(_) => EFAULT, // unmapped while waiting (cannot happen yet)
+                Err(e) => e as u64,
+            }
+        }
+        SYS_SHUTDOWN => match sock_cap(a0, ipc::R_SEND) {
+            Ok(s) => match crate::netdev::sock_shutdown(&s) {
+                Ok(()) => 0,
+                Err(e) => e as u64,
+            },
+            Err(e) => e,
+        },
+        SYS_RESOLVE => {
+            // a0/a1 = host name, a2 = timeout; returns the IPv4 address as a big-endian u32
+            if !net_allowed() {
+                return f.x[0] = EPERM;
+            }
+            if a1 == 0 || a1 > 253 {
+                return f.x[0] = EINVAL;
+            }
+            let Some(raw) = user_read(a0, a1) else {
+                return f.x[0] = EFAULT;
+            };
+            let Ok(name) = core::str::from_utf8(&raw) else {
+                return f.x[0] = EINVAL;
+            };
+            let deadline = match net_deadline(a2) {
+                Ok(d) => d,
+                Err(e) => return f.x[0] = e,
+            };
+            match crate::netdev::sock_resolve(name, deadline) {
+                Ok(ip) => u64::from(u32::from_be_bytes(ip)),
+                Err(e) => e as u64,
+            }
         }
         _ => ENOSYS,
     };

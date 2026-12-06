@@ -27,12 +27,26 @@ pub const SYS_CONSOLE_READ: u64 = 18;
 pub const SYS_NET_INFO: u64 = 19;
 pub const SYS_NET_PING: u64 = 20;
 pub const SYS_SANDBOX_INFO: u64 = 21;
+pub const SYS_SOCKET: u64 = 40;
+pub const SYS_CONNECT: u64 = 41;
+pub const SYS_BIND: u64 = 42;
+pub const SYS_LISTEN: u64 = 43;
+pub const SYS_ACCEPT: u64 = 44;
+pub const SYS_SOCK_SEND: u64 = 45;
+pub const SYS_SOCK_RECV: u64 = 46;
+pub const SYS_SHUTDOWN: u64 = 47;
+pub const SYS_RESOLVE: u64 = 48;
+pub const SYS_NET_DROP: u64 = 49;
 
 pub const R_SEND: u64 = 1;
 pub const R_RECV: u64 = 2;
 pub const R_GRANT: u64 = 4;
 pub const R_MAP: u64 = 8;
 pub const R_WRITE: u64 = 16;
+/// Socket right: connect, bind and listen.
+pub const R_CONNECT: u64 = 32;
+/// Rights-mask bit of spawn: the child gets no network access (it cannot create sockets).
+pub const SPAWN_NO_NET: u64 = 1 << 32;
 pub const NO_CAP: u64 = u64::MAX;
 pub const SHM_BASE: u64 = 0x1_1000_0000;
 
@@ -196,6 +210,149 @@ pub fn net_info(buf: &mut [u8]) -> i64 {
 /// round-trip time in ms, or a negative errno (ETIMEDOUT, EHOSTUNREACH, ENETDOWN, EBUSY, ...).
 pub fn net_ping(ip: [u8; 4], timeout_ms: u64) -> i64 {
     syscall(SYS_NET_PING, u32::from_be_bytes(ip) as u64, timeout_ms, 0)
+}
+
+/// Error numbers of the socket calls (negative results). A module of its own: the file-system
+/// protocol has same-named constants of another type.
+pub mod errno {
+    pub const EPERM: i64 = -1;
+    pub const ENOENT: i64 = -2;
+    pub const EBADF: i64 = -9;
+    pub const EFAULT: i64 = -14;
+    pub const EINVAL: i64 = -22;
+    pub const ENOTSUP: i64 = -95;
+    pub const ECONNRESET: i64 = -104;
+    pub const ENOBUFS: i64 = -105;
+    pub const ECONNREFUSED: i64 = -111;
+}
+
+/// Creates a TCP socket; returns its capability handle (rights send, recv, grant, connect), or
+/// -EPERM when this process gave up network access, -ENOTSUP when the kernel has no entropy source
+/// (TCP is then off), -ENOBUFS when the socket table is full.
+pub fn net_socket() -> i64 {
+    syscall(SYS_SOCKET, 0, 0, 0)
+}
+
+/// Connects to ip:port, waiting at most timeout_ms (0 only looks, FOREVER waits without limit).
+pub fn sock_connect(h: u64, ip: [u8; 4], port: u16, timeout_ms: u64) -> i64 {
+    syscall5(
+        SYS_CONNECT,
+        [
+            h,
+            u64::from(u32::from_be_bytes(ip)),
+            u64::from(port),
+            timeout_ms,
+            0,
+        ],
+    )
+    .0
+}
+
+pub fn sock_bind(h: u64, ip: [u8; 4], port: u16) -> i64 {
+    syscall(
+        SYS_BIND,
+        h,
+        u64::from(u32::from_be_bytes(ip)),
+        u64::from(port),
+    )
+}
+
+pub fn sock_listen(h: u64, backlog: u64) -> i64 {
+    syscall(SYS_LISTEN, h, backlog, 0)
+}
+
+/// Waits for a connection: (new socket handle or negative error, peer address, peer port).
+pub fn sock_accept(h: u64, timeout_ms: u64) -> (i64, [u8; 4], u16) {
+    let (r0, r1, r2): (u64, u64, u64);
+    // SAFETY: as in syscall(); the kernel validates every argument and writes only registers.
+    unsafe {
+        asm!("svc #0", in("x8") SYS_ACCEPT, inlateout("x0") h => r0, inlateout("x1") timeout_ms => r1,
+             lateout("x2") r2, options(nostack));
+    }
+    (r0 as i64, (r1 as u32).to_be_bytes(), r2 as u16)
+}
+
+/// Sends at least one byte (a partial write is normal): returns how many were taken, or an error.
+pub fn sock_send(h: u64, data: &[u8], timeout_ms: u64) -> i64 {
+    syscall5(
+        SYS_SOCK_SEND,
+        [h, data.as_ptr() as u64, data.len() as u64, timeout_ms, 0],
+    )
+    .0
+}
+
+/// Sends all of data; returns 0 or the first error.
+pub fn sock_send_all(h: u64, mut data: &[u8], timeout_ms: u64) -> i64 {
+    while !data.is_empty() {
+        let chunk = &data[..data.len().min(32 * 1024)];
+        let n = sock_send(h, chunk, timeout_ms);
+        if n < 0 {
+            return n;
+        }
+        data = &data[n as usize..];
+    }
+    0
+}
+
+/// Receives at least one byte; 0 means the peer finished sending.
+pub fn sock_recv(h: u64, buf: &mut [u8], timeout_ms: u64) -> i64 {
+    syscall5(
+        SYS_SOCK_RECV,
+        [h, buf.as_mut_ptr() as u64, buf.len() as u64, timeout_ms, 0],
+    )
+    .0
+}
+
+/// Closes the sending direction (the peer sees the end of the stream after the queued data).
+pub fn sock_shutdown(h: u64) -> i64 {
+    syscall(SYS_SHUTDOWN, h, 0, 0)
+}
+
+/// Resolves a host name: the IPv4 address, or a negative error.
+pub fn net_resolve(name: &str, timeout_ms: u64) -> Result<[u8; 4], i64> {
+    let r = syscall(
+        SYS_RESOLVE,
+        name.as_ptr() as u64,
+        name.len() as u64,
+        timeout_ms,
+    );
+    if r < 0 {
+        Err(r)
+    } else {
+        Ok((r as u32).to_be_bytes())
+    }
+}
+
+/// Gives up network access for this process and everything it spawns later. Irreversible; sockets
+/// already held keep working.
+pub fn net_drop() -> i64 {
+    syscall(SYS_NET_DROP, 0, 0, 0)
+}
+
+/// Parses a dotted-quad IPv4 address (no leading zeros, exactly four parts).
+pub fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    let mut n = 0;
+    for part in s.split('.') {
+        if n == 4 || part.is_empty() || part.len() > 3 || !part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        if part.len() > 1 && part.starts_with('0') {
+            return None;
+        }
+        out[n] = part.parse().ok()?;
+        n += 1;
+    }
+    (n == 4).then_some(out)
+}
+
+/// Parses a port number 1..=65535.
+pub fn parse_port(s: &str) -> Option<u16> {
+    if s.is_empty() || s.len() > 5 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u16>().ok().filter(|&p| p != 0)
 }
 
 pub fn sleep_ms(ms: u64) {

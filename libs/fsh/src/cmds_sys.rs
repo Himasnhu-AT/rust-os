@@ -137,9 +137,11 @@ pub(crate) const TABLE: &[(&str, CmdFn)] = &[
 
 fn stub(_sh: &mut Shell, _h: &mut dyn Host, argv: &[String], io: &mut Io) -> i32 {
     let why = match argv[0].as_str() {
-        "ping" | "ifconfig" | "ip" | "curl" | "wget" | "ssh" | "scp" | "telnet" | "nc"
-        | "netstat" | "ss" | "nslookup" | "dig" | "traceroute" => {
-            "networking arrives in milestone M12"
+        // these exist as separate EL0 programs (ping, wget, nc, host), not as built-ins of this shell
+        "ping" | "wget" | "nc" => "this is a separate program: start it with 'run NAME ARGS'",
+        "nslookup" | "dig" => "use the 'host' program (run host NAME)",
+        "ifconfig" | "ip" | "curl" | "ssh" | "scp" | "telnet" | "netstat" | "ss" | "traceroute" => {
+            "not built; the network tools are ping, wget, nc and host (docs/ROADMAP.md, M12 and M17)"
         }
         "nano" | "vi" | "vim" | "emacs" => "the text editor app arrives in milestone M11",
         "su" | "passwd" | "login" | "useradd" | "userdel" | "usermod" | "groupadd" => {

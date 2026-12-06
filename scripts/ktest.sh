@@ -9,7 +9,8 @@ cargo kbuild
 dir=$(mktemp -d)
 log=$dir/log
 disk=$dir/disk.img
-trap 'rm -rf "$dir"' EXIT
+srv=""
+trap 'rm -rf "$dir"; [ -z "$srv" ] || kill "$srv" 2>/dev/null || true' EXIT
 dd if=/dev/zero of="$disk" bs=1048576 count=8 2>/dev/null
 disk_args="-drive if=none,id=d0,file=$disk,format=raw -device virtio-blk-device,drive=d0"
 if [ "${KTEST_NO_DISK:-0}" = 1 ]; then disk_args=""; fi
@@ -17,6 +18,42 @@ if [ "${KTEST_NO_DISK:-0}" = 1 ]; then disk_args=""; fi
 # KTEST_NO_NET=1 boots without it and then requires the kernel's explicit "virtio-net SKIPPED" line.
 net_args="-netdev user,id=n0 -device virtio-net-device,netdev=n0"
 if [ "${KTEST_NO_NET:-0}" = 1 ]; then net_args=""; fi
+# A virtio-rng device is the kernel's entropy source for TCP initial sequence numbers. KTEST_NO_RNG=1
+# boots without it and then requires the explicit "TCP disabled" lines (sockets must fail closed).
+rng_args="-device virtio-rng-device"
+if [ "${KTEST_NO_RNG:-0}" = 1 ]; then rng_args=""; fi
+# With a NIC, a throwaway HTTP server on the host serves a random file; the guest fetches it with wget
+# through slirp (10.0.2.2 is the host) and the kernel prints the byte count and CRC-32 it saw. The port
+# reaches the guest through fw_cfg. Without a NIC or without TCP the kernel prints an explicit SKIPPED.
+fw_args=""
+http_port=""
+if [ "${KTEST_NO_NET:-0}" != 1 ] && [ "${KTEST_NO_RNG:-0}" != 1 ]; then
+  command -v python3 >/dev/null || { echo "ktest: python3 is required for the HTTP test (or set KTEST_NO_NET=1)"; exit 1; }
+  mkdir "$dir/www"
+  cat >"$dir/serve.py" <<'PYEOF'
+import http.server, os, sys, zlib, functools
+www, out = sys.argv[1], sys.argv[2]
+data = os.urandom(300000)
+open(os.path.join(www, "blob.bin"), "wb").write(data)
+open(os.path.join(out, "crc"), "w").write("%08x" % (zlib.crc32(data) & 0xFFFFFFFF))
+class H(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *a): pass
+srv = http.server.ThreadingHTTPServer(("0.0.0.0", 0), functools.partial(H, directory=www))
+open(os.path.join(out, "port.tmp"), "w").write(str(srv.server_address[1]))
+os.rename(os.path.join(out, "port.tmp"), os.path.join(out, "port"))
+srv.serve_forever()
+PYEOF
+  python3 "$dir/serve.py" "$dir/www" "$dir" &
+  srv=$!
+  i=0
+  while [ ! -f "$dir/port" ]; do
+    i=$((i + 1))
+    [ "$i" -lt 100 ] || { echo "ktest: the HTTP test server did not start"; exit 1; }
+    sleep 0.1
+  done
+  http_port=$(cat "$dir/port")
+  fw_args="-fw_cfg name=opt/ferrite/http-port,string=$http_port"
+fi
 status=0
 # The login scenario reads the console: ferrite.login-test=1 enables it, and the serial input is a fifo
 # that a feeder fills, step by step, after it has seen each prompt in the log. Nothing is timed by
@@ -26,7 +63,7 @@ fifo=$dir/in
 mkfifo "$fifo"
 exec 3<>"$fifo" # keeps the write end open for the whole run, so QEMU never sees end of input
 # shellcheck disable=SC2086
-timeout 240 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -nographic -semihosting $disk_args $net_args \
+timeout 240 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -nographic -semihosting $disk_args $net_args $rng_args $fw_args \
   -append "ferrite.login-test=1" -kernel target/aarch64-unknown-none-softfloat/debug/kernel <"$fifo" >"$log" 2>&1 &
 qpid=$!
 
@@ -240,6 +277,26 @@ else
   echo "$out" | grep -q "selftest: virtio-net OK (DHCP, ARP, ICMP echo from kernel and EL0)"
   # DNS depends on the host's resolver: the line must exist (answer or explicit error), its content is not asserted
   echo "$out" | grep -q "selftest: net DNS "
+fi
+# TCP: with an entropy source the loopback tests run even without a NIC; without one TCP fails closed
+if [ "${KTEST_NO_RNG:-0}" = 1 ]; then
+  echo "$out" | grep -q "^net: TCP disabled: no entropy source"
+  echo "$out" | grep -q "selftest: tcp SKIPPED: no entropy source"
+  ! echo "$out" | grep -q "selftest: tcp OK"
+else
+  echo "$out" | grep -q "^net: TCP on (8 sockets, 16 KiB buffers each way, seed from virtio-rng)"
+  echo "$out" | grep -q "nc: connection from 127.0.0.1:"
+  echo "$out" | grep -q "^hello tcp"
+  echo "$out" | grep -q "nc: received 9 bytes"
+  echo "$out" | grep -q "netcheck: all socket checks passed"
+  echo "$out" | grep -q "selftest: tcp OK (loopback nc, socket API, errors, rights, net_ok ratchet, kill-safe"
+  if [ -n "$http_port" ]; then
+    crc=$(cat "$dir/crc")
+    echo "$out" | grep -q "wget: HTTP 200, 300000 bytes, crc32 $crc"
+    echo "$out" | grep -q "selftest: net http OK (wget through slirp)"
+  else
+    echo "$out" | grep -q "selftest: net http SKIPPED: no NIC"
+  fi
 fi
 echo "$out" | grep -q "selftest: user mode OK"
 echo "$out" | grep -q "dtb: .*memory (1073741824, 536870912)"

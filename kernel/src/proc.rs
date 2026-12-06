@@ -165,6 +165,7 @@ pub fn spawn_code(name: &str, code: &[u8]) -> Result<u32, SpawnError> {
         None,
         (0, 0),
         sched::Origin::Kernel,
+        false,
     )
     .map_err(spawn_fail)
 }
@@ -200,6 +201,7 @@ pub fn spawn_elf(
     boot_cap: Option<crate::ipc::Cap>,
     args: &[u8],
     origin: sched::Origin,
+    net_ok: bool,
 ) -> Result<u32, SpawnError> {
     let stack_bottom = STACK_TOP - STACK_PAGES * 4096;
     let elf = elf::parse(data, USER_BASE as u64, stack_bottom as u64).map_err(SpawnError::Elf)?;
@@ -245,6 +247,7 @@ pub fn spawn_elf(
         boot_cap,
         user_args,
         origin,
+        net_ok,
     )
     .map_err(spawn_fail)
 }
@@ -392,6 +395,19 @@ pub static PROGRAMS: &[(&str, &[u8])] = &[
         "sandbox-probe",
         include_bytes!(concat!(env!("OUT_DIR"), "/sandbox-probe.elf")),
     ),
+    (
+        "netcheck",
+        include_bytes!(concat!(env!("OUT_DIR"), "/netcheck.elf")),
+    ),
+    ("nc", include_bytes!(concat!(env!("OUT_DIR"), "/nc.elf"))),
+    (
+        "host",
+        include_bytes!(concat!(env!("OUT_DIR"), "/host.elf")),
+    ),
+    (
+        "wget",
+        include_bytes!(concat!(env!("OUT_DIR"), "/wget.elf")),
+    ),
 ];
 
 fn blob(start: *const u8, end: *const u8) -> &'static [u8] {
@@ -407,13 +423,13 @@ pub fn spawn_program_args(which: &str, args: &[&str]) -> Result<u32, SpawnError>
         .ok_or(SpawnError::UnknownProgram)?;
     let mut blob = [0u8; spawnargs::MAX_BYTES];
     let n = spawnargs::encode(args, &mut blob).map_err(|_| SpawnError::BadArguments)?;
-    spawn_elf(which, data, None, &blob[..n], sched::Origin::Kernel)
+    spawn_elf(which, data, None, &blob[..n], sched::Origin::Kernel, true)
 }
 
 /// Starts a built-in program by name: an embedded ELF, or one of the raw assembly demos.
 pub fn spawn_demo(which: &str) -> Result<u32, SpawnError> {
     if let Some((_, data)) = PROGRAMS.iter().find(|(n, _)| *n == which) {
-        return spawn_elf(which, data, None, &[], sched::Origin::Kernel);
+        return spawn_elf(which, data, None, &[], sched::Origin::Kernel, true);
     }
     let code = match which {
         "asm-hello" => blob(&raw const user_hello_start, &raw const user_hello_end),

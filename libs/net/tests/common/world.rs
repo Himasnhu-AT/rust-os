@@ -37,6 +37,8 @@ pub struct World {
     pub dns_answer: Option<[u8; 4]>,
     pub events: Vec<Event>,
     pub dhcp_lease_s: u32,
+    /// A TCP peer behind the gateway (any address), when a test wants one.
+    pub peer: Option<net::tcp::Tcp>,
 }
 
 impl World {
@@ -51,7 +53,40 @@ impl World {
             dns_answer: Some([93, 184, 216, 34]),
             events: vec![],
             dhcp_lease_s: 86400,
+            peer: None,
         }
+    }
+
+    fn tcp_frame(src: Ipv4, dst: Ipv4, seg: &[u8]) -> Vec<u8> {
+        eth_frame(
+            US,
+            GW_MAC,
+            eth::ETHERTYPE_IPV4,
+            &ip_packet(src, dst, ipv4::PROTO_TCP, 64, seg),
+        )
+    }
+
+    fn peer_rx(&mut self, ih: ipv4::Header, body: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = vec![];
+        let now = self.now;
+        let p = self.peer.as_mut().expect("unexpected TCP segment: no peer");
+        let _ = p.rx_segment(now, ih.src, ih.dst, body, &mut |s, d, seg| {
+            out.push(Self::tcp_frame(s, d, seg));
+            Ok(())
+        });
+        out
+    }
+
+    fn poll_peer(&mut self) -> Vec<Vec<u8>> {
+        let mut out = vec![];
+        let now = self.now;
+        if let Some(p) = self.peer.as_mut() {
+            p.poll(now, &mut |s, d, seg| {
+                out.push(Self::tcp_frame(s, d, seg));
+                Ok(())
+            });
+        }
+        out
     }
 
     fn collect(&mut self) -> Vec<Vec<u8>> {
@@ -77,7 +112,11 @@ impl World {
 
     /// One tick: poll, let the gateway answer everything, repeat until quiet.
     pub fn step(&mut self) {
+        let peer_frames = self.poll_peer();
         let mut pending = self.collect();
+        for f in peer_frames {
+            pending.extend(self.deliver(&f));
+        }
         let mut rounds = 0;
         while !pending.is_empty() {
             rounds += 1;
@@ -140,6 +179,7 @@ impl World {
                         }
                         vec![]
                     }
+                    ipv4::PROTO_TCP => self.peer_rx(ih, body),
                     p => panic!("unexpected protocol {p}"),
                 }
             }
