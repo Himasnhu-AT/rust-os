@@ -13,7 +13,9 @@ jobs:
       - run: cargo hosttest
       - uses: EmbarkStudios/cargo-deny-action@v2
       - name: Boot test (QEMU TCG)
+        run: sh scripts/ktest.sh
+      - name: W^X fault test
         run: |
-          cargo kbuild
-          out=$(timeout 60 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -nographic -semihosting -accel tcg -kernel target/aarch64-unknown-none-softfloat/debug/kernel)
-          echo "$out"; echo "$out" | grep -q "Hello Ferrite"
+          cargo build -p kernel --target aarch64-unknown-none-softfloat --features fault-test
+          out=$(timeout 60 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -nographic -semihosting -kernel target/aarch64-unknown-none-softfloat/debug/kernel || true)
+          echo "$out"; echo "$out" | grep -q "EC=0x25"

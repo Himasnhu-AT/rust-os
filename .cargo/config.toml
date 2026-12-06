@@ -1,9 +1,9 @@
 [alias]
 kbuild = "build -p kernel --target aarch64-unknown-none-softfloat"
+# Boots the OS with a window (display + keyboard + tablet). Serial log goes to your terminal.
 krun = "run -p kernel --target aarch64-unknown-none-softfloat"
 hosttest = "test --workspace --exclude kernel"
 
 [target.aarch64-unknown-none-softfloat]
 rustflags = ["-C", "link-arg=-Tkernel/linker.ld", "-C", "relocation-model=static", "-C", "target-cpu=generic"]
-# -semihosting lets the kernel exit QEMU with a status code (used by tests/CI)
-runner = "qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -nographic -semihosting -kernel"
+runner = "qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -serial mon:stdio -display cocoa -device ramfb -device virtio-keyboard-device -device virtio-tablet-device -semihosting -kernel"

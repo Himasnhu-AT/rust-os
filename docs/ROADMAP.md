@@ -8,7 +8,7 @@ Each milestone is a GitHub milestone; each task is an issue with acceptance crit
 |---|---|---|
 | M0 | Foundations | repo, CI, docs, issue templates, `cargo krun` works |
 | M1 | Boot & console | QEMU prints "Hello Ferrite" and exits 0 (**done**) |
-| M2 | Memory | frame allocator, page tables, W^X, heap; write to RO page faults cleanly |
+| M2 | Memory | frame allocator, page tables, W^X, heap; write to RO page faults cleanly (**done**) |
 | M3 | Traps & time | exception vectors, GICv3, timer, panic backtrace |
 | M4 | Processes & scheduling | EL0 user programs, address spaces, ELF loader, syscalls, preemption |
 | M5 | IPC & capabilities | message passing, shared memory, handle table, init spawns servers |

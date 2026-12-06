@@ -6,10 +6,18 @@ SECTIONS
     __kernel_start = .;
 
     .text : ALIGN(4K) {
+        __text_start = .;
         KEEP(*(.text.boot))
         *(.text .text.*)
+        . = ALIGN(4K);
+        __text_end = .;
     }
-    .rodata : ALIGN(4K) { *(.rodata .rodata.*) }
+    .rodata : ALIGN(4K) {
+        __rodata_start = .;
+        *(.rodata .rodata.*)
+        . = ALIGN(4K);
+        __rodata_end = .;
+    }
     .data : ALIGN(4K) { *(.data .data.*) }
     .bss : ALIGN(4K) {
         __bss_start = .;
@@ -21,6 +29,7 @@ SECTIONS
     . = ALIGN(4K);
     . += 0x10000; /* 64 KiB boot stack */
     __stack_top = .;
+    . = ALIGN(4K);
     __kernel_end = .;
 
     /DISCARD/ : { *(.comment) *(.eh_frame*) }

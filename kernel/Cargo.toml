@@ -1,6 +1,6 @@
 [package]
 name = "kernel"
-version = "0.0.1"
+version = "0.0.2"
 edition.workspace = true
 license.workspace = true
 
@@ -8,6 +8,15 @@ license.workspace = true
 name = "kernel"
 test = false
 bench = false
+
+[features]
+# Deliberately writes to read-only memory to prove W^X protection (expects a data abort).
+fault-test = []
+
+[dependencies]
+spin = { version = "0.10", default-features = false, features = ["mutex", "spin_mutex"] }
+linked_list_allocator = { version = "0.10", default-features = false, features = ["use_spin"] }
+font8x8 = { version = "0.3", default-features = false }
 
 [lints]
 workspace = true

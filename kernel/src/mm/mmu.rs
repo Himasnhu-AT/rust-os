@@ -1,0 +1,114 @@
+//! Identity-mapped page tables with W^X for the kernel image, then turns the MMU on.
+//! 0x0000_0000..0x4000_0000 = device memory (UART, fw_cfg, virtio-mmio), RAM above = normal WB.
+use core::{arch::asm, cell::UnsafeCell};
+
+#[repr(C, align(4096))]
+struct Table(UnsafeCell<[u64; 512]>);
+// SAFETY: tables are only written during single-core early init.
+unsafe impl Sync for Table {}
+impl Table {
+    const fn new() -> Self {
+        Table(UnsafeCell::new([0; 512]))
+    }
+    fn ptr(&self) -> *mut u64 {
+        self.0.get() as *mut u64
+    }
+}
+
+static L1: Table = Table::new();
+static L2: Table = Table::new();
+static L3: [Table; 4] = [Table::new(), Table::new(), Table::new(), Table::new()];
+
+const BLOCK: u64 = 0b01;
+const TABLE: u64 = 0b11;
+const ATTR_NORMAL: u64 = 1 << 2; // MAIR index 1
+const AP_RO: u64 = 0b10 << 6;
+const SH_INNER: u64 = 3 << 8;
+const AF: u64 = 1 << 10;
+const PXN: u64 = 1 << 53;
+const UXN: u64 = 1 << 54;
+
+unsafe extern "C" {
+    static __text_start: u8;
+    static __text_end: u8;
+    static __rodata_start: u8;
+    static __rodata_end: u8;
+    static __kernel_end: u8;
+}
+
+/// Address of the first read-only data page (used by the W^X fault test).
+#[cfg(feature = "fault-test")]
+pub fn rodata_start() -> usize {
+    (&raw const __rodata_start) as usize
+}
+
+fn sym(p: *const u8) -> u64 {
+    p as u64
+}
+
+#[allow(clippy::needless_range_loop)]
+pub fn init() {
+    let (ts, te) = (sym(&raw const __text_start), sym(&raw const __text_end));
+    let (rs, re) = (sym(&raw const __rodata_start), sym(&raw const __rodata_end));
+    let ke = sym(&raw const __kernel_end);
+    const BASE: u64 = super::RAM_BASE as u64;
+    assert!(
+        ke <= BASE + 8 * 1024 * 1024,
+        "kernel image larger than 8 MiB"
+    );
+
+    // SAFETY: single-core early boot, tables are private statics, MMU still off.
+    unsafe {
+        // 0..1GiB: device nGnRE (MAIR index 0), never executable.
+        L1.ptr().write(BLOCK | AF | PXN | UXN);
+        L1.ptr().add(1).write(L2.ptr() as u64 | TABLE);
+        for b in 0..4 {
+            L2.ptr().add(b).write(L3[b].ptr() as u64 | TABLE);
+            for j in 0..512 {
+                let pa = BASE + ((b * 512 + j) as u64) * 4096;
+                let perm = if (ts..te).contains(&pa) {
+                    AP_RO | UXN // kernel text: read + execute
+                } else if (rs..re).contains(&pa) {
+                    AP_RO | PXN | UXN // rodata: read only
+                } else {
+                    PXN | UXN // data/bss/stack/heap: read + write, never execute
+                };
+                L3[b]
+                    .ptr()
+                    .add(j)
+                    .write(pa | TABLE | ATTR_NORMAL | SH_INNER | AF | perm);
+            }
+        }
+        for i in 4..512 {
+            let pa = BASE + (i as u64) * 2 * 1024 * 1024;
+            L2.ptr()
+                .add(i)
+                .write(pa | BLOCK | ATTR_NORMAL | SH_INNER | AF | PXN | UXN);
+        }
+
+        let mair: u64 = 0x04 | (0xff << 8); // idx0 Device-nGnRE, idx1 Normal WB
+        let mmfr0: u64;
+        asm!("mrs {}, id_aa64mmfr0_el1", out(reg) mmfr0, options(nomem, nostack));
+        let tcr: u64 = 25 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 23) | ((mmfr0 & 0xf) << 32);
+        asm!(
+            "msr mair_el1, {mair}",
+            "msr tcr_el1, {tcr}",
+            "msr ttbr0_el1, {ttbr}",
+            "isb",
+            "tlbi vmalle1",
+            "dsb nsh",
+            "isb",
+            "mrs {t}, sctlr_el1",
+            "orr {t}, {t}, #(1 << 0)",  // M: MMU
+            "orr {t}, {t}, #(1 << 2)",  // C: data cache
+            "orr {t}, {t}, #(1 << 12)", // I: instruction cache
+            "orr {t}, {t}, #(1 << 19)", // WXN: writable implies never-executable
+            "bic {t}, {t}, #(1 << 1)",  // A: no alignment trap
+            "msr sctlr_el1, {t}",
+            "isb",
+            mair = in(reg) mair, tcr = in(reg) tcr, ttbr = in(reg) L1.ptr() as u64,
+            t = out(reg) _,
+            options(nostack)
+        );
+    }
+}
