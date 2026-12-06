@@ -6,6 +6,7 @@ pub const SYS_WRITE: u64 = 1;
 pub const SYS_EXIT: u64 = 2;
 pub const SYS_YIELD: u64 = 3;
 pub const SYS_GETPID: u64 = 4;
+pub const SYS_UPTIME: u64 = 5;
 
 pub const ENOSYS: u64 = (-38i64) as u64;
 pub const EFAULT: u64 = (-14i64) as u64;
@@ -58,6 +59,7 @@ fn dispatch(f: &Frame) -> u64 {
             sched::yield_now();
             0
         }
+        SYS_UPTIME => crate::desktop::uptime_ms(),
         SYS_GETPID => 500 + current_id() as u64,
         _ => ENOSYS,
     }

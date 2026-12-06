@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["kernel", "libs/vfs", "libs/fsh", "libs/fdt"]
+members = ["kernel", "libs/vfs", "libs/fsh", "libs/fdt", "libs/elf"]
+exclude = ["userland"]
 
 [workspace.package]
 edition = "2024"

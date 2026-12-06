@@ -164,7 +164,7 @@ fn usertest(_sh: &mut Shell, host: &mut dyn Host, argv: &[String], io: &mut Io) 
         None => {
             io.error(
                 "usertest",
-                "usage: usertest hello|badread|badwrite (EL0 demo programs)",
+                "usage: usertest hello|ptrcheck|asm-hello|badread|badwrite (EL0 programs)",
             );
             1
         }

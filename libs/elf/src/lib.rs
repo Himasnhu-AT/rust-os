@@ -1,0 +1,270 @@
+//! Strict ELF64 (aarch64, little endian, ET_EXEC) program loader parser. No unsafe, no allocation.
+//! Rejects anything suspicious: segments outside the user window, overlaps, writable+executable.
+#![no_std]
+#![forbid(unsafe_code)]
+
+pub const MAX_SEGMENTS: usize = 8;
+pub const PF_X: u32 = 1;
+pub const PF_W: u32 = 2;
+pub const PF_R: u32 = 4;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    TooShort,
+    BadMagic,
+    Unsupported,
+    BadHeader,
+    OutOfWindow,
+    Overlap,
+    WriteExec,
+    BadEntry,
+    TooManySegments,
+    NoSegments,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Segment<'a> {
+    pub vaddr: u64,
+    pub mem_size: u64,
+    pub file: &'a [u8],
+    pub flags: u32,
+}
+
+impl Segment<'_> {
+    pub fn writable(&self) -> bool {
+        self.flags & PF_W != 0
+    }
+    pub fn executable(&self) -> bool {
+        self.flags & PF_X != 0
+    }
+}
+
+#[derive(Debug)]
+pub struct Elf<'a> {
+    pub entry: u64,
+    segs: [Option<Segment<'a>>; MAX_SEGMENTS],
+    count: usize,
+}
+
+impl<'a> Elf<'a> {
+    pub fn segments(&self) -> impl Iterator<Item = &Segment<'a>> {
+        self.segs[..self.count].iter().flatten()
+    }
+}
+
+fn u16le(d: &[u8], o: usize) -> Result<u64, Error> {
+    let b = d.get(o..o + 2).ok_or(Error::TooShort)?;
+    Ok(u16::from_le_bytes([b[0], b[1]]) as u64)
+}
+fn u32le(d: &[u8], o: usize) -> Result<u64, Error> {
+    let b = d.get(o..o + 4).ok_or(Error::TooShort)?;
+    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64)
+}
+fn u64le(d: &[u8], o: usize) -> Result<u64, Error> {
+    let b = d.get(o..o + 8).ok_or(Error::TooShort)?;
+    let mut a = [0u8; 8];
+    a.copy_from_slice(b);
+    Ok(u64::from_le_bytes(a))
+}
+
+/// Parses and validates an executable. All loadable segments must lie inside [lo, hi).
+pub fn parse(data: &[u8], lo: u64, hi: u64) -> Result<Elf<'_>, Error> {
+    if data.len() < 64 {
+        return Err(Error::TooShort);
+    }
+    if data[..4] != [0x7f, b'E', b'L', b'F'] {
+        return Err(Error::BadMagic);
+    }
+    // class 64-bit, little endian, version 1
+    if data[4] != 2 || data[5] != 1 || data[6] != 1 {
+        return Err(Error::Unsupported);
+    }
+    if u16le(data, 16)? != 2 || u16le(data, 18)? != 183 {
+        return Err(Error::Unsupported); // ET_EXEC for EM_AARCH64 only
+    }
+    let entry = u64le(data, 24)?;
+    let phoff = u64le(data, 32)? as usize;
+    let phentsize = u16le(data, 54)? as usize;
+    let phnum = u16le(data, 56)? as usize;
+    if phentsize != 56 || phnum == 0 || phnum > 64 {
+        return Err(Error::BadHeader);
+    }
+    let mut elf = Elf {
+        entry,
+        segs: [None; MAX_SEGMENTS],
+        count: 0,
+    };
+    for i in 0..phnum {
+        let o = phoff.checked_add(i * 56).ok_or(Error::BadHeader)?;
+        if u32le(data, o)? != 1 {
+            continue; // not PT_LOAD
+        }
+        let flags = u32le(data, o + 4)? as u32;
+        let offset = u64le(data, o + 8)?;
+        let vaddr = u64le(data, o + 16)?;
+        let filesz = u64le(data, o + 32)?;
+        let memsz = u64le(data, o + 40)?;
+        if memsz == 0 {
+            continue;
+        }
+        if filesz > memsz {
+            return Err(Error::BadHeader);
+        }
+        let vend = vaddr.checked_add(memsz).ok_or(Error::OutOfWindow)?;
+        if vaddr < lo || vend > hi {
+            return Err(Error::OutOfWindow);
+        }
+        if flags & PF_W != 0 && flags & PF_X != 0 {
+            return Err(Error::WriteExec);
+        }
+        let fend = offset.checked_add(filesz).ok_or(Error::BadHeader)?;
+        let file = data
+            .get(offset as usize..fend as usize)
+            .ok_or(Error::TooShort)?;
+        if elf.count == MAX_SEGMENTS {
+            return Err(Error::TooManySegments);
+        }
+        // reject overlaps at page granularity (two segments sharing a page would need merged perms)
+        let (pa, pb) = (vaddr & !0xfff, (vend + 0xfff) & !0xfff);
+        for s in elf.segments() {
+            let (sa, sb) = (s.vaddr & !0xfff, (s.vaddr + s.mem_size + 0xfff) & !0xfff);
+            if pa < sb && sa < pb {
+                return Err(Error::Overlap);
+            }
+        }
+        elf.segs[elf.count] = Some(Segment {
+            vaddr,
+            mem_size: memsz,
+            file,
+            flags,
+        });
+        elf.count += 1;
+    }
+    if elf.count == 0 {
+        return Err(Error::NoSegments);
+    }
+    // the entry point must be inside an executable segment
+    let ok = elf
+        .segments()
+        .any(|s| s.executable() && entry >= s.vaddr && entry < s.vaddr + s.mem_size);
+    if !ok {
+        return Err(Error::BadEntry);
+    }
+    Ok(elf)
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::vec::Vec;
+
+    const LO: u64 = 0x1_0000_0000;
+    const HI: u64 = 0x1_4000_0000;
+
+    /// Builds an ELF with the given (vaddr, memsz, flags, data) segments.
+    fn build(entry: u64, segs: &[(u64, u64, u32, &[u8])]) -> Vec<u8> {
+        let mut h = Vec::new();
+        h.extend([0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+        h.extend([0u8; 8]);
+        h.extend(2u16.to_le_bytes());
+        h.extend(183u16.to_le_bytes());
+        h.extend(1u32.to_le_bytes());
+        h.extend(entry.to_le_bytes());
+        h.extend(64u64.to_le_bytes());
+        h.extend(0u64.to_le_bytes());
+        h.extend(0u32.to_le_bytes());
+        h.extend(64u16.to_le_bytes());
+        h.extend(56u16.to_le_bytes());
+        h.extend((segs.len() as u16).to_le_bytes());
+        h.extend([0u8; 6]);
+        let mut off = 64 + 56 * segs.len() as u64;
+        let mut body: Vec<u8> = Vec::new();
+        for (v, m, f, d) in segs {
+            h.extend(1u32.to_le_bytes());
+            h.extend(f.to_le_bytes());
+            h.extend(off.to_le_bytes());
+            h.extend(v.to_le_bytes());
+            h.extend(v.to_le_bytes());
+            h.extend((d.len() as u64).to_le_bytes());
+            h.extend(m.to_le_bytes());
+            h.extend(4096u64.to_le_bytes());
+            body.extend(*d);
+            off += d.len() as u64;
+        }
+        h.extend(body);
+        h
+    }
+
+    #[test]
+    fn loads_valid_program() {
+        let e = build(
+            LO,
+            &[
+                (LO, 0x1000, PF_R | PF_X, &[1, 2, 3, 4]),
+                (LO + 0x1000, 0x2000, PF_R | PF_W, &[9]),
+            ],
+        );
+        let p = parse(&e, LO, HI).unwrap();
+        assert_eq!(p.entry, LO);
+        let v: Vec<_> = p.segments().collect();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].file, &[1, 2, 3, 4]);
+        assert!(v[1].writable() && !v[1].executable());
+    }
+
+    #[test]
+    fn rejects_bad_inputs() {
+        let ok = build(LO, &[(LO, 0x1000, PF_R | PF_X, &[0; 4])]);
+        assert_eq!(parse(&ok[..10], LO, HI).err(), Some(Error::TooShort));
+        let mut bad = ok.clone();
+        bad[0] = 0;
+        assert_eq!(parse(&bad, LO, HI).err(), Some(Error::BadMagic));
+        let mut bad = ok.clone();
+        bad[18] = 62; // x86-64
+        assert_eq!(parse(&bad, LO, HI).err(), Some(Error::Unsupported));
+        // kernel address
+        let k = build(0x4008_0000, &[(0x4008_0000, 0x1000, PF_R | PF_X, &[0; 4])]);
+        assert_eq!(parse(&k, LO, HI).err(), Some(Error::OutOfWindow));
+        // wraps around
+        let w = build(LO, &[(u64::MAX - 8, 0x1000, PF_R | PF_X, &[0; 4])]);
+        assert_eq!(parse(&w, LO, HI).err(), Some(Error::OutOfWindow));
+        // W+X
+        let wx = build(LO, &[(LO, 0x1000, PF_R | PF_W | PF_X, &[0; 4])]);
+        assert_eq!(parse(&wx, LO, HI).err(), Some(Error::WriteExec));
+        // overlap
+        let ov = build(
+            LO,
+            &[
+                (LO, 0x2000, PF_R | PF_X, &[0; 4]),
+                (LO + 0x1000, 0x1000, PF_R, &[0; 4]),
+            ],
+        );
+        assert_eq!(parse(&ov, LO, HI).err(), Some(Error::Overlap));
+        // entry outside code
+        let en = build(LO + 0x5000, &[(LO, 0x1000, PF_R | PF_X, &[0; 4])]);
+        assert_eq!(parse(&en, LO, HI).err(), Some(Error::BadEntry));
+        // file range beyond the image
+        let mut tr = ok.clone();
+        tr.truncate(64 + 56 + 2);
+        assert_eq!(parse(&tr, LO, HI).err(), Some(Error::TooShort));
+    }
+
+    #[test]
+    fn mutated_headers_never_panic() {
+        let base = build(
+            LO,
+            &[
+                (LO, 0x1000, PF_R | PF_X, &[7; 16]),
+                (LO + 0x1000, 0x1000, PF_R | PF_W, &[1]),
+            ],
+        );
+        for i in 0..base.len() {
+            for v in [0u8, 0xff, 0x7f, 0x80] {
+                let mut m = base.clone();
+                m[i] = v;
+                let _ = parse(&m, LO, HI);
+            }
+        }
+    }
+}

@@ -2,6 +2,7 @@
 use crate::mm::uspace::{AddrSpace, Perm, USER_BASE};
 use crate::sched;
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::arch::global_asm;
 
 pub const STACK_PAGES: usize = 8;
@@ -129,14 +130,85 @@ pub fn spawn_code(name: &str, code: &[u8]) -> Option<u32> {
     Some(sched::spawn_user(name, space, USER_BASE, STACK_TOP))
 }
 
+/// Cleans the data cache and invalidates the instruction cache over freshly written code.
+fn sync_icache(space: &AddrSpace, va: usize, len: usize) {
+    let mut a = va & !63;
+    while a < va + len {
+        if let Some((pa, _)) = space.translate(a) {
+            // SAFETY: cache maintenance by address on a mapped frame; no architectural side effects.
+            unsafe { core::arch::asm!("dc cvau, {}", in(reg) pa, options(nostack)) };
+        }
+        a += 64;
+    }
+    // SAFETY: barriers plus a full instruction-cache invalidate so the new code is fetched from memory.
+    unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack)) };
+}
+
+/// Loads a validated ELF executable into a new address space and starts it.
+pub fn spawn_elf(name: &str, data: &[u8]) -> Result<u32, &'static str> {
+    let stack_bottom = STACK_TOP - STACK_PAGES * 4096;
+    let elf = elf::parse(data, USER_BASE as u64, stack_bottom as u64).map_err(|e| match e {
+        elf::Error::OutOfWindow => "segment outside the user address window",
+        elf::Error::WriteExec => "writable+executable segment rejected",
+        elf::Error::Overlap => "overlapping segments",
+        elf::Error::BadEntry => "entry point not in executable code",
+        _ => "malformed ELF",
+    })?;
+    let mut space = Box::new(AddrSpace::new().ok_or("out of memory")?);
+    for seg in elf.segments() {
+        let va = seg.vaddr as usize & !0xfff;
+        let off = seg.vaddr as usize & 0xfff;
+        let mut buf: Vec<u8> = alloc::vec![0; off];
+        buf.extend_from_slice(seg.file);
+        let perm = if seg.executable() {
+            Perm::ReadExec
+        } else if seg.writable() {
+            Perm::ReadWrite
+        } else {
+            Perm::ReadOnly
+        };
+        space
+            .map_new(va, off + seg.mem_size as usize, perm, &buf)
+            .map_err(|_| "cannot map segment")?;
+        if seg.executable() {
+            sync_icache(&space, va, off + seg.mem_size as usize);
+        }
+    }
+    space
+        .map_new(stack_bottom, STACK_PAGES * 4096, Perm::ReadWrite, &[])
+        .map_err(|_| "cannot map stack")?;
+    Ok(sched::spawn_user(
+        name,
+        space,
+        elf.entry as usize,
+        STACK_TOP,
+    ))
+}
+
+/// ELF programs built from userland/ and embedded in the kernel image.
+pub static PROGRAMS: &[(&str, &[u8])] = &[
+    (
+        "hello",
+        include_bytes!(concat!(env!("OUT_DIR"), "/hello.elf")),
+    ),
+    (
+        "ptrcheck",
+        include_bytes!(concat!(env!("OUT_DIR"), "/ptrcheck.elf")),
+    ),
+];
+
 fn blob(start: *const u8, end: *const u8) -> &'static [u8] {
     // SAFETY: start/end delimit a block of code placed in .rodata by the assembler above.
     unsafe { core::slice::from_raw_parts(start, end as usize - start as usize) }
 }
 
+/// Starts a built-in program by name: an embedded ELF, or one of the raw assembly demos.
 pub fn spawn_demo(which: &str) -> Option<u32> {
+    if let Some((_, data)) = PROGRAMS.iter().find(|(n, _)| *n == which) {
+        return spawn_elf(which, data).ok();
+    }
     let code = match which {
-        "hello" => blob(&raw const user_hello_start, &raw const user_hello_end),
+        "asm-hello" => blob(&raw const user_hello_start, &raw const user_hello_end),
         "badread" => blob(&raw const user_badread_start, &raw const user_badread_end),
         "badwrite" => blob(&raw const user_badwrite_start, &raw const user_badwrite_end),
         _ => return None,
