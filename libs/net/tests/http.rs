@@ -1,5 +1,5 @@
 //! URL and HTTP response-head parsing: every rule has its own case.
-use net::http::{Body, BodyError, Head, HeadError, Host, MAX_HEAD, Url, UrlError};
+use net::http::{Body, BodyError, Head, HeadError, Host, MAX_HEAD, Scheme, Url, UrlError};
 
 #[test]
 fn urls_that_are_accepted() {
@@ -15,6 +15,36 @@ fn urls_that_are_accepted() {
     );
     assert_eq!(Url::parse("http://host").unwrap().path, "/");
     assert_eq!(Url::parse("http://host:65535").unwrap().port, 65535);
+    // https: scheme recorded, default port 443, the port is only written to Host when not default
+    let u = Url::parse("HTTPS://example.com/x").unwrap();
+    assert_eq!((u.scheme, u.port), (Scheme::Https, 443));
+    assert_eq!(Url::parse("http://h").unwrap().scheme, Scheme::Http);
+    assert_eq!(Url::parse("https://h:80").unwrap().port, 80);
+    let mut b = [0u8; 256];
+    let n = u.request("t", &mut b).unwrap();
+    assert!(
+        std::str::from_utf8(&b[..n])
+            .unwrap()
+            .contains("Host: example.com\r\n")
+    );
+    let n = Url::parse("https://h:80/")
+        .unwrap()
+        .request("t", &mut b)
+        .unwrap();
+    assert!(
+        std::str::from_utf8(&b[..n])
+            .unwrap()
+            .contains("Host: h:80\r\n")
+    );
+    let n = Url::parse("http://h:443/")
+        .unwrap()
+        .request("t", &mut b)
+        .unwrap();
+    assert!(
+        std::str::from_utf8(&b[..n])
+            .unwrap()
+            .contains("Host: h:443\r\n")
+    );
     // the fragment never reaches the server
     assert_eq!(Url::parse("http://h/p#frag").unwrap().path, "/p");
     assert_eq!(Url::parse("http://h?q=1").unwrap().path, "?q=1");
@@ -33,8 +63,10 @@ fn urls_that_are_refused_each_with_its_own_error() {
         ("ftp://h/", UrlError::Scheme),
         ("h/x", UrlError::Scheme),
         ("httpx://h", UrlError::Scheme),
-        ("https://h/", UrlError::Https),
-        ("HTTPS://h/", UrlError::Https),
+        ("https:/h/", UrlError::Scheme),
+        ("https://", UrlError::BadHost),
+        ("https://u:p@h/", UrlError::UserInfo),
+        ("https://h:0/", UrlError::BadPort),
         ("http://h/a b", UrlError::BadChar),
         ("http://h/a\r\nHost: evil", UrlError::BadChar),
         ("http://h/\u{e9}", UrlError::BadChar),

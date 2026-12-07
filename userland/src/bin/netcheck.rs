@@ -234,6 +234,39 @@ fn ratchet() {
     expect("child of a dropped process", code, 0);
 }
 
+/// SYS_GETRANDOM with a source: bounded lengths, bad pointers, distinct output.
+fn entropy() {
+    let mut a = [0u8; 256];
+    let mut b = [0u8; 256];
+    check(
+        getrandom(&mut a).is_ok() && getrandom(&mut b).is_ok(),
+        "getrandom 256 bytes",
+    );
+    check(
+        a != b && a != [0; 256],
+        "getrandom output repeats or is zero",
+    );
+    check(
+        a.iter().any(|&x| x != a[0]),
+        "getrandom output is one byte value",
+    );
+    expect(
+        "getrandom length 0",
+        syscall(SYS_GETRANDOM, a.as_mut_ptr() as u64, 0, 0),
+        EINVAL,
+    );
+    expect(
+        "getrandom length 257",
+        syscall(SYS_GETRANDOM, a.as_mut_ptr() as u64, 257, 0),
+        EINVAL,
+    );
+    expect(
+        "getrandom bad pointer",
+        syscall(SYS_GETRANDOM, BAD_PTR, 16, 0),
+        EFAULT,
+    );
+}
+
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
@@ -244,6 +277,17 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     match a.get(0).unwrap_or("all") {
         "disabled" => {
             expect("socket with TCP off", net_socket(), ENOTSUP);
+            // no entropy source: SYS_GETRANDOM must say so, not fall back to anything
+            let mut b = [0u8; 16];
+            expect(
+                "getrandom without entropy",
+                getrandom(&mut b).err().unwrap_or(0),
+                ENOTSUP,
+            );
+            check(
+                b == [0; 16],
+                "getrandom without entropy wrote into the buffer",
+            );
             exit(0)
         }
         "child-denied" => denied(),
@@ -257,6 +301,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             exit(2)
         }
         "all" => {
+            entropy();
             transfer();
             errors();
             ratchet();

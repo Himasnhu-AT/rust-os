@@ -39,11 +39,33 @@ open(os.path.join(out, "crc"), "w").write("%08x" % (zlib.crc32(data) & 0xFFFFFFF
 class H(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a): pass
 srv = http.server.ThreadingHTTPServer(("0.0.0.0", 0), functools.partial(H, directory=www))
+if len(sys.argv) > 4:
+    # a TLS 1.3-only server on a second port, with an Ed25519 certificate; the guest pins its hash
+    import ssl, hashlib, threading
+    cert, key = sys.argv[3], sys.argv[4]
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(cert, key)
+    tls = http.server.ThreadingHTTPServer(("0.0.0.0", 0), functools.partial(H, directory=www))
+    tls.socket = ctx.wrap_socket(tls.socket, server_side=True)
+    der = ssl.PEM_cert_to_DER_cert(open(cert).read())
+    open(os.path.join(out, "tls-pin"), "w").write(hashlib.sha256(der).hexdigest())
+    open(os.path.join(out, "tls-port"), "w").write(str(tls.server_address[1]))
+    threading.Thread(target=tls.serve_forever, daemon=True).start()
 open(os.path.join(out, "port.tmp"), "w").write(str(srv.server_address[1]))
 os.rename(os.path.join(out, "port.tmp"), os.path.join(out, "port"))
 srv.serve_forever()
 PYEOF
-  python3 "$dir/serve.py" "$dir/www" "$dir" &
+  # an Ed25519 certificate for the TLS test; without openssl's Ed25519 support the TLS test is skipped
+  tls_args=""
+  if command -v openssl >/dev/null && openssl req -x509 -newkey ed25519 -nodes -days 2 -subj /CN=ferrite.test \
+    -addext subjectAltName=DNS:ferrite.test -keyout "$dir/tls.key" -out "$dir/tls.crt" 2>/dev/null; then
+    tls_args="$dir/tls.crt $dir/tls.key"
+  else
+    echo "ktest: the HTTPS test is skipped: openssl with Ed25519 support is not available"
+  fi
+  # shellcheck disable=SC2086
+  python3 "$dir/serve.py" "$dir/www" "$dir" $tls_args &
   srv=$!
   i=0
   while [ ! -f "$dir/port" ]; do
@@ -53,6 +75,9 @@ PYEOF
   done
   http_port=$(cat "$dir/port")
   fw_args="-fw_cfg name=opt/ferrite/http-port,string=$http_port"
+  if [ -n "$tls_args" ]; then
+    fw_args="$fw_args -fw_cfg name=opt/ferrite/https-port,string=$(cat "$dir/tls-port") -fw_cfg name=opt/ferrite/https-pin,string=$(cat "$dir/tls-pin")"
+  fi
 fi
 status=0
 # The login scenario reads the console: ferrite.login-test=1 enables it, and the serial input is a fifo
@@ -303,9 +328,23 @@ else
     crc=$(cat "$dir/crc")
     echo "$out" | grep -q "wget: HTTP 200, 300000 bytes, crc32 $crc"
     echo "$out" | grep -q "selftest: net http OK (wget through slirp)"
+    if [ -n "$tls_args" ]; then
+      # the guest saw the server only through the pin: wget prints the authentication it achieved
+      echo "$out" | grep -q "wget: TLS 1.3 .*, server authentication: Pinned"
+      [ "$(echo "$out" | grep -c "wget: HTTP 200, 300000 bytes, crc32 $crc")" = 2 ]
+      echo "$out" | grep -q "selftest: net https OK (wget --pin, TLS 1.3 through slirp)"
+    else
+      echo "$out" | grep -q "selftest: net https SKIPPED"
+    fi
   else
     echo "$out" | grep -q "selftest: net http SKIPPED: no NIC"
   fi
+fi
+# SYS_GETRANDOM: seeded from virtio-rng, or explicitly disabled (netcheck checks ENOTSUP in that case)
+if [ "${KTEST_NO_RNG:-0}" = 1 ]; then
+  echo "$out" | grep -q "^entropy: SYS_GETRANDOM disabled: no entropy source"
+else
+  echo "$out" | grep -q "^entropy: SYS_GETRANDOM seeded from virtio-rng"
 fi
 echo "$out" | grep -q "selftest: user mode OK"
 echo "$out" | grep -q "dtb: .*memory (1073741824, 536870912)"

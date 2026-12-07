@@ -14,6 +14,7 @@ pub mod checksum;
 pub mod dhcp;
 pub mod dns;
 pub mod eth;
+pub mod hex;
 pub mod http;
 pub mod icmp;
 pub mod ipv4;
@@ -23,6 +24,7 @@ pub mod tcp;
 pub mod tcp_wire;
 pub mod udp;
 pub mod virtio_net;
+pub mod wget_opts;
 
 pub use stack::{Event, Stack};
 

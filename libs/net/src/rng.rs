@@ -89,6 +89,59 @@ impl ChaCha20Rng {
     }
 }
 
+/// Most bytes one entropy request may ask for (the syscall refuses more, explicitly).
+pub const MAX_REQUEST: usize = 256;
+
+/// Why the entropy pool refused a request or a seed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntropyError {
+    /// No hardware seed was ever installed (no virtio-rng, or it failed its health check). There is
+    /// no fallback: the caller must treat this as "not supported".
+    NoSource,
+    /// The seed failed [`seed_looks_random`].
+    UnhealthySeed,
+    /// A request for zero bytes or for more than [`MAX_REQUEST`].
+    BadLength,
+}
+
+/// The kernel's random-byte pool for user programs: empty until a hardware seed is installed, and
+/// then a [`ChaCha20Rng`]. It never invents a seed (no timer, no counter).
+pub struct EntropyPool {
+    rng: Option<ChaCha20Rng>,
+}
+
+impl EntropyPool {
+    pub const fn unseeded() -> Self {
+        EntropyPool { rng: None }
+    }
+
+    pub fn is_seeded(&self) -> bool {
+        self.rng.is_some()
+    }
+
+    /// Installs the hardware seed. A healthy seed given to an already seeded pool is ignored: the
+    /// first one stays (reseeding is not implemented, and replacing would not add entropy).
+    pub fn seed(&mut self, seed: [u8; 32]) -> Result<(), EntropyError> {
+        if !seed_looks_random(&seed) {
+            return Err(EntropyError::UnhealthySeed);
+        }
+        if self.rng.is_none() {
+            self.rng = Some(ChaCha20Rng::from_seed(seed));
+        }
+        Ok(())
+    }
+
+    /// Fills `out` with random bytes. Fails without writing anything when unseeded or when the
+    /// length is 0 or above [`MAX_REQUEST`].
+    pub fn fill(&mut self, out: &mut [u8]) -> Result<(), EntropyError> {
+        if out.is_empty() || out.len() > MAX_REQUEST {
+            return Err(EntropyError::BadLength);
+        }
+        self.rng.as_mut().ok_or(EntropyError::NoSource)?.fill(out);
+        Ok(())
+    }
+}
+
 /// Minimal health check for a seed from a hardware source: a seed that is all one byte value, or
 /// has fewer than 8 distinct byte values, is a stuck or absent device, not entropy.
 pub fn seed_looks_random(seed: &[u8; 32]) -> bool {

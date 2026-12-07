@@ -8,6 +8,7 @@ mod boot;
 mod console;
 mod desktop;
 mod display;
+mod entropy;
 mod fwcfg;
 mod gfx;
 mod gpu;
@@ -92,6 +93,7 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     user_selftest();
     negtest::run();
     virtio_blk::selftest();
+    entropy::init();
     netdev::selftest();
 
     #[cfg(feature = "fault-test")]

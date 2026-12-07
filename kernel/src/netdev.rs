@@ -696,6 +696,46 @@ fn http_selftest(gw: Ipv4) {
     let url = alloc::format!("http://{}:{port}/blob.bin", Ip(gw));
     run_programs(&[("wget", &[url.as_str()])], 1, 60_000);
     crate::println!("selftest: net http OK (wget through slirp)");
+    https_selftest(gw);
+}
+
+/// Fetches a file over TLS 1.3 from the host's test server (an Ed25519 certificate, authenticated
+/// by its SHA-256 pin, which the script passes through fw_cfg together with the port). The server
+/// is reached by IP, so the TLS host name comes from --sni. Without both fw_cfg entries the test
+/// says SKIPPED; a wrong pin, a failed handshake or a wrong byte count fail the boot (the script
+/// compares the byte count and CRC-32 that wget prints).
+fn https_selftest(gw: Ipv4) {
+    let mut port = [0u8; 8];
+    let mut pin = [0u8; 64];
+    let (Some(np), Some(nh)) = (
+        crate::fwcfg::read_file("opt/ferrite/https-port", &mut port),
+        crate::fwcfg::read_file("opt/ferrite/https-pin", &mut pin),
+    ) else {
+        crate::println!(
+            "selftest: net https SKIPPED: no host TLS server announced (fw_cfg opt/ferrite/https-port, https-pin)"
+        );
+        return;
+    };
+    let port = core::str::from_utf8(&port[..np])
+        .ok()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or_else(|| panic!("fw_cfg opt/ferrite/https-port is not a port number"));
+    let pin = core::str::from_utf8(&pin[..nh])
+        .ok()
+        .map(str::trim)
+        .filter(|p| p.len() == 64)
+        .unwrap_or_else(|| panic!("fw_cfg opt/ferrite/https-pin is not 64 hex digits"));
+    let url = alloc::format!("https://{}:{port}/blob.bin", Ip(gw));
+    run_programs(
+        &[(
+            "wget",
+            &["--pin", pin, "--sni", "ferrite.test", url.as_str()],
+        )],
+        1,
+        120_000,
+    );
+    crate::println!("selftest: net https OK (wget --pin, TLS 1.3 through slirp)");
 }
 
 /// Background thread: answers ARP and echo requests, renews the lease, expires cache entries, runs

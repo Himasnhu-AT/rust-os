@@ -43,6 +43,10 @@ pub const SYS_SOCK_RECV: u64 = 46;
 pub const SYS_SHUTDOWN: u64 = 47;
 pub const SYS_RESOLVE: u64 = 48;
 pub const SYS_NET_DROP: u64 = 49;
+/// a0 = user buffer, a1 = length (1..=256); fills it with random bytes from the virtio-rng-seeded
+/// CSPRNG and returns the length. -ENOTSUP when the kernel has no entropy source (no fallback),
+/// -EINVAL for a bad length, -EFAULT for a bad buffer. Open to every process (it grants no authority).
+pub const SYS_GETRANDOM: u64 = 50;
 
 /// SYS_SPAWN: bit 32 of the rights argument withholds network access from the child.
 pub const SPAWN_NO_NET: u64 = 1 << 32;
@@ -88,6 +92,7 @@ const EMFILE: u64 = (-24i64) as u64;
 const EPIPE: u64 = (-32i64) as u64;
 /// Console input was lost since the last read.
 const EOVERFLOW: u64 = (-75i64) as u64;
+const ENOTSUP: u64 = (-95i64) as u64;
 
 /// Most bytes one console_read call can be asked for.
 const CONSOLE_READ_MAX: u64 = 4096;
@@ -908,6 +913,22 @@ fn dispatch(f: &mut Frame) {
             },
             Err(e) => e,
         },
+        SYS_GETRANDOM => {
+            let mut buf = [0u8; crate::entropy::MAX];
+            let len = a1 as usize;
+            if a1 == 0 || len > buf.len() {
+                return f.x[0] = EINVAL;
+            }
+            let r = match crate::entropy::fill(&mut buf[..len]) {
+                Ok(()) if user_write(a0, &buf[..len]) => a1,
+                Ok(()) => EFAULT,
+                Err(net::rng::EntropyError::NoSource) => ENOTSUP,
+                Err(_) => EINVAL,
+            };
+            buf.fill(0);
+            core::hint::black_box(&buf);
+            r
+        }
         SYS_RESOLVE => {
             // a0/a1 = host name, a2 = timeout; returns the IPv4 address as a big-endian u32
             if !net_allowed() {

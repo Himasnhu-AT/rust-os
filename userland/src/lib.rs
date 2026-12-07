@@ -43,6 +43,7 @@ pub const SYS_SOCK_RECV: u64 = 46;
 pub const SYS_SHUTDOWN: u64 = 47;
 pub const SYS_RESOLVE: u64 = 48;
 pub const SYS_NET_DROP: u64 = 49;
+pub const SYS_GETRANDOM: u64 = 50;
 
 pub const R_SEND: u64 = 1;
 pub const R_RECV: u64 = 2;
@@ -232,6 +233,19 @@ pub mod errno {
     pub const ECONNRESET: i64 = -104;
     pub const ENOBUFS: i64 = -105;
     pub const ECONNREFUSED: i64 = -111;
+}
+
+/// Fills buf (1..=256 bytes) with random bytes from the kernel's virtio-rng-seeded generator.
+/// Err(-ENOTSUP) when the kernel has no entropy source: there is no fallback, do not invent one.
+pub fn getrandom(buf: &mut [u8]) -> Result<(), i64> {
+    let r = syscall(SYS_GETRANDOM, buf.as_mut_ptr() as u64, buf.len() as u64, 0);
+    if r == buf.len() as i64 {
+        Ok(())
+    } else if r < 0 {
+        Err(r)
+    } else {
+        Err(errno::EINVAL)
+    }
 }
 
 /// Creates a TCP socket; returns its capability handle (rights send, recv, grant, connect), or
