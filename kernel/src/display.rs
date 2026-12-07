@@ -148,6 +148,7 @@ impl Display {
                 (x1 - x0) as u32,
                 (y1 - y0) as u32,
                 self.w,
+                self.h,
             );
         }
     }

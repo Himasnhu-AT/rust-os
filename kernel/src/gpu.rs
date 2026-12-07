@@ -141,9 +141,14 @@ impl Gpu {
         true
     }
 
-    /// Pushes the rectangle (x, y, w, h) of the framebuffer, whose rows are `pitch` pixels long, to
-    /// the host display. The caller keeps the rectangle inside the scanout.
-    pub fn flush_rect(&mut self, x: u32, y: u32, w: u32, h: u32, pitch: u32) {
+    /// Copies the rectangle (x, y, w, h) of the framebuffer, whose rows are `pitch` pixels long, to
+    /// the host's copy of the scanout and then flushes the whole scanout (`scan_w` x `scan_h`).
+    /// Only the damaged rectangle is transferred (cheap), but the host is told that everything may
+    /// have changed: a host display that scales the window (QEMU's cocoa with zoom-to-fit) draws
+    /// each flushed rectangle as its own scaled crop, which at a non-integer zoom puts the pixels
+    /// around a small update, such as the pointer's, a fraction of a pixel off from the rest and
+    /// makes the text there look morphed. The caller keeps the rectangle inside the scanout.
+    pub fn flush_rect(&mut self, x: u32, y: u32, w: u32, h: u32, pitch: u32, scan_h: u32) {
         self.header(56, 0x105);
         self.put32(24, x);
         self.put32(28, y);
@@ -155,10 +160,10 @@ impl Gpu {
         self.put32(48, self.res);
         self.submit(56, 24);
         self.header(48, 0x104);
-        self.put32(24, x);
-        self.put32(28, y);
-        self.put32(32, w);
-        self.put32(36, h);
+        self.put32(24, 0);
+        self.put32(28, 0);
+        self.put32(32, pitch);
+        self.put32(36, scan_h);
         self.put32(40, self.res);
         self.submit(48, 24);
     }
