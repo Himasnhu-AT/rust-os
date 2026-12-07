@@ -74,6 +74,16 @@ echo wait-status=$?
 cat < /g/x.txt
 echo none | cat > /g/z.txt
 cat /g/z.txt
+cat /nonexistent2 2> /g/err.txt
+echo err-status=$?
+cat /g/err.txt
+cat /nonexistent3 /g/z.txt 2>&1 | wc -l
+cat /nonexistent4 >> /g/both.txt 2>&1
+cat /g/both.txt
+V=varvalue
+echo var=$V "quoted $V" 'single $V' esc\$V
+unset V
+echo $V
 rm -r /g
 rm -r docs
 rm -r /big1 /big2 /big3 /big4 /big5 /big6 /big7 /big8 /big9 /big10 /big11

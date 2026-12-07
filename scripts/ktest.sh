@@ -122,6 +122,16 @@ feeder() {
   await '$ ' && feed 'echo crlf\r\n'
   await '$ ' && feed 'echo one\necho two\n'
   await '$ '
+  # cursor keys, history and tab completion (escape sequences as a terminal sends them)
+  await '$ ' && feed 'echo hist-one\n'
+  await '$ ' && feed '\033[A\n'
+  await '$ ' && feed 'echo abd\033[Dc\n'
+  await '$ ' && feed 'xcho mid\033[H\033[3~e\033[Fdle\n'
+  await '$ ' && feed 'echo down-restores-the-draft\033[A\033[B\n'
+  await '$ ' && feed 'cat session-n\t\n'
+  await '$ ' && feed 'cat /nonexistent5 2>&1\n'
+  await '$ ' && feed 'X=viaconsole\n'
+  await '$ ' && feed 'echo $X\n'
   await '$ ' && feed "$(printf 'echo %0250d' 0)\n"
   await '$ ' && feed 'exit 0\n'
   await "login: done" 30
@@ -222,7 +232,17 @@ for l in \
   "home" "test.sh" "sh: session end" "sh: script finished with status 0" "sh-demo: shell session OK"; do
   sh_line "$l"
 done
-sh_re "^sh: unsupported expansion '[\$]H' "
+sh_line 'sh: $HOME: variable is not set'
+sh_line "err-status=1"
+sh_line "cat: /nonexistent2: no such file or directory"
+sh_line "cat: /nonexistent4: no such file or directory"
+sh_line 'var=varvalue quoted varvalue single $V esc$V'
+sh_line 'sh: $V: variable is not set'
+sh_line "2"
+# an error that was redirected never reached the console, and each message exists exactly once
+for m in nonexistent2 nonexistent4; do
+  [ "$(printf '%s\n' "$clean" | grep -cxF "cat: /$m: no such file or directory")" -eq 1 ] || { echo "boot test FAILED: /$m error not exactly once"; exit 1; }
+done
 sh_re '^\[[0-9]+\] spin$'
 sh_re '^ +[0-9]+ r +[0-9]+ spin$'
 # commands that must have been refused ran nothing
@@ -240,6 +260,15 @@ login_text "authd: serving"
 login_text "installer: created /etc/passwd, /etc/group and /etc/shadow for 4 accounts"
 login_text "Login locked: too many failed attempts, try again in "
 login_text "login: starting a session for alice"
+# line editing through the real serial line: history (up recalls and reruns), left and delete keys,
+# home and end, a draft that survives up and down, tab completion of a file name, 2>&1, variables
+[ "$(printf '%s\n' "$clean" | grep -cxF "hist-one")" -eq 2 ] || { echo "boot test FAILED: history did not rerun the command"; exit 1; }
+sh_line "abcd"
+sh_line "middle"
+sh_line "down-restores-the-draft"
+[ "$(printf '%s\n' "$clean" | grep -cxF "written by alice")" -eq 1 ] || { echo "boot test FAILED: tab completion did not finish the file name"; exit 1; }
+sh_line "cat: /nonexistent5: no such file or directory"
+sh_line "viaconsole"
 login_text "uid=1000 gid=100"
 login_text "cat: /etc/shadow: permission denied"
 login_text "sh: /etc/evil: permission denied"

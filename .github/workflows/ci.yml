@@ -25,3 +25,5 @@ jobs:
         run: KTEST_NO_RNG=1 sh scripts/ktest.sh
       - name: Fault tests (W^X, stack overflow, heap exhaustion)
         run: sh scripts/fault-tests.sh
+      - name: Power tests (PSCI shut down and restart reach QEMU)
+        run: sh scripts/power-tests.sh

@@ -6,10 +6,13 @@
 //! - FS is `fs` when the shell delegated a file-service session as capability 0, else `nofs`;
 //! - IN is `in:cap` (a stream capability), `in:null` (empty input, end of file at once) or
 //!   `in:file:PATH` (the utility opens the file itself through its session);
-//! - OUT is `out:cap`, `out:file:PATH` (truncate) or `out:append:PATH`.
+//! - OUT is `out:cap`, `out:file:PATH` (truncate) or `out:append:PATH`;
+//! - ERR is `err:cap` (the standard-error capability), `err:file:PATH`, `err:append:PATH` or
+//!   `err:out` (standard error follows wherever standard output went: `2>&1`).
 //!
 //! The capabilities that follow the file-service capability are, in order: standard input (if IN is
-//! `in:cap`), standard output (if OUT is `out:cap`), standard error (always). A utility that finds
+//! `in:cap`), standard output (if OUT is `out:cap`), standard error (always; it is the target of
+//! `err:cap` and is unused for the other ERR values). A utility that finds
 //! anything else than this exact layout refuses to run: nothing is guessed.
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -31,8 +34,8 @@ pub fn is_utility(name: &str) -> bool {
 
 /// Marks the stage header.
 pub const MARKER: &str = "stage1";
-/// Arguments before the user's own: marker, cwd, fs, in, out.
-pub const HEADER_ARGS: usize = 5;
+/// Arguments before the user's own: marker, cwd, fs, in, out, err.
+pub const HEADER_ARGS: usize = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum In {
@@ -47,12 +50,24 @@ pub enum Out {
     File { path: String, append: bool },
 }
 
+/// Where a utility's standard error goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErrOut {
+    /// The standard-error capability (the console).
+    Cap,
+    /// A file the utility opens itself through its session.
+    File { path: String, append: bool },
+    /// Wherever standard output goes (`2>&1`).
+    ToOut,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stage {
     pub cwd: String,
     pub fs: bool,
     pub stdin: In,
     pub stdout: Out,
+    pub stderr: ErrOut,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +78,7 @@ pub enum HeaderError {
     BadFs,
     BadIn,
     BadOut,
+    BadErr,
     /// A file redirect needs a file-service session.
     FileWithoutSession,
 }
@@ -75,6 +91,7 @@ impl HeaderError {
             HeaderError::BadFs => "bad session field in the stage header",
             HeaderError::BadIn => "bad input field in the stage header",
             HeaderError::BadOut => "bad output field in the stage header",
+            HeaderError::BadErr => "bad error-output field in the stage header",
             HeaderError::FileWithoutSession => "a file redirect without a file-service session",
         }
     }
@@ -99,6 +116,15 @@ impl Stage {
                 append: false,
             } => alloc::format!("out:file:{path}"),
             Out::File { path, append: true } => alloc::format!("out:append:{path}"),
+        });
+        v.push(match &self.stderr {
+            ErrOut::Cap => String::from("err:cap"),
+            ErrOut::ToOut => String::from("err:out"),
+            ErrOut::File {
+                path,
+                append: false,
+            } => alloc::format!("err:file:{path}"),
+            ErrOut::File { path, append: true } => alloc::format!("err:append:{path}"),
         });
         v.extend(user_args.iter().cloned());
         v
@@ -144,7 +170,30 @@ impl Stage {
                 }
             }
         };
-        if !fs && (matches!(stdin, In::File(_)) || matches!(stdout, Out::File { .. })) {
+        let stderr = match args[5] {
+            "err:cap" => ErrOut::Cap,
+            "err:out" => ErrOut::ToOut,
+            s => {
+                if let Some(p) = s.strip_prefix("err:file:").filter(|p| abs(p)) {
+                    ErrOut::File {
+                        path: String::from(p),
+                        append: false,
+                    }
+                } else if let Some(p) = s.strip_prefix("err:append:").filter(|p| abs(p)) {
+                    ErrOut::File {
+                        path: String::from(p),
+                        append: true,
+                    }
+                } else {
+                    return Err(HeaderError::BadErr);
+                }
+            }
+        };
+        if !fs
+            && (matches!(stdin, In::File(_))
+                || matches!(stdout, Out::File { .. })
+                || matches!(stderr, ErrOut::File { .. }))
+        {
             return Err(HeaderError::FileWithoutSession);
         }
         Ok((
@@ -153,6 +202,7 @@ impl Stage {
                 fs,
                 stdin,
                 stdout,
+                stderr,
             },
             args[HEADER_ARGS..].to_vec(),
         ))
@@ -199,6 +249,7 @@ mod tests {
             fs,
             stdin,
             stdout,
+            stderr: ErrOut::Cap,
         }
     }
 
@@ -236,6 +287,48 @@ mod tests {
             ),
             &[],
         );
+        for err in [
+            ErrOut::ToOut,
+            ErrOut::File {
+                path: "/e r".into(),
+                append: false,
+            },
+            ErrOut::File {
+                path: "/e".into(),
+                append: true,
+            },
+        ] {
+            let mut st = stage(true, In::Cap, Out::Cap);
+            st.stderr = err;
+            roundtrip(&st, &["x"]);
+        }
+    }
+
+    #[test]
+    fn hostile_error_fields_are_refused() {
+        let bad = |e: &str, want: HeaderError| {
+            assert_eq!(
+                Stage::decode(&["stage1", "/", "fs", "in:cap", "out:cap", e]).unwrap_err(),
+                want
+            )
+        };
+        for e in [
+            "",
+            "err:",
+            "err:file:",
+            "err:file:rel",
+            "err:append:rel",
+            "err:cap ",
+            "stderr",
+            "err:out:x",
+        ] {
+            bad(e, HeaderError::BadErr);
+        }
+        assert_eq!(
+            Stage::decode(&["stage1", "/", "nofs", "in:cap", "out:cap", "err:file:/x"])
+                .unwrap_err(),
+            HeaderError::FileWithoutSession
+        );
     }
 
     #[test]
@@ -244,40 +337,43 @@ mod tests {
         bad(&[], HeaderError::NotAStage);
         bad(&["-l"], HeaderError::NotAStage);
         bad(
-            &["x", "/", "fs", "in:cap", "out:cap"],
+            &["x", "/", "fs", "in:cap", "out:cap", "err:cap"],
             HeaderError::NotAStage,
         );
         bad(
-            &["stage1", "rel", "fs", "in:cap", "out:cap"],
+            &["stage1", "rel", "fs", "in:cap", "out:cap", "err:cap"],
             HeaderError::BadCwd,
         );
         bad(
-            &["stage1", "/", "yes", "in:cap", "out:cap"],
+            &["stage1", "/", "yes", "in:cap", "out:cap", "err:cap"],
             HeaderError::BadFs,
         );
-        bad(&["stage1", "/", "fs", "in:", "out:cap"], HeaderError::BadIn);
         bad(
-            &["stage1", "/", "fs", "in:file:rel", "out:cap"],
+            &["stage1", "/", "fs", "in:", "out:cap", "err:cap"],
             HeaderError::BadIn,
         );
         bad(
-            &["stage1", "/", "fs", "in:cap", "out:file:"],
+            &["stage1", "/", "fs", "in:file:rel", "out:cap", "err:cap"],
+            HeaderError::BadIn,
+        );
+        bad(
+            &["stage1", "/", "fs", "in:cap", "out:file:", "err:cap"],
             HeaderError::BadOut,
         );
         bad(
-            &["stage1", "/", "fs", "in:cap", "out:append:x"],
+            &["stage1", "/", "fs", "in:cap", "out:append:x", "err:cap"],
             HeaderError::BadOut,
         );
         bad(
-            &["stage1", "/", "fs", "in:cap", "stdout"],
+            &["stage1", "/", "fs", "in:cap", "stdout", "err:cap"],
             HeaderError::BadOut,
         );
         bad(
-            &["stage1", "/", "nofs", "in:file:/x", "out:cap"],
+            &["stage1", "/", "nofs", "in:file:/x", "out:cap", "err:cap"],
             HeaderError::FileWithoutSession,
         );
         bad(
-            &["stage1", "/", "nofs", "in:cap", "out:file:/x"],
+            &["stage1", "/", "nofs", "in:cap", "out:file:/x", "err:cap"],
             HeaderError::FileWithoutSession,
         );
     }

@@ -334,8 +334,10 @@ fn quoting_and_status_expansion() {
     assert_eq!(t.out("echo '$?' \"\\$?\""), "$? $?\n");
     // a literal backslash before an expansion is not an escape of the dollar sign
     assert_eq!(t.out("echo \"\\\\$?\""), "\\0\n");
-    t.fails("echo $HOME", 2, "unsupported expansion '$H'");
+    t.fails("echo $HOME", 2, "$HOME: variable is not set");
     t.fails("echo $", 2, "unsupported expansion '$'");
+    t.fails("echo $1", 2, "unsupported expansion '$1'");
+    t.fails("echo ${HOME}", 2, "${...} are not supported");
     t.fails("echo $!", 2, "no background job");
     t.fails("echo $(date)", 2, "syntax error");
     // wildcards: a pattern that matches nothing is an error, never a literal
@@ -347,8 +349,168 @@ fn quoting_and_status_expansion() {
     t.fails("echo \u{60}x\u{60}", 2, "backticks");
     assert_eq!(t.out("echo '*' \"?\" '(' \"[\""), "* ? ( [\n");
     // a bad word stops the whole pipeline before anything runs
-    t.fails("echo made > /nope1 | echo $HOME", 2, "unsupported");
+    t.fails("echo made > /nope1 | echo $HOME", 2, "variable is not set");
     assert!(t.sys.stat("/nope1").is_err());
+}
+
+#[test]
+fn standard_error_redirects() {
+    let mut t = T::new();
+    let msg = "cat: /missing: no such file or directory\n";
+    // 2> truncates and sends only errors to the file; the console stays quiet
+    t.out("echo old > /e");
+    let (s, o) = t.run("cat /missing 2> /e");
+    assert_eq!((s, o.as_str()), (1, ""));
+    assert_eq!(t.file("/e"), msg.as_bytes());
+    // 2>> appends
+    let (_, o) = t.run("cat /missing 2>> /e");
+    assert_eq!(o, "");
+    assert_eq!(t.file("/e"), format!("{msg}{msg}").as_bytes());
+    // regular output still goes to stdout when only errors are redirected
+    t.out("echo fine > /f");
+    let (s, o) = t.run("cat /f /missing 2> /e");
+    assert_eq!((s, o.as_str()), (1, "fine\n"));
+    assert_eq!(t.file("/e"), msg.as_bytes());
+    // > file 2>&1 shares one file, in order
+    let (_, o) = t.run("cat /f /missing > /both 2>&1");
+    assert_eq!(o, "");
+    assert_eq!(t.file("/both"), format!("fine\n{msg}").as_bytes());
+    // 2>&1 into a pipe: the next stage reads the error text
+    assert_eq!(t.out("cat /missing 2>&1 | wc -l"), "1\n");
+    // without 2>&1 the error goes to the console and the pipe stays empty
+    let (_, o) = t.run("cat /missing | wc -l");
+    assert_eq!(o, format!("{msg}0\n"));
+    // 2>&1 with nothing redirected keeps going to the console
+    let (_, o) = t.run("cat /missing 2>&1");
+    assert_eq!(o, msg);
+    // the last statement about standard error wins
+    let (_, o) = t.run("cat /missing 2> /e 2>&1");
+    assert_eq!(o, msg);
+    // errors the shell itself finds (a bad redirect target) still stop the command
+    t.fails("cat /f 2> /nodir/x", 1, "/nodir/x");
+    // standard error redirects work for a pipeline stage independently
+    t.out("echo data | cat /missing - 2> /e2 | wc -c");
+    assert_eq!(t.file("/e2"), msg.as_bytes());
+    // the header the utility gets says so
+    t.out("cat /f 2>&1");
+    assert_eq!(
+        t.sys.started.last().unwrap().2.stderr,
+        utilspec::ErrOut::ToOut
+    );
+}
+
+#[test]
+fn ambiguous_standard_error_redirects_are_refused() {
+    let mut t = T::new();
+    // 2>&1 before the > it should follow would mean "the old standard output"
+    t.fails("cat /f 2>&1 > /o", 2, "must come after");
+    assert!(t.sys.stat("/o").is_err(), "nothing was created");
+    // two separate opens of one file would overwrite each other
+    t.fails("cat /f > /o 2> /o", 2, "both go to /o");
+    t.fails("cat /f >> /o 2>> /o", 2, "both go to /o");
+    assert!(t.sys.stat("/o").is_err());
+    // a built-in has no redirects at all
+    t.fails("cd / 2> /o", 2, "cannot be redirected");
+    t.fails("cat 2>&1 >&2", 2, "'>&2'");
+}
+
+#[test]
+fn file_name_completion() {
+    let mut t = T::new();
+    t.out("mkdir /d /d/sub /d/.hid; touch /d/apple /d/avocado /d/banana /d/.dot '/d/a b' /d/sub/inner");
+    let mut c = |cwd: &str, w: &str| ush::complete::candidates(&mut t.sys, cwd, w).unwrap();
+    assert_eq!(c("/", "d/a"), ["d/apple", "d/avocado"]);
+    assert_eq!(c("/d", "a"), ["apple", "avocado"]);
+    assert_eq!(c("/d", "ap"), ["apple"]);
+    assert_eq!(c("/", "/d/b"), ["/d/banana"]);
+    // directories end in a slash; everything in a directory with an empty prefix, sorted
+    assert_eq!(c("/", "d"), ["d/"]);
+    assert_eq!(c("/", "d/"), ["d/apple", "d/avocado", "d/banana", "d/sub/"]);
+    assert_eq!(c("/", "d/sub/"), ["d/sub/inner"]);
+    // hidden names only when asked for; names that need quoting are never offered
+    assert_eq!(c("/d", "."), [".dot", ".hid/"]);
+    assert_eq!(c("/d", ""), ["apple", "avocado", "banana", "sub/"]);
+    // nothing matches, or the directory is missing, or the word is not a plain one
+    assert!(c("/d", "zzz").is_empty());
+    assert!(c("/d", "a'").is_empty());
+    assert!(c("/d", "a$").is_empty());
+    assert!(ush::complete::candidates(&mut t.sys, "/", "d/sub/inner/x").is_err());
+    assert!(ush::complete::candidates(&mut t.sys, "/", "nodir/a").is_err());
+}
+
+#[test]
+fn variables() {
+    let mut t = T::new();
+    assert_eq!(t.out("X=hello; echo $X"), "hello\n");
+    assert_eq!(t.out("echo \"$X, world\" '$X'"), "hello, world $X\n");
+    // quoting and escaping decide what the value is; expansions are never split into words
+    t.out("Y=\"a   b\"");
+    assert_eq!(t.out("echo $Y"), "a   b\n");
+    assert_eq!(t.sys.started.last().unwrap().1, ["a   b"]);
+    t.out("echo $Y $Y");
+    assert_eq!(t.sys.started.last().unwrap().1, ["a   b", "a   b"]);
+    // a value can use another variable and the status; the name ends at the first other character
+    assert_eq!(t.out("Z=$X-$?; echo $Z"), "hello-0\n");
+    assert_eq!(t.out("echo $X.txt $X/y"), "hello.txt hello/y\n");
+    assert_eq!(t.out("N1=one; N_2=two; echo $N1$N_2"), "onetwo\n");
+    // reassigning, empty values, set and unset
+    t.out("X=new");
+    assert_eq!(t.out("echo $X"), "new\n");
+    t.out("E=");
+    assert_eq!(t.out("echo \"[$E]\""), "[]\n");
+    assert_eq!(
+        t.out("set"),
+        "X=new\nY=a   b\nZ=hello-0\nN1=one\nN_2=two\nE=\n"
+    );
+    t.out("unset E X");
+    t.fails("echo $X", 2, "$X: variable is not set");
+    t.fails("unset X", 1, "X: variable is not set");
+    t.fails("unset", 2, "usage");
+    t.fails("set a", 2, "takes no arguments");
+    // a variable can name a file for a redirect or an operand
+    t.out("F=/vf; echo content > $F");
+    assert_eq!(t.file("/vf"), b"content\n");
+    assert_eq!(t.out("cat $F"), "content\n");
+    // an unquoted wildcard in a value is stored as typed, never matched against files
+    t.out("W=*");
+    assert_eq!(t.out("echo $W"), "*\n");
+    // escaping the dollar sign
+    assert_eq!(t.out("echo \\$Y"), "$Y\n");
+    assert_eq!(t.out("echo \"\\$Y\""), "$Y\n");
+}
+
+#[test]
+fn variable_assignments_are_strict() {
+    let mut t = T::new();
+    t.fails("X=1 echo hi", 2, "must be a command of its own");
+    t.fails("X=1 | cat", 2, "must be a command of its own");
+    t.fails("echo a | X=1", 2, "must be a command of its own");
+    t.fails("X=1 > /o", 2, "must be a command of its own");
+    t.fails("X=1 &", 2, "must be a command of its own");
+    assert!(t.sys.stat("/o").is_err());
+    // not a valid name: it is simply a command that does not exist
+    t.fails("1X=3", 127, "command not found");
+    t.fails("-a=3", 127, "command not found");
+    // a quoted word is never an assignment
+    t.fails("'X=1'", 127, "command not found");
+    t.fails("\"X\"=1", 127, "command not found");
+    // limits are errors, not truncation
+    let long = "v".repeat(ush::VAR_VALUE_MAX + 1);
+    t.fails(&format!("V={long}"), 2, "longer than 256 bytes");
+    t.out(&format!("V={}", "v".repeat(ush::VAR_VALUE_MAX)));
+    let name = "n".repeat(ush::VAR_NAME_MAX + 1);
+    t.fails(&format!("{name}=1"), 127, "command not found");
+    for i in 0..ush::VARS_MAX - 1 {
+        t.out(&format!("A{i}=1"));
+    }
+    t.fails("OVER=1", 2, "too many variables");
+    // an existing variable can still change at the limit, and unsetting makes room
+    t.out("V=short");
+    t.out("unset V");
+    // a failing expansion in the value leaves the variable as it was
+    t.out("K=1");
+    t.fails("K=$NOPE", 2, "NOPE: variable is not set");
+    assert_eq!(t.out("echo $K"), "1\n");
 }
 
 #[test]
@@ -361,8 +523,7 @@ fn syntax_errors_are_explicit() {
         ("| echo", "syntax error"),
         ("echo a & &", "syntax error"),
         ("echo a >&2", "'>&2'"),
-        ("echo a 2> /x", "standard error"),
-        ("echo a 2>&1", "standard error"),
+        ("echo a 2>", "syntax error"),
         ("> /x", "needs a command"),
         ("echo a && && echo b", "syntax error"),
     ] {
