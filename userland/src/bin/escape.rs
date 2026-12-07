@@ -9,23 +9,22 @@
 use fsproto::wire::{EACCES, EINVAL, EPERM, O_CREATE, O_READ, O_WRITE};
 use sandbox::{Class, SYSTEM_PROGRAMS};
 use userland::fs::{Fs, FsError};
+use core::sync::atomic::{AtomicU32, Ordering};
 use userland::*;
 
 const APP_UID: u32 = 10000;
 const EBADF_SYS: i64 = -9;
 const EPERM_SYS: i64 = -1;
 
-static mut ATTEMPTS: u32 = 0;
+static ATTEMPTS: AtomicU32 = AtomicU32::new(0);
 
 fn fail(code: u64, what: &str) -> ! {
     uprintln!("escape: FAILED check {code}: {what}");
     exit(code)
 }
 
-/// Counts one attempt (a single thread, so a plain counter is enough).
 fn attempt() {
-    // SAFETY: this program has one thread; nothing else reads or writes ATTEMPTS.
-    unsafe { ATTEMPTS += 1 };
+    ATTEMPTS.fetch_add(1, Ordering::Relaxed);
 }
 
 fn refused<T>(r: Result<T, FsError>, errno: i32, code: u64, what: &str) {
@@ -151,8 +150,7 @@ pub extern "C" fn _start(_ptr: usize, _len: usize) -> ! {
             fail(35, "a handle it was never given exists");
         }
     }
-    // SAFETY: single thread, see attempt().
-    let n = unsafe { ATTEMPTS };
+    let n = ATTEMPTS.load(Ordering::Relaxed);
     uprintln!("escape: all {n} attempts to get out were refused as specified");
     exit(0)
 }
