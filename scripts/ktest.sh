@@ -3,7 +3,13 @@
 # Add "--features fault-test" style checks separately. Exit status is the kernel's semihosting status.
 set -eu
 cd "$(dirname "$0")/.."
-cargo kbuild
+# KTEST_PROFILE=release boots the release image (overflow checks on, optimised); the default is debug.
+profile=${KTEST_PROFILE:-debug}
+case "$profile" in
+  debug) cargo kbuild ;;
+  release) cargo kbuild --release ;;
+  *) echo "ktest: KTEST_PROFILE must be debug or release, got '$profile'"; exit 1 ;;
+esac
 # A zeroed 8 MiB raw disk is attached as virtio-blk. KTEST_NO_DISK=1 boots without a disk instead and
 # then requires the kernel's explicit "virtio-blk SKIPPED" line; there is no other way to skip the disk test.
 dir=$(mktemp -d)
@@ -64,7 +70,7 @@ mkfifo "$fifo"
 exec 3<>"$fifo" # keeps the write end open for the whole run, so QEMU never sees end of input
 # shellcheck disable=SC2086
 timeout 240 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -nographic -semihosting $disk_args $net_args $rng_args $fw_args \
-  -append "ferrite.login-test=1" -kernel target/aarch64-unknown-none-softfloat/debug/kernel <"$fifo" >"$log" 2>&1 &
+  -append "ferrite.login-test=1" -kernel target/aarch64-unknown-none-softfloat/$profile/kernel <"$fifo" >"$log" 2>&1 &
 qpid=$!
 
 # await TEXT SECONDS: waits for the next occurrence of TEXT in the log after the previous one

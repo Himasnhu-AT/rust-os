@@ -1,0 +1,23 @@
+name: Release
+on:
+  push: { tags: ["v*"] }
+permissions: { contents: write }
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: "1.97.0", targets: aarch64-unknown-none-softfloat, components: "rust-src,llvm-tools" }
+      - name: The tag must match the kernel version
+        run: |
+          ver=$(sed -n 's/^version = "\(.*\)"$/\1/p' kernel/Cargo.toml | head -n 1)
+          [ "${GITHUB_REF_NAME}" = "v$ver" ] || { echo "tag ${GITHUB_REF_NAME} does not match kernel/Cargo.toml version $ver"; exit 1; }
+      - name: Build, then rebuild from a clean export and compare
+        run: sh scripts/release.sh --verify
+      - name: Publish
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          prerelease=""
+          case "${GITHUB_REF_NAME}" in *-*) prerelease="--prerelease" ;; esac
+          gh release create "${GITHUB_REF_NAME}" dist/* $prerelease --title "Ferrite OS ${GITHUB_REF_NAME}" --notes-file CHANGELOG.md

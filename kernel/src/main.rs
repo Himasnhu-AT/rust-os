@@ -54,6 +54,7 @@ impl IrqSafeHeap {
 
 // SAFETY: forwards to LockedHeap (which upholds the GlobalAlloc contract) with IRQs masked.
 unsafe impl GlobalAlloc for IrqSafeHeap {
+    // SAFETY: the caller upholds the GlobalAlloc::alloc contract; forwarded unchanged with IRQs masked.
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         let d = sched::irq_save();
         // SAFETY: same contract as the caller's.
@@ -61,6 +62,7 @@ unsafe impl GlobalAlloc for IrqSafeHeap {
         sched::irq_restore(d);
         p
     }
+    // SAFETY: the caller upholds the GlobalAlloc::dealloc contract; forwarded unchanged with IRQs masked.
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         let d = sched::irq_save();
         // SAFETY: same contract as the caller's.

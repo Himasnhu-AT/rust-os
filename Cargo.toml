@@ -21,6 +21,8 @@ lto = true
 codegen-units = 1
 panic = "abort"
 debug = 1
+# Arithmetic overflow is a bug, not a wrap: release images keep the checks (a panic is fail-stop with panic = "abort").
+overflow-checks = true
 
 [profile.dev]
 opt-level = 2
