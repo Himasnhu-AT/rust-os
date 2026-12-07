@@ -20,6 +20,10 @@ pub enum Kind {
     Terminal,
     Monitor,
     About,
+    Files,
+    Editor,
+    Calculator,
+    Settings,
 }
 
 impl Kind {
@@ -28,18 +32,23 @@ impl Kind {
             Kind::Terminal => "Terminal",
             Kind::Monitor => "System Monitor",
             Kind::About => "About Ferrite",
+            Kind::Files => "Files",
+            Kind::Editor => "Text Editor",
+            Kind::Calculator => "Calculator",
+            Kind::Settings => "Settings",
         }
     }
 }
 
 /// The dock entries: label, the app it opens (`None` = not available yet).
-pub const DOCK: [(&str, Option<Kind>); 6] = [
+pub const DOCK: [(&str, Option<Kind>); 7] = [
     ("Terminal", Some(Kind::Terminal)),
     ("Monitor", Some(Kind::Monitor)),
     ("About", Some(Kind::About)),
-    ("Files", None),
-    ("Editor", None),
-    ("Settings", None),
+    ("Files", Some(Kind::Files)),
+    ("Editor", Some(Kind::Editor)),
+    ("Settings", Some(Kind::Settings)),
+    ("Calculator", Some(Kind::Calculator)),
 ];
 
 #[derive(Clone, Debug)]
@@ -145,6 +154,13 @@ pub enum Key {
     Escape,
     Up,
     Down,
+    Left,
+    Right,
+    Home,
+    End,
+    Delete,
+    PageUp,
+    PageDown,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -222,6 +238,7 @@ pub struct Desk {
     pub(crate) my: i32,
     grab: Grab,
     pub term: TermBuf,
+    pub(crate) apps: crate::appwin::AppState,
     pub(crate) fonts: Fonts,
     pub(crate) pointer: Pointer,
     pub(crate) version: &'static str,
@@ -270,6 +287,7 @@ impl Desk {
             my: h / 2,
             grab: Grab::None,
             term: TermBuf::new(),
+            apps: crate::appwin::AppState::new("/", apps::settings::Settings::default()),
             fonts: Self::fonts_for(scale),
             pointer: Self::pointer_for(scale),
             version,
@@ -441,6 +459,7 @@ impl Desk {
             return;
         }
         self.user = None;
+        self.session_started("/"); // forget the signed-in user's applications
         self.events.push(Event::LoggedOut);
         // begin_login only fails without an authenticator, checked above
         let _ = self.begin_login();
@@ -488,6 +507,17 @@ impl Desk {
             Kind::About if wide => (col_x, y0 + mh + 24, aw, ah),
             Kind::Monitor => (self.w - mw - 24, y0 + 32, mw, mh),
             Kind::About => (24 + 32, y0 + 64, aw, ah),
+            Kind::Files | Kind::Editor | Kind::Calculator | Kind::Settings => {
+                // cascaded, each kind at its own offset so they do not hide each other
+                let (w, h) = crate::appwin::app_size(kind);
+                let n = match kind {
+                    Kind::Files => 0,
+                    Kind::Editor => 1,
+                    Kind::Calculator => 2,
+                    _ => 3,
+                };
+                (96 + 36 * n, y0 + 24 + 28 * n, w, h)
+            }
         };
         let w = w.min(self.w - 16).max(MIN_WIN_W.min(self.w - 16));
         let h = h
@@ -835,6 +865,9 @@ impl Desk {
             }
             let w = &self.wins[top];
             self.grab = Grab::Move(mx - w.x, my - w.y);
+        } else {
+            let kind = self.wins[top].kind;
+            self.app_click(kind, mx, my);
         }
     }
 
@@ -954,6 +987,11 @@ impl Desk {
 
     /// Opens an app window, or raises it if it is already open (restoring it when minimised).
     pub fn open(&mut self, k: Kind) {
+        self.open_window(k);
+        self.app_opened(k);
+    }
+
+    fn open_window(&mut self, k: Kind) {
         self.tracked(|d| {
             if let Some(i) = d.wins.iter().position(|w| w.kind == k) {
                 let mut w = d.wins.remove(i);
@@ -1026,7 +1064,7 @@ impl Desk {
             self.set_popup(Popup::None);
             return true;
         }
-        false
+        self.app_key(key, m)
     }
 
     /// Tells the desk the modifier keys changed: releasing Alt commits the switcher.
@@ -1116,6 +1154,8 @@ impl Desk {
             Key::Tab => {}
             Key::Up | Key::Down if !locked => self.login.step_selection(key == Key::Down),
             Key::Up | Key::Down => {}
+            Key::Left | Key::Right | Key::Home | Key::End | Key::Delete => {}
+            Key::PageUp | Key::PageDown => {}
             Key::Escape => {
                 self.login.wipe_password();
                 self.login.notice = None;
@@ -1231,7 +1271,7 @@ impl Desk {
     pub fn tick(&mut self, now_ms: u64, gather: impl FnOnce() -> Stats) {
         self.now_ms = now_ms;
         self.run_pending();
-        let on = (now_ms / 500).is_multiple_of(2);
+        let on = !self.blink_enabled() || (now_ms / 500).is_multiple_of(2);
         if on != self.caret_on {
             self.caret_on = on;
             match self.mode {

@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "apps"
+version = "0.1.0"
+dependencies = [
+ "deskproto",
+ "fsproto",
+]
+
+[[package]]
 name = "audio"
 version = "0.1.0"
 
@@ -29,11 +37,17 @@ name = "conin"
 version = "0.1.0"
 
 [[package]]
+name = "deskproto"
+version = "0.1.0"
+
+[[package]]
 name = "deskui"
 version = "0.1.0"
 dependencies = [
+ "apps",
  "audio",
  "authd",
+ "deskproto",
  "gfx",
  "perm",
  "power",
@@ -90,13 +104,15 @@ dependencies = [
 name = "kernel"
 version = "0.0.3"
 dependencies = [
+ "apps",
  "authd",
  "blkdev",
  "conin",
+ "deskproto",
  "deskui",
  "elf",
  "fdt",
- "fsh",
+ "fsproto",
  "gfx",
  "kvm",
  "linked_list_allocator",
@@ -105,7 +121,6 @@ dependencies = [
  "pipe",
  "psinfo",
  "sandbox",
- "session",
  "spawnargs",
  "spin",
  "utilspec",

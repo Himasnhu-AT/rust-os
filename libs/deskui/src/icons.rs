@@ -103,7 +103,7 @@ pub fn dock_icon<S: AsRef<[u32]> + AsMut<[u32]>>(
                 a * 200 / 255,
             );
         }
-        _ => {
+        5 => {
             // Settings: a gear
             tile(c, x, y, rgb(150, 156, 176), rgb(96, 102, 124), a);
             const DIR: [(i32, i32); 8] = [
@@ -124,6 +124,25 @@ pub fn dock_icon<S: AsRef<[u32]> + AsMut<[u32]>>(
                 c.capsule16(x0, y0, x1, y1, t(46), w, a);
             }
             c.ring16(cx, cy, f(10), t(50), w, a);
+        }
+        _ => {
+            // Calculator: a display and a grid of keys
+            tile(c, x, y, rgb(126, 108, 232), rgb(78, 62, 176), a);
+            c.rrect_aa(x + 14, y + 12, 28, 10, 3, w, a, Corners::ALL);
+            for r in 0..2 {
+                for k in 0..3 {
+                    c.rrect_aa(
+                        x + 14 + k * 10,
+                        y + 27 + r * 9,
+                        8,
+                        7,
+                        2,
+                        w,
+                        a * 200 / 255,
+                        Corners::ALL,
+                    );
+                }
+            }
         }
     }
 }

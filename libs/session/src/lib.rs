@@ -126,6 +126,8 @@ impl Terminal {
             Key::Up => self.history(term, true),
             Key::Down => self.history(term, false),
             Key::Escape => {}
+            Key::Left | Key::Right | Key::Home | Key::End | Key::Delete => {}
+            Key::PageUp | Key::PageDown => {}
             Key::Char(c) if mods.ctrl => match c.to_ascii_lowercase() {
                 'l' => term.clear(),
                 'c' => {

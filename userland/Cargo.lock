@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "apps"
+version = "0.1.0"
+dependencies = [
+ "deskproto",
+ "fsproto",
+]
+
+[[package]]
 name = "audio"
 version = "0.1.0"
 
@@ -19,11 +27,17 @@ name = "authproto"
 version = "0.1.0"
 
 [[package]]
+name = "deskproto"
+version = "0.1.0"
+
+[[package]]
 name = "deskui"
 version = "0.1.0"
 dependencies = [
+ "apps",
  "audio",
  "authd",
+ "deskproto",
  "gfx",
  "perm",
  "power",
@@ -144,6 +158,7 @@ version = "0.1.0"
 dependencies = [
  "authd",
  "authproto",
+ "deskproto",
  "fsproto",
  "lineedit",
  "linked_list_allocator",

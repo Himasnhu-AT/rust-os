@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+mod appwin;
 pub mod clock;
 mod desk;
 pub mod gx;

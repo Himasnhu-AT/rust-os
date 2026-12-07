@@ -194,7 +194,7 @@ echo "$out" | tr -d '\r' | grep -qxF "argcheck:"
 # headless compositor scene rendered on aarch64 through wm + gfx; the checksum is the one the host tests pin
 echo "$out" | grep -q "wm-demo: compositor scene checksum 5d7959f4ab195aef OK"
 # the desktop (deskui: anti-aliased fonts, windows, dock, pointer) rendered on aarch64; same checksum as the host test
-echo "$out" | grep -q "wm-demo: desktop scene checksum 9ac3c6787fa8add1 OK"
+echo "$out" | grep -q "wm-demo: desktop scene checksum 15a3f0163f0e4a31 OK"
 # scripted shell session (sh-demo stores userland/sh/session.sh as /test.sh, sh runs it): every line is an
 # exact, whole-line match; the pids and tick counts in the ps lines are matched as numbers
 # the serial console ends lines with CR LF; printf (not echo) keeps backslashes in the output intact
@@ -247,6 +247,8 @@ login_text "sh: line too long (at most 200 characters); not run"
 login_text "login: session ended (status 0)"
 login_text "login-demo: login session OK"
 login_text "selftest: login OK"
+# the desktop Terminal's path without a display: kernel link to deskd, EL0 sh on pipes as alice, file requests, identity
+echo "$out" | grep -q "selftest: desktop session OK"
 # unknown user and wrong password answer identically (5 refusals: ghost + four wrong passwords)
 [ "$(printf '%s\n' "$clean" | grep -c '^Login incorrect$')" -ge 5 ] || { echo "boot test FAILED: expected 5 refusals"; exit 1; }
 # the development passwords are never echoed or logged

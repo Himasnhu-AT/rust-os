@@ -1,0 +1,116 @@
+//! The kernel's end of the link to `deskd`, the EL0 session daemon (see `libs/deskproto`).
+//!
+//! The kernel creates two pipes, starts the daemon with their far ends as capabilities 0 (commands
+//! in) and 1 (events out), and keeps the near ends. The desktop loop must never wait for a process,
+//! so everything here uses the pipes' non-blocking calls: frames that do not fit are queued in an
+//! outbox (bounded) and sent on the next call.
+use crate::ipc::{self, Cap, Obj};
+use crate::pipe::{self, Poll};
+use alloc::{string::String, sync::Arc, vec::Vec};
+use deskproto::{Framer, FromDeskd, Message, ToDeskd};
+
+/// Most bytes waiting for the daemon before the link is declared stuck.
+const MAX_OUTBOX: usize = 64 * 1024;
+/// Most bytes taken from the pipe per call, so a chatty shell cannot starve the desktop's repaints.
+const MAX_READ_PER_POLL: usize = 16 * 1024;
+
+pub struct Link {
+    /// The daemon's process id.
+    pub pid: u32,
+    cmd: Arc<pipe::End>,
+    events: Arc<pipe::End>,
+    outbox: Vec<u8>,
+    framer: Framer,
+}
+
+/// Starts the daemon. An error is a boot-time bug (no memory, program missing).
+pub fn spawn() -> Result<Link, String> {
+    let (cmd_r, cmd_w) = pipe::create().ok_or("no memory for the command pipe")?;
+    let (ev_r, ev_w) = pipe::create().ok_or("no memory for the event pipe")?;
+    let caps = alloc::vec![
+        Cap {
+            obj: Obj::Pipe(cmd_r),
+            rights: ipc::R_RECV,
+            badge: 0,
+        },
+        Cap {
+            obj: Obj::Pipe(ev_w),
+            rights: ipc::R_SEND,
+            badge: 0,
+        },
+    ];
+    let image = crate::proc::find_program("deskd").ok_or("the deskd program is not embedded")?;
+    let pid = crate::proc::spawn_elf(
+        "deskd",
+        image,
+        caps,
+        &[],
+        crate::sched::Origin::Kernel,
+        true,
+    )
+    .map_err(|e| alloc::format!("cannot start deskd: {e}"))?;
+    Ok(Link {
+        pid,
+        cmd: cmd_w,
+        events: ev_r,
+        outbox: Vec::new(),
+        framer: Framer::new(),
+    })
+}
+
+impl Link {
+    /// Queues a message and sends what the pipe takes.
+    pub fn send(&mut self, m: &ToDeskd) -> Result<(), String> {
+        let bytes = m
+            .encode()
+            .map_err(|e| alloc::format!("cannot encode a message: {e:?}"))?;
+        if self.outbox.len() + bytes.len() > MAX_OUTBOX {
+            return Err(String::from(
+                "the session daemon is not reading its commands",
+            ));
+        }
+        self.outbox.extend_from_slice(&bytes);
+        self.flush()
+    }
+
+    fn flush(&mut self) -> Result<(), String> {
+        while !self.outbox.is_empty() {
+            match pipe::try_write(&self.cmd, &self.outbox) {
+                Ok(0) => break, // full: the rest goes next time
+                Ok(n) => {
+                    self.outbox.drain(..n);
+                }
+                Err(e) => return Err(alloc::format!("the session daemon is gone ({e:?})")),
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends queued bytes and collects the messages that arrived. An error means the daemon ended
+    /// or sent something that is not a frame: the link cannot be used afterwards.
+    pub fn poll(&mut self, out: &mut Vec<FromDeskd>) -> Result<(), String> {
+        self.flush()?;
+        let mut buf = [0u8; 512];
+        let mut taken = 0;
+        while taken < MAX_READ_PER_POLL {
+            match pipe::try_read(&self.events, &mut buf) {
+                Poll::Data(n) => {
+                    taken += n;
+                    self.framer.push(&buf[..n]);
+                    loop {
+                        match self.framer.pop::<FromDeskd>() {
+                            Ok(Some(m)) => out.push(m),
+                            Ok(None) => break,
+                            Err(e) => {
+                                return Err(alloc::format!("the daemon sent a bad frame ({e:?})"));
+                            }
+                        }
+                    }
+                }
+                Poll::Empty => return Ok(()),
+                Poll::Eof => return Err(String::from("the session daemon exited")),
+            }
+        }
+        Ok(())
+    }
+}

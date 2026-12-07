@@ -91,6 +91,7 @@ fn main() {
         "authd",
         "login",
         "login-demo",
+        "deskd",
         "netcheck",
         "nc",
         "host",

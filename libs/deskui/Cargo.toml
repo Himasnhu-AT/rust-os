@@ -11,6 +11,8 @@ authd = { path = "../authd", version = "0.1.0" }
 perm = { path = "../perm", version = "0.1.0" }
 power = { path = "../power", version = "0.1.0" }
 audio = { path = "../audio", version = "0.1.0" }
+apps = { path = "../apps", version = "0.1.0" }
+deskproto = { path = "../deskproto", version = "0.1.0" }
 
 [lints]
 workspace = true

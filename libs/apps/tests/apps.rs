@@ -1,0 +1,334 @@
+//! The editor and the file manager against a small in-memory file service.
+use apps::editor::Editor;
+use apps::files::{Act, Files, join, parent};
+use apps::xfer::MAX_FILE;
+use deskproto::{FsRep, FsReq, MAX_DATA};
+use fsproto::wire::{EACCES, ENOENT};
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+struct Fake {
+    files: BTreeMap<String, Vec<u8>>,
+    dirs: Vec<String>,
+}
+
+impl Fake {
+    fn new() -> Fake {
+        let mut f = Fake {
+            dirs: vec!["/".into(), "/home".into(), "/home/alice".into()],
+            ..Fake::default()
+        };
+        f.files
+            .insert("/home/alice/a.txt".into(), b"hello\nworld\n".to_vec());
+        f.files
+            .insert("/home/alice/big.bin".into(), vec![b'x'; 2000]);
+        f.files.insert("/home/alice/secret".into(), b"s".to_vec());
+        f
+    }
+    fn names(&self, dir: &str) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .files
+            .keys()
+            .chain(self.dirs.iter())
+            .filter(|p| p.as_str() != "/" && parent(p) == dir)
+            .map(|p| p.rsplit('/').next().unwrap().to_string())
+            .collect();
+        v.sort();
+        v
+    }
+    fn serve(&mut self, req: FsReq) -> FsRep {
+        match req {
+            FsReq::Stat { path } => {
+                if let Some(d) = self.files.get(&path) {
+                    FsRep::Stat {
+                        size: d.len() as u64,
+                        dir: false,
+                        mode: 0o644,
+                    }
+                } else if self.dirs.contains(&path) {
+                    FsRep::Stat {
+                        size: 0,
+                        dir: true,
+                        mode: 0o755,
+                    }
+                } else {
+                    FsRep::Err(ENOENT)
+                }
+            }
+            FsReq::Entry { path, index } => {
+                if !self.dirs.contains(&path) {
+                    return FsRep::Err(ENOENT);
+                }
+                FsRep::Entry(self.names(&path).get(index as usize).cloned())
+            }
+            FsReq::Read { path, offset, len } => match self.files.get(&path) {
+                Some(d) => {
+                    let s = (offset as usize).min(d.len());
+                    let e = (s + len as usize).min(d.len());
+                    FsRep::Data(d[s..e].to_vec())
+                }
+                None => FsRep::Err(ENOENT),
+            },
+            FsReq::Write {
+                path,
+                offset,
+                truncate,
+                data,
+            } => {
+                if path.ends_with("/secret") {
+                    return FsRep::Err(EACCES);
+                }
+                let f = self.files.entry(path).or_default();
+                if truncate {
+                    f.clear();
+                }
+                assert_eq!(f.len() as u64, offset, "chunks arrive in order");
+                f.extend_from_slice(&data);
+                FsRep::Wrote(data.len() as u32)
+            }
+            FsReq::Mkdir { path } => {
+                if self.dirs.contains(&path) {
+                    return FsRep::Err(-17);
+                }
+                self.dirs.push(path);
+                FsRep::Done
+            }
+            FsReq::Remove { path } => {
+                if self.files.remove(&path).is_some() {
+                    FsRep::Done
+                } else if let Some(i) = self.dirs.iter().position(|d| *d == path) {
+                    self.dirs.remove(i);
+                    FsRep::Done
+                } else {
+                    FsRep::Err(ENOENT)
+                }
+            }
+        }
+    }
+}
+
+/// Runs a request chain to its end.
+fn run_files(fs: &mut Fake, f: &mut Files, first: Option<FsReq>) {
+    let mut next = first;
+    let mut guard = 0;
+    while let Some(r) = next {
+        guard += 1;
+        assert!(guard < 1000, "the chain does not end");
+        let rep = fs.serve(r);
+        next = f.reply(rep);
+    }
+}
+
+fn run_editor(fs: &mut Fake, e: &mut Editor, first: FsReq) {
+    let mut next = Some(first);
+    while let Some(r) = next {
+        let rep = fs.serve(r);
+        next = e.reply(rep);
+    }
+}
+
+#[test]
+fn path_helpers() {
+    assert_eq!(join("/", "a"), "/a");
+    assert_eq!(join("/home", "a"), "/home/a");
+    assert_eq!(parent("/home/alice"), "/home");
+    assert_eq!(parent("/home"), "/");
+    assert_eq!(parent("/"), "/");
+}
+
+#[test]
+fn listing_navigation_and_activation() {
+    let mut fs = Fake::new();
+    let mut f = Files::new("/home/alice");
+    let r = f.refresh();
+    run_files(&mut fs, &mut f, r);
+    let names: Vec<&str> = f.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["a.txt", "big.bin", "secret"]);
+    assert_eq!(f.entries[1].size, 2000);
+    assert_eq!(f.sel, Some(0));
+    // up to /home: a folder
+    let r = f.go_up();
+    run_files(&mut fs, &mut f, r);
+    assert_eq!(f.cwd, "/home");
+    assert!(f.entries[0].dir && f.entries[0].name == "alice");
+    // enter it again
+    match f.activate() {
+        Act::Request(r) => run_files(&mut fs, &mut f, Some(r)),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(f.cwd, "/home/alice");
+    f.select(0);
+    assert_eq!(f.activate(), Act::Edit("/home/alice/a.txt".into()));
+    // a failing listing keeps the old folder and says why
+    let r = f.list("/nowhere");
+    run_files(&mut fs, &mut f, r);
+    assert_eq!(f.cwd, "/home/alice");
+    assert!(f.status.contains("no such file"), "{}", f.status);
+    assert!(!f.busy());
+}
+
+#[test]
+fn new_folder_and_delete() {
+    let mut fs = Fake::new();
+    let mut f = Files::new("/home/alice");
+    let r = f.refresh();
+    run_files(&mut fs, &mut f, r);
+    for want in ["New Folder", "New Folder 2"] {
+        let r = f.new_folder();
+        run_files(&mut fs, &mut f, r);
+        assert!(f.entries.iter().any(|e| e.name == want), "{want}");
+    }
+    let i = f
+        .entries
+        .iter()
+        .position(|e| e.name == "New Folder")
+        .unwrap();
+    f.select(i);
+    let r = f.delete_selected();
+    run_files(&mut fs, &mut f, r);
+    assert!(!f.entries.iter().any(|e| e.name == "New Folder"));
+}
+
+#[test]
+fn a_busy_manager_refuses_a_second_request() {
+    let mut f = Files::new("/");
+    assert!(f.refresh().is_some());
+    assert!(f.refresh().is_none());
+    assert!(f.new_folder().is_none());
+}
+
+#[test]
+fn large_folders_are_cut_and_said_so() {
+    let mut fs = Fake::new();
+    for i in 0..250 {
+        fs.files.insert(format!("/home/alice/f{i:03}"), vec![]);
+    }
+    let mut f = Files::new("/home/alice");
+    let r = f.refresh();
+    run_files(&mut fs, &mut f, r);
+    assert_eq!(f.entries.len(), apps::files::MAX_ENTRIES);
+    assert!(f.status.contains("cut"), "{}", f.status);
+}
+
+#[test]
+fn editor_loads_edits_and_saves_across_chunks() {
+    let mut fs = Fake::new();
+    let mut e = Editor::new("/home/alice/new.txt");
+    let r = e.open("/home/alice/a.txt");
+    run_editor(&mut fs, &mut e, r);
+    assert_eq!(e.text(), "hello\nworld\n");
+    assert_eq!(e.lines().len(), 3);
+    assert!(!e.dirty);
+    // edit: go to the end of the first line and add text, split a line, join it back
+    e.down();
+    e.end();
+    for c in " again".chars() {
+        assert!(e.type_char(c));
+    }
+    e.newline();
+    e.type_char('x');
+    e.backspace();
+    e.backspace();
+    assert_eq!(e.text(), "hello\nworld again\n");
+    assert!(e.dirty);
+    let r = e.save().unwrap();
+    run_editor(&mut fs, &mut e, r);
+    assert!(!e.dirty, "{}", e.status);
+    assert_eq!(fs.files["/home/alice/a.txt"], e.text().into_bytes());
+    // a file of several chunks round-trips
+    let big: String = (0..60)
+        .map(|l| format!("line {l:02} {}\n", "x".repeat(50)))
+        .collect();
+    assert!(big.len() > 3 * MAX_DATA);
+    let mut e2 = Editor::new("/home/alice/long.txt");
+    for ch in big.chars() {
+        if ch == '\n' {
+            e2.newline();
+        } else {
+            e2.type_char(ch);
+        }
+    }
+    let r = e2.save().unwrap();
+    run_editor(&mut fs, &mut e2, r);
+    assert!(
+        fs.files["/home/alice/long.txt"] == big.as_bytes(),
+        "saved text differs"
+    );
+    let mut e3 = Editor::new("/x");
+    let r = e3.open("/home/alice/long.txt");
+    run_editor(&mut fs, &mut e3, r);
+    assert!(
+        e3.text().as_bytes() == big.as_bytes(),
+        "loaded text differs"
+    );
+}
+
+#[test]
+fn editor_refuses_what_it_cannot_edit() {
+    let mut fs = Fake::new();
+    fs.files.insert("/home/alice/bin".into(), vec![0, 1, 2]);
+    fs.files
+        .insert("/home/alice/crlf".into(), b"a\r\nb".to_vec());
+    fs.files.insert("/home/alice/latin".into(), vec![0xe9]);
+    fs.files
+        .insert("/home/alice/huge".into(), vec![b'a'; MAX_FILE + 1]);
+    for (name, why) in [
+        ("bin", "control"),
+        ("crlf", "control"),
+        ("latin", "UTF-8"),
+        ("huge", "larger"),
+        ("missing", "no such file"),
+    ] {
+        let mut e = Editor::new("/x");
+        let r = e.open(&format!("/home/alice/{name}"));
+        run_editor(&mut fs, &mut e, r);
+        assert!(e.status.contains(why), "{name}: {}", e.status);
+        assert!(!e.busy());
+        assert_eq!(e.text(), "", "{name} leaves an empty document");
+    }
+    // a refused save reports it and keeps the text and the dirty flag
+    let mut e = Editor::new("/home/alice/secret");
+    e.type_char('q');
+    let r = e.save().unwrap();
+    run_editor(&mut fs, &mut e, r);
+    assert!(
+        e.dirty && e.status.contains("permission denied"),
+        "{}",
+        e.status
+    );
+    // typing while a transfer runs is refused
+    let r = e.open("/home/alice/a.txt");
+    assert!(!e.type_char('z'));
+    run_editor(&mut fs, &mut e, r);
+}
+
+#[test]
+fn cursor_movement_and_scrolling() {
+    let mut e = Editor::new("/x");
+    e.set_text("ab\n\ncdefgh".as_bytes()).unwrap();
+    e.end();
+    assert_eq!(e.col, 2);
+    e.right();
+    assert_eq!((e.row, e.col), (1, 0));
+    e.down();
+    e.end();
+    e.up();
+    assert_eq!(
+        (e.row, e.col),
+        (1, 0),
+        "the column is clamped to the shorter line"
+    );
+    e.left();
+    assert_eq!((e.row, e.col), (0, 2));
+    e.delete();
+    assert_eq!(e.text(), "ab\ncdefgh");
+    e.page(10, true);
+    assert_eq!(e.row, 1);
+    e.scroll_to_cursor(1, 3);
+    assert_eq!(e.top, 1);
+    e.end();
+    e.scroll_to_cursor(1, 3);
+    assert_eq!(e.left, 4);
+    e.tab();
+    assert_eq!(e.lines()[1], "cdefgh  ");
+}

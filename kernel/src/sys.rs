@@ -1,7 +1,6 @@
 //! Bridge between the shell (fsh) and the kernel: time, memory, processes, power, kernel log.
-use crate::mm::{self, frame};
+use crate::mm;
 use alloc::{string::String, vec::Vec};
-use fsh::{Host, MemInfo, Proc};
 
 /// PL031 real-time clock on the QEMU virt machine (seconds since the Unix epoch).
 const RTC: usize = mm::mmio(0x0901_0000);
@@ -26,90 +25,6 @@ pub fn unix_time() -> u64 {
     // SAFETY: the RTC data register is a device MMIO word inside the kernel's mapped device region.
     let v = unsafe { core::ptr::read_volatile(RTC as *const u32) };
     v as u64
-}
-
-pub struct KernelHost {
-    pub screen: (u32, u32),
-    /// The desktop's windows as processes; kernel threads are added when the list is asked for.
-    pub procs: Vec<Proc>,
-    pub killed: Vec<u32>,
-}
-
-/// Kernel threads as the processes `ps` shows (pid 500 + thread id), then the kernel itself.
-fn kernel_procs() -> Vec<Proc> {
-    crate::sched::snapshot()
-        .into_iter()
-        .map(|(id, name, st, ticks)| Proc {
-            pid: 500 + id,
-            name,
-            state: match st {
-                crate::sched::State::Running | crate::sched::State::Ready => 'R',
-                crate::sched::State::Sleeping(_) | crate::sched::State::Blocked => 'S',
-                crate::sched::State::Dead => 'Z',
-            },
-            mem_kib: 64 + ticks / 1000,
-        })
-        .chain(core::iter::once(Proc {
-            pid: 1,
-            name: "kernel".into(),
-            state: 'R',
-            mem_kib: 1024,
-        }))
-        .collect()
-}
-
-impl Host for KernelHost {
-    fn uptime_ms(&self) -> u64 {
-        crate::desktop::uptime_ms()
-    }
-    fn unix_time(&self) -> u64 {
-        unix_time()
-    }
-    fn mem(&self) -> MemInfo {
-        let (free, total) = (frame::free_count(), frame::total());
-        MemInfo {
-            total_kib: (total * mm::PAGE / 1024) as u64,
-            free_kib: (free * mm::PAGE / 1024) as u64,
-            heap_used_kib: (crate::ALLOC.used() / 1024) as u64,
-            heap_total_kib: (mm::HEAP_FRAMES * mm::PAGE / 1024) as u64,
-        }
-    }
-    fn screen(&self) -> (u32, u32) {
-        self.screen
-    }
-    fn kernel_log(&self) -> Vec<String> {
-        crate::sched::without_irq(|| KLOG.lock().clone())
-    }
-    fn processes(&self) -> Vec<Proc> {
-        let mut all = self.procs.clone();
-        all.extend(kernel_procs());
-        all
-    }
-    fn kill(&mut self, pid: u32) -> bool {
-        if pid > 1 && self.processes().iter().any(|p| p.pid == pid) {
-            self.killed.push(pid);
-            true
-        } else {
-            false
-        }
-    }
-    fn power(&mut self, reboot: bool) {
-        // PSCI does not return on success; a failure is reported to the log and the shell goes on
-        let e = if reboot {
-            crate::power::restart()
-        } else {
-            crate::power::power_off()
-        };
-        klog(&alloc::format!("power request failed: {e}"));
-    }
-    fn spawn_demo(&mut self, name: &str) -> Result<u32, String> {
-        crate::proc::spawn_demo(name)
-            .map(|id| 500 + id)
-            .map_err(|e| alloc::format!("{e}"))
-    }
-    fn sleep_ms(&mut self, ms: u64) {
-        crate::sched::sleep_ms(ms);
-    }
 }
 
 static LOGIN_TEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

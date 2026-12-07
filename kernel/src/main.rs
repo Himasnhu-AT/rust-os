@@ -6,6 +6,8 @@ extern crate alloc;
 
 mod boot;
 mod console;
+mod deskd;
+mod deskd_selftest;
 mod desktop;
 mod display;
 mod fwcfg;
@@ -471,6 +473,8 @@ fn ipc_selftest() {
         "the shell session did not finish"
     );
     login_selftest();
+    deskd_selftest::run();
+    settle();
     // headless compositor: renders the wm demo scene into a heap framebuffer and checks its checksum
     let ok_wm = syscall::EXITS_OK.load(Relaxed);
     proc::spawn_demo("wmdemo").unwrap_or_else(|e| panic!("spawn wmdemo: {e}"));
