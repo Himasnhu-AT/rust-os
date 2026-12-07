@@ -112,6 +112,16 @@ pub struct Vfs {
     pins: BTreeMap<Ino, u32>,
     /// Extra protected paths added with [Vfs::protect] (normalized, absolute), beside [SYSTEM_PATHS].
     extra_protected: Vec<String>,
+    /// While set, every path this Vfs resolves is resolved *beneath* this directory (see
+    /// [Vfs::enter_confinement]). Private: only the confinement calls change it.
+    scope: Option<Ino>,
+}
+
+/// What [Vfs::enter_confinement] changed, to be given back to [Vfs::leave_confinement].
+#[must_use = "a confinement that is not left stays in force"]
+pub struct Confinement {
+    prev_scope: Option<Ino>,
+    prev_cred: Option<Cred>,
 }
 
 /// Paths that can never be removed or moved (nor replaced by a rename or link), whoever asks and
@@ -206,7 +216,56 @@ impl Vfs {
             used: 0,
             pins: BTreeMap::new(),
             extra_protected: Vec::new(),
+            scope: None,
         }
+    }
+
+    /// Confines every path operation of this Vfs to the subtree of directory `root` and makes
+    /// `cred` the identity operations are performed as, until [Vfs::leave_confinement]. While
+    /// confined (the "beneath" rules; nothing else can name a node outside `root`):
+    /// - a path starting with "/" is Errno::Inval; the working directory ("cwd" arguments) is
+    ///   itself relative to `root`, "/" meaning `root`;
+    /// - a ".." that would step above `root` is Errno::Access (never clamped);
+    /// - a symbolic link with an absolute target, or whose relative target steps above `root`, is
+    ///   Errno::Access when it is followed (the link itself can still be examined and removed);
+    /// - more than 8 links in one resolution is Errno::Loop;
+    /// - a hard link whose source is outside `root` or not owned by `cred` is Errno::Perm;
+    /// - chmod beyond the nine permission bits is Errno::Inval, and chown to an id other than the
+    ///   credential's own is Errno::Perm;
+    /// - a directory some confinement holds as root can be neither removed nor replaced
+    ///   ([Vfs::pin] it: its inode number could otherwise be reused for an unrelated directory).
+    ///
+    /// Fails with NotDir (or NoEnt) when `root` is not a directory.
+    pub fn enter_confinement(&mut self, root: Ino, cred: Cred) -> Res<Confinement> {
+        if !matches!(self.node(root)?.kind, Kind::Dir { .. }) {
+            return Err(Errno::NotDir);
+        }
+        let saved = Confinement {
+            prev_scope: self.scope,
+            prev_cred: self.cred,
+        };
+        self.scope = Some(root);
+        self.cred = Some(cred);
+        Ok(saved)
+    }
+
+    /// Ends the confinement entered by [Vfs::enter_confinement], restoring what it replaced.
+    pub fn leave_confinement(&mut self, saved: Confinement) {
+        self.scope = saved.prev_scope;
+        self.cred = saved.prev_cred;
+    }
+
+    /// Runs `f` confined (see [Vfs::enter_confinement]) and leaves the confinement afterwards.
+    pub fn confined<R>(&mut self, root: Ino, cred: Cred, f: impl FnOnce(&mut Vfs) -> R) -> Res<R> {
+        let saved = self.enter_confinement(root, cred)?;
+        let r = f(self);
+        self.leave_confinement(saved);
+        Ok(r)
+    }
+
+    /// The directory the current confinement is beneath, if any.
+    pub fn confinement_root(&self) -> Option<Ino> {
+        self.scope
     }
 
     /// Protects one more path (and every directory above it, so it cannot be moved away inside
@@ -236,7 +295,8 @@ impl Vfs {
     /// True when the directory entry (parent, name) is where a protected path lives.
     fn slot_protected(&self, parent: Ino, name: &str) -> bool {
         self.protected_list().any(|q| {
-            q != "/" && matches!(self.split_parent("/", q), Ok((p, n)) if p == parent && n == name)
+            q != "/"
+                && matches!(self.split_parent_with(None, None, "/", q), Ok((p, n)) if p == parent && n == name)
         })
     }
 
@@ -253,7 +313,7 @@ impl Vfs {
             })
         ) && self
             .protected_list()
-            .any(|q| matches!(self.resolve("/", q, true), Ok(i) if i == ino))
+            .any(|q| matches!(self.resolve_with(None, None, "/", q, true), Ok(i) if i == ino))
     }
 
     /// Whether path names a protected entry itself (last symlink not followed): by its directory
@@ -349,27 +409,40 @@ impl Vfs {
     /// on every directory) are made as [`Vfs::cred`]; none when it is `None`. Services acting for
     /// a user can also use resolve_as.
     pub fn resolve(&self, cwd: &str, path: &str, follow_last: bool) -> Res<Ino> {
-        self.resolve_with(self.cred.as_ref(), cwd, path, follow_last)
+        self.resolve_with(self.cred.as_ref(), self.scope, cwd, path, follow_last)
     }
 
     /// Like resolve, but cred needs search (execute) permission on every directory a component is
     /// looked up in, symlink targets and ".." included; denial is Errno::Access. The final node
     /// itself needs no permission to be found.
     pub fn resolve_as(&self, cred: &Cred, cwd: &str, path: &str, follow_last: bool) -> Res<Ino> {
-        self.resolve_with(Some(cred), cwd, path, follow_last)
+        self.resolve_with(Some(cred), self.scope, cwd, path, follow_last)
     }
 
+    /// The one resolver. `beneath` = Some(root) is the confined mode of [Vfs::enter_confinement]:
+    /// resolution starts at root, an absolute path is Inval, and nothing that would leave root is
+    /// followed (Access). None starts at inode 0 and clamps ".." at it.
     fn resolve_with(
         &self,
         cred: Option<&Cred>,
+        beneath: Option<Ino>,
         cwd: &str,
         path: &str,
         follow_last: bool,
     ) -> Res<Ino> {
+        let base = match beneath {
+            Some(root) => {
+                if path.starts_with('/') {
+                    return Err(Errno::Inval);
+                }
+                root
+            }
+            None => 0,
+        };
         if path.is_empty() {
             return Err(Errno::NoEnt);
         }
-        let mut stack: Vec<Ino> = vec![0];
+        let mut stack: Vec<Ino> = vec![base];
         let mut queue: VecDeque<String> = VecDeque::new();
         if !path.starts_with('/') {
             for c in cwd.split('/') {
@@ -396,6 +469,8 @@ impl Vfs {
                 ".." => {
                     if stack.len() > 1 {
                         stack.pop();
+                    } else if beneath.is_some() {
+                        return Err(Errno::Access);
                     }
                     continue;
                 }
@@ -415,6 +490,9 @@ impl Vfs {
                     return Err(Errno::Loop);
                 }
                 if t.starts_with('/') {
+                    if beneath.is_some() {
+                        return Err(Errno::Access);
+                    }
                     stack = vec![0];
                 }
                 for comp in t.rsplit('/') {
@@ -429,15 +507,24 @@ impl Vfs {
 
     /// Splits a path into (parent directory inode, final name) for creation/removal.
     pub fn split_parent(&self, cwd: &str, path: &str) -> Res<(Ino, String)> {
-        self.split_parent_with(self.cred.as_ref(), cwd, path)
+        self.split_parent_with(self.cred.as_ref(), self.scope, cwd, path)
     }
 
     /// split_parent with search permission checked on the way to the parent (see resolve_as).
     pub fn split_parent_as(&self, cred: &Cred, cwd: &str, path: &str) -> Res<(Ino, String)> {
-        self.split_parent_with(Some(cred), cwd, path)
+        self.split_parent_with(Some(cred), self.scope, cwd, path)
     }
 
-    fn split_parent_with(&self, cred: Option<&Cred>, cwd: &str, path: &str) -> Res<(Ino, String)> {
+    fn split_parent_with(
+        &self,
+        cred: Option<&Cred>,
+        beneath: Option<Ino>,
+        cwd: &str,
+        path: &str,
+    ) -> Res<(Ino, String)> {
+        if beneath.is_some() && path.starts_with('/') {
+            return Err(Errno::Inval);
+        }
         let trimmed = path.trim_end_matches('/');
         if trimmed.is_empty() {
             return Err(if path.is_empty() {
@@ -457,7 +544,7 @@ impl Vfs {
         if name.len() > MAX_NAME {
             return Err(Errno::NameTooLong);
         }
-        let parent = self.resolve_with(cred, cwd, dir, true)?;
+        let parent = self.resolve_with(cred, beneath, cwd, dir, true)?;
         self.entries(parent)?;
         Ok((parent, name.to_string()))
     }
@@ -722,8 +809,20 @@ impl Vfs {
     /// Hard link (files only).
     pub fn link(&mut self, cwd: &str, existing: &str, newpath: &str) -> Res<()> {
         self.check_replaceable(cwd, newpath)?;
-        let src = self.resolve(cwd, existing, false)?;
+        let src = match self.resolve(cwd, existing, false) {
+            // confined: a source that cannot be named beneath the root is a file outside it
+            Err(Errno::Access | Errno::Inval) if self.scope.is_some() => {
+                return Err(Errno::Perm);
+            }
+            other => other?,
+        };
         if matches!(self.node(src)?.kind, Kind::Dir { .. }) {
+            return Err(Errno::Perm);
+        }
+        let src_uid = self.node(src)?.uid;
+        if self.scope.is_some() && self.cred.is_none_or(|c| c.uid() != src_uid) {
+            // a file inside the root that belongs to someone else (it may be a name for a file
+            // outside the root made by privileged code) is not ours to link
             return Err(Errno::Perm);
         }
         let (p, name) = self.split_parent(cwd, newpath)?;
@@ -872,6 +971,9 @@ impl Vfs {
         if !self.entries(ino)?.is_empty() {
             return Err(Errno::NotEmpty);
         }
+        if self.pins.contains_key(&ino) {
+            return Err(Errno::Perm); // the root of a confinement
+        }
         self.need_may_remove(p, ino)?;
         self.entries_mut(p)?.remove(&name);
         let now = self.now;
@@ -888,6 +990,9 @@ impl Vfs {
         let (fp, fname) = self.split_parent(cwd, from)?;
         let ino = *self.entries(fp)?.get(&fname).ok_or(Errno::NoEnt)?;
         let (tp, tname) = self.split_parent(cwd, to)?;
+        if self.pins.contains_key(&ino) && matches!(self.node(ino)?.kind, Kind::Dir { .. }) {
+            return Err(Errno::Perm); // the root of a confinement is not moved
+        }
         self.need_may_remove(fp, ino)?;
         self.need_dir_write(tp)?;
         if let Some(&existing) = self.entries(tp)?.get(&tname) {
@@ -912,6 +1017,9 @@ impl Vfs {
                 return Ok(());
             }
             let ex_dir = matches!(self.node(existing)?.kind, Kind::Dir { .. });
+            if ex_dir && self.pins.contains_key(&existing) {
+                return Err(Errno::Perm); // the root of a confinement is not replaced
+            }
             match (is_dir, ex_dir) {
                 (true, false) => return Err(Errno::NotDir),
                 (false, true) => return Err(Errno::IsDir),
@@ -946,6 +1054,9 @@ impl Vfs {
         if let Some(c) = self.cred {
             return self.chmod_as(&c, ino, mode);
         }
+        if self.scope.is_some() && mode & !perm::MODE_MASK != 0 {
+            return Err(Errno::Inval);
+        }
         let now = self.now;
         let n = self.node_mut(ino)?;
         n.mode = mode & 0o7777;
@@ -957,6 +1068,9 @@ impl Vfs {
         let ino = self.resolve(cwd, path, true)?;
         if let Some(c) = self.cred {
             return self.chown_as(&c, ino, uid, gid);
+        }
+        if self.scope.is_some() {
+            return Err(Errno::Perm);
         }
         let now = self.now;
         let n = self.node_mut(ino)?;
@@ -1016,6 +1130,12 @@ impl Vfs {
         uid: Option<u32>,
         gid: Option<u32>,
     ) -> Res<()> {
+        if self.scope.is_some()
+            && (uid.is_some_and(|u| u != cred.uid()) || gid.is_some_and(|g| g != cred.gid()))
+        {
+            // confined: ids other than the session's own never appear on a file
+            return Err(Errno::Perm);
+        }
         let m = self.meta(ino)?;
         let (u, g) = (uid.unwrap_or(m.uid), gid.unwrap_or(m.gid));
         perm::may_chown(cred, &m, u, g).map_err(|_| Errno::Perm)?;
