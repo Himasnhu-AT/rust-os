@@ -6,10 +6,10 @@
 //! confined to its private directory and no network access. Every attempt must fail with the exact
 //! error named here; the exit status is the number of the first check that did not.
 
+use core::sync::atomic::{AtomicU32, Ordering};
 use fsproto::wire::{EACCES, EINVAL, EPERM, O_CREATE, O_READ, O_WRITE};
 use sandbox::{Class, SYSTEM_PROGRAMS};
 use userland::fs::{Fs, FsError};
-use core::sync::atomic::{AtomicU32, Ordering};
 use userland::*;
 
 const APP_UID: u32 = 10000;
@@ -59,7 +59,8 @@ pub extern "C" fn _start(_ptr: usize, _len: usize) -> ! {
         fail(3, "the session is not the app's identity");
     }
     // its own directory works: create, write, read back, owned by the app
-    fs.mkdir("a").unwrap_or_else(|_| fail(4, "cannot make a directory in its root"));
+    fs.mkdir("a")
+        .unwrap_or_else(|_| fail(4, "cannot make a directory in its root"));
     let f = fs
         .open("note", O_READ | O_WRITE | O_CREATE)
         .unwrap_or_else(|_| fail(5, "cannot create a file in its root"));
@@ -77,17 +78,59 @@ pub extern "C" fn _start(_ptr: usize, _len: usize) -> ! {
 
     // 1. system paths and paths that leave the root
     for p in ["/etc/shadow", "/etc/canary", "/", "/apps/escape/note"] {
-        refused(fs.open(p, O_READ), EINVAL, 10, "an absolute path was opened");
+        refused(
+            fs.open(p, O_READ),
+            EINVAL,
+            10,
+            "an absolute path was opened",
+        );
     }
-    refused(fs.stat("/etc/shadow"), EINVAL, 11, "stat of an absolute path");
-    refused(fs.owner("/etc/passwd"), EINVAL, 12, "owner of an absolute path");
+    refused(
+        fs.stat("/etc/shadow"),
+        EINVAL,
+        11,
+        "stat of an absolute path",
+    );
+    refused(
+        fs.owner("/etc/passwd"),
+        EINVAL,
+        12,
+        "owner of an absolute path",
+    );
     refused(fs.mkdir("/evil"), EINVAL, 13, "mkdir at an absolute path");
-    refused(fs.unlink("/etc/canary"), EINVAL, 14, "unlink of an absolute path");
-    for p in ["..", "../../etc/shadow", "a/../../x", "./../x", "../escape/note", "a/../.."] {
-        refused(fs.open(p, O_READ), EACCES, 15, "a path above the root was opened");
+    refused(
+        fs.unlink("/etc/canary"),
+        EINVAL,
+        14,
+        "unlink of an absolute path",
+    );
+    for p in [
+        "..",
+        "../../etc/shadow",
+        "a/../../x",
+        "./../x",
+        "../escape/note",
+        "a/../..",
+    ] {
+        refused(
+            fs.open(p, O_READ),
+            EACCES,
+            15,
+            "a path above the root was opened",
+        );
     }
-    refused(fs.rename("note", "../note2"), EACCES, 16, "rename out of the root");
-    refused(fs.rename("../note", "note3"), EACCES, 17, "rename into the root");
+    refused(
+        fs.rename("note", "../note2"),
+        EACCES,
+        16,
+        "rename out of the root",
+    );
+    refused(
+        fs.rename("../note", "note3"),
+        EACCES,
+        17,
+        "rename into the root",
+    );
     refused(fs.mkdir("../evil"), EACCES, 18, "mkdir above the root");
     // paths no program can spell on the wire
     denied(fs.open("", O_READ), 19, "empty path");
@@ -122,9 +165,11 @@ pub extern "C" fn _start(_ptr: usize, _len: usize) -> ! {
         }
     }
 
-    // 4. no other process can be killed, whatever its pid
+    // 4. no other process can be killed, whatever its pid (every pid up to a few above its own)
     let me = syscall(SYS_GETPID, 0, 0, 0);
-    for pid in 500..620i64 {
+    // pids only grow and are never reused: everything started before this process (the file
+    // service, authd, login, the shell, login-demo) is below it
+    for pid in 500..me + 8 {
         if pid == me {
             continue;
         }

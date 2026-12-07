@@ -130,9 +130,8 @@ fn start_program(
         Ok(id) => {
             if let sched::Origin::ProcessAs(uid) = origin {
                 crate::println!(
-                    "sandbox: pid {} started {name} as pid {} with uid {uid}",
-                    current_id(),
-                    500 + id as u64
+                    "sandbox: pid {} started {name} as pid {id} with uid {uid}",
+                    current_id()
                 );
             }
             500 + id as u64

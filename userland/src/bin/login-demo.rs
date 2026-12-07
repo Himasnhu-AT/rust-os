@@ -74,7 +74,10 @@ fn prepare_app(control: &Control, fs: &Fs, ep: u64) -> u64 {
     let canary = fs
         .open("/etc/canary", O_WRITE | O_CREATE)
         .unwrap_or_else(|_| fail("cannot create the canary"));
-    check(canary.write(0, b"CANARY").is_ok(), "cannot write the canary");
+    check(
+        canary.write(0, b"CANARY").is_ok(),
+        "cannot write the canary",
+    );
     drop(canary);
     check(
         fs.chmod("/etc/canary", 0o600).is_ok(),
