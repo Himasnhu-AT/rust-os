@@ -127,6 +127,8 @@ pub enum SpawnError {
     TooManyProcesses,
     /// The sandbox policy refused the spawn.
     Denied(sandbox::Deny),
+    /// The job's memory quota refused the process image.
+    Quota(sandbox::quota::Refused),
 }
 
 impl core::fmt::Display for SpawnError {
@@ -139,6 +141,7 @@ impl core::fmt::Display for SpawnError {
             SpawnError::NoMemory => write!(f, "out of memory"),
             SpawnError::TooManyProcesses => write!(f, "too many processes"),
             SpawnError::Denied(d) => write!(f, "refused by the sandbox policy: {d}"),
+            SpawnError::Quota(r) => write!(f, "refused by the job memory quota: {r:?}"),
         }
     }
 }
@@ -176,6 +179,7 @@ fn spawn_fail(e: sched::SpawnFail) -> SpawnError {
         sched::SpawnFail::Full => SpawnError::TooManyProcesses,
         sched::SpawnFail::NoMemory => SpawnError::NoMemory,
         sched::SpawnFail::Denied(d) => SpawnError::Denied(d),
+        sched::SpawnFail::Quota(r) => SpawnError::Quota(r),
     }
 }
 
@@ -240,6 +244,7 @@ pub fn spawn_elf(
         }
         (at, (at, args.len()))
     };
+    let image_pages = space.owned_pages();
     sched::spawn_user(
         name,
         space,
@@ -249,6 +254,7 @@ pub fn spawn_elf(
             args: user_args,
             confined: utilspec::is_utility(name),
             net_ok,
+            image_pages,
         },
         caps,
         origin,

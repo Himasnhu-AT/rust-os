@@ -342,38 +342,59 @@ fn sandbox_selftest() {
     settle();
     let frames = mm::frame::free_count();
     let denied = |i: usize| syscall::SPAWN_DENIALS[i].load(Relaxed);
-    let before = [denied(0), denied(1), denied(2), denied(3)];
+    let before = [
+        denied(0),
+        denied(1),
+        denied(2),
+        denied(3),
+        denied(4),
+        denied(5),
+    ];
+    let quota0 = syscall::QUOTA_DENIALS.load(Relaxed);
     let ok0 = syscall::EXITS_OK.load(Relaxed);
     proc::spawn_demo("sandbox-probe").unwrap_or_else(|e| panic!("spawn sandbox-probe: {e}"));
     let t0 = desktop::uptime_ms();
-    // sandbox-probe (system), its unprivileged copy and hello exit with status 0; the bomb's children are killed
-    while desktop::uptime_ms() < t0 + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + 3 {
+    // sandbox-probe (system), its unprivileged copy, hello, the process started as a user and its
+    // child, and the no-network probe and its child exit with status 0; the bomb's children are killed
+    const FINISHERS: u32 = 7;
+    while desktop::uptime_ms() < t0 + 20_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + FINISHERS {
         irq::wait();
     }
     assert_eq!(
         syscall::EXITS_OK.load(Relaxed),
-        ok0 + 3,
+        ok0 + FINISHERS,
         "the sandbox probe did not finish"
     );
     settle();
     let d = |i: usize| denied(i) - before[i];
-    // 5 system programs, each twice (plain and with arguments); one refusal ends the bomb; the dive
-    // chain ends with one depth refusal
+    // 5 system programs, each twice (plain and with arguments), plus one asked for as a user; one
+    // refusal ends the bomb; the dive chain ends with one depth refusal
     assert_eq!(
         d(0),
-        2 * sandbox::SYSTEM_PROGRAMS.len() as u32,
+        2 * sandbox::SYSTEM_PROGRAMS.len() as u32 + 1,
         "system program refusals"
     );
     assert_eq!(d(1), 1, "depth refusals");
     assert_eq!(d(2), 1, "job limit refusals");
     assert_eq!(d(3), 0, "reserve refusals");
     assert_eq!(
+        d(4),
+        4,
+        "refusals of a uid change by an unprivileged process"
+    );
+    assert_eq!(d(5), 1, "refusals of a uid that is no account");
+    assert_eq!(
+        syscall::QUOTA_DENIALS.load(Relaxed) - quota0,
+        1,
+        "the user's memory bomb ends with exactly one quota refusal"
+    );
+    assert_eq!(
         mm::frame::free_count(),
         frames,
         "the sandbox probe leaked frames"
     );
     println!(
-        "selftest: sandbox OK (system programs refused, spawn bomb and spawn chain stopped, no leaks)"
+        "selftest: sandbox OK (system programs refused, spawn bomb and spawn chain stopped, uid changes only by a system process, memory bomb stopped by the job quota, no leaks)"
     );
 }
 

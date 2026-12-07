@@ -6,14 +6,14 @@
 //! - the programs in [SYSTEM_PROGRAMS] can be started only by a `System` process and are then `System`
 //!   themselves; any other program started by a `System` process becomes a `Session` process (the
 //!   root of a new *job*); a process of a lower class can only start processes of its own class;
-//! - the uid is inherited unchanged (nothing in this step can change it);
+//! - the uid is inherited unchanged; only a system process can start a child as another uid
+//!   ([spawn_check_as]);
 //! - an unprivileged process may be at most [MAX_SPAWN_DEPTH] spawns below a system process, its job
 //!   (the process it descends from that a system process started, with all its descendants) may hold
 //!   at most [MAX_JOB_PROCS] live processes, and unprivileged spawns stop [SYSTEM_RESERVE] slots
 //!   before the global process limit so system services can always still start.
 #![no_std]
 #![forbid(unsafe_code)]
-
 /// Privilege order: a class can only start processes of its own or a lower class.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Class {
@@ -40,6 +40,9 @@ impl Class {
         }
     }
 }
+
+/// The "no id" value of the file service and the wire formats: never an account's uid.
+pub const NO_UID: u32 = u32::MAX;
 
 /// Programs only a system process may start (the trusted computing base of the login path).
 pub const SYSTEM_PROGRAMS: &[&str] = &["authd", "vfsd", "init", "installer", "login"];
@@ -95,6 +98,10 @@ pub enum Deny {
     JobFull = 2,
     /// Only the system reserve of process slots is left.
     Reserve = 3,
+    /// A spawn that sets the uid of the child was asked for by a process that is not a system process.
+    SetUid = 4,
+    /// The uid asked for is not an account id ([NO_UID]).
+    BadUid = 5,
 }
 
 impl core::fmt::Display for Deny {
@@ -104,6 +111,8 @@ impl core::fmt::Display for Deny {
             Deny::Depth => "spawn depth limit",
             Deny::JobFull => "job process limit",
             Deny::Reserve => "system reserve",
+            Deny::SetUid => "only a system process may choose the uid of a child",
+            Deny::BadUid => "not a valid uid",
         })
     }
 }
@@ -111,6 +120,39 @@ impl core::fmt::Display for Deny {
 /// Decides whether `parent` may start `program` and with which identity. Checks run in the order of
 /// [Deny]'s variants, so the reason reported is the most specific policy violation.
 pub fn spawn_check(parent: &Identity, program: &str, load: &Load) -> Result<Identity, Deny> {
+    spawn_check_inner(parent, program, load, None)
+}
+
+/// Like [spawn_check], but the child runs as `uid` instead of inheriting the parent's. This is the
+/// only way a process gets a uid other than its parent's: the parent must be a system process (the
+/// login path), the program must not be a system program (a system program is part of the trusted
+/// base and keeps the system uid rules), and the uid must be a real account id. The child is an
+/// unprivileged `Session` process in a new job; everything it starts inherits that uid, and nothing
+/// it can do changes it again.
+pub fn spawn_check_as(
+    parent: &Identity,
+    program: &str,
+    load: &Load,
+    uid: u32,
+) -> Result<Identity, Deny> {
+    if parent.class != Class::System {
+        return Err(Deny::SetUid);
+    }
+    if uid == NO_UID {
+        return Err(Deny::BadUid);
+    }
+    if is_system_program(program) {
+        return Err(Deny::SystemProgram);
+    }
+    spawn_check_inner(parent, program, load, Some(uid))
+}
+
+fn spawn_check_inner(
+    parent: &Identity,
+    program: &str,
+    load: &Load,
+    uid: Option<u32>,
+) -> Result<Identity, Deny> {
     if is_system_program(program) {
         if parent.class != Class::System {
             return Err(Deny::SystemProgram);
@@ -134,7 +176,9 @@ pub fn spawn_check(parent: &Identity, program: &str, load: &Load) -> Result<Iden
     }
     Ok(Identity {
         class,
-        uid: parent.uid,
+        uid: uid.unwrap_or(parent.uid),
         depth,
     })
 }
+
+pub mod quota;

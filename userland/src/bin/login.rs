@@ -23,6 +23,7 @@ const ANSWER_MS: u64 = 60_000;
 enum Answer {
     Granted {
         session: u64,
+        uid: u32,
         cap: u64,
         home: [u8; MAX_HOME],
         home_len: usize,
@@ -76,6 +77,7 @@ fn ask(req: &Request) -> Answer {
                 home[..r.home.len()].copy_from_slice(r.home.as_bytes());
                 return Answer::Granted {
                     session: r.value,
+                    uid: r.uid,
                     cap: cap as u64,
                     home,
                     home_len: r.home.len(),
@@ -114,9 +116,11 @@ fn parse_args(ptr: usize, len: usize) -> u64 {
     }
 }
 
-fn run_session(user: &str, session: u64, cap: u64, home: &str) -> bool {
-    uprintln!("login: starting a session for {user}");
-    let pid = spawn_args("sh", &["-i", home], cap, R_SEND);
+fn run_session(user: &str, session: u64, uid: u32, cap: u64, home: &str) -> bool {
+    uprintln!("login: starting a session for {user} (uid {uid})");
+    // the shell runs as the account's uid through the kernel's checked path: only a system process
+    // (this one) can choose a uid, and the shell and everything it starts cannot change it
+    let pid = spawn_user("sh", &["-i", home], cap, R_SEND, uid);
     cap_close(cap);
     if pid < 0 {
         uprintln!("login: cannot start the shell (error {pid})");
@@ -203,13 +207,14 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         match answer {
             Answer::Granted {
                 session,
+                uid,
                 cap,
                 home,
                 home_len,
             } => {
                 let user = core::str::from_utf8(&user[..user_len.unwrap_or(0)]).unwrap_or("");
                 let home = core::str::from_utf8(&home[..home_len]).unwrap_or("/");
-                run_session(user, session, cap, home);
+                run_session(user, session, uid, cap, home);
                 done += 1;
                 if limit != 0 && done >= limit {
                     print("login: done\n");

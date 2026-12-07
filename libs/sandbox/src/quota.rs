@@ -1,0 +1,119 @@
+//! Per-job resource quotas (SANDBOXING.md, M23.3): a job may hold only so many pages (process images,
+//! stacks and shared memory),
+//! and unprivileged jobs may never use the last frames of the machine, so a memory bomb ends in an
+//! error and the system services can still allocate.
+//!
+//! Pure logic with atomics only: the kernel owns one [Meter] per job and passes the numbers in.
+use crate::Class;
+use core::ops::Deref;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+/// Pages one unprivileged job may hold at once, counting the images and stacks of its processes and
+/// the shared memory they create (32 MiB).
+pub const SESSION_PAGES: usize = 8192;
+/// Pages one system process may hold at once (256 MiB of the 512 MiB machine is the most any single
+/// service could ask for). There is no unlimited class.
+pub const SYSTEM_PAGES: usize = 65536;
+/// Free frames that unprivileged jobs can never take: they stay for system services.
+pub const FRAME_RESERVE: usize = 512;
+
+/// The page limit of a job of this class.
+pub fn page_limit(class: Class) -> usize {
+    match class {
+        Class::System => SYSTEM_PAGES,
+        Class::Session | Class::App | Class::Helper => SESSION_PAGES,
+    }
+}
+
+/// Why a charge was refused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refused {
+    /// The job would hold more than its limit.
+    JobLimit,
+    /// Fewer than [FRAME_RESERVE] free frames would be left after the charge.
+    FrameReserve,
+}
+
+/// A charge held against a [Meter] until it is dropped (a process image, a shared-memory object):
+/// the pages go back exactly once, wherever the owner ends.
+#[derive(Debug)]
+pub struct Charge<M: Deref<Target = Meter>> {
+    meter: M,
+    pages: usize,
+}
+
+impl<M: Deref<Target = Meter>> Charge<M> {
+    /// Charges `pages` to `meter` (see [Meter::charge]); `M` is typically an `Arc<Meter>` clone.
+    pub fn new(
+        meter: M,
+        pages: usize,
+        free_frames: usize,
+        reserve: bool,
+    ) -> Result<Charge<M>, Refused> {
+        meter.charge(pages, free_frames, reserve)?;
+        Ok(Charge { meter, pages })
+    }
+
+    pub fn pages(&self) -> usize {
+        self.pages
+    }
+}
+
+impl<M: Deref<Target = Meter>> Drop for Charge<M> {
+    fn drop(&mut self) {
+        self.meter.credit(self.pages);
+    }
+}
+
+/// Pages in use by one job against a fixed limit.
+#[derive(Debug)]
+pub struct Meter {
+    used: AtomicUsize,
+    limit: usize,
+}
+
+impl Meter {
+    pub const fn new(limit: usize) -> Meter {
+        Meter {
+            used: AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Reserves `pages`. `free_frames` is what the frame allocator has now; an unprivileged job
+    /// (`reserve` true) must leave [FRAME_RESERVE] of them. Exact under concurrency: either the whole
+    /// charge is taken or nothing is.
+    pub fn charge(&self, pages: usize, free_frames: usize, reserve: bool) -> Result<(), Refused> {
+        if reserve && free_frames.saturating_sub(pages) < FRAME_RESERVE {
+            return Err(Refused::FrameReserve);
+        }
+        let mut cur = self.used.load(Ordering::Relaxed);
+        loop {
+            let next = match cur.checked_add(pages) {
+                Some(n) if n <= self.limit => n,
+                _ => return Err(Refused::JobLimit),
+            };
+            match self
+                .used
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => return Ok(()),
+                Err(seen) => cur = seen,
+            }
+        }
+    }
+
+    /// Returns `pages` that were charged. Returning more than is held is a bug in the caller.
+    pub fn credit(&self, pages: usize) {
+        let prev = self.used.fetch_sub(pages, Ordering::AcqRel);
+        assert!(prev >= pages, "quota credit larger than the charge");
+    }
+}

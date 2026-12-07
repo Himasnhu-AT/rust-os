@@ -189,6 +189,9 @@ pub struct Reply<'a> {
     pub status: Status,
     pub value: u64,
     pub home: &'a str,
+    /// The account's uid for Ok (the login program starts the shell as this uid through the
+    /// kernel's checked spawn); zero for every other status.
+    pub uid: u32,
 }
 
 impl<'a> Reply<'a> {
@@ -197,6 +200,19 @@ impl<'a> Reply<'a> {
             status,
             value,
             home,
+            uid: 0,
+        };
+        r.check()?;
+        Ok(r)
+    }
+
+    /// An accepted login of the account with this uid.
+    pub fn granted(session: u64, uid: u32, home: &'a str) -> Result<Reply<'a>, WireError> {
+        let r = Reply {
+            status: Status::Ok,
+            value: session,
+            home,
+            uid,
         };
         r.check()?;
         Ok(r)
@@ -204,6 +220,10 @@ impl<'a> Reply<'a> {
 
     fn check(&self) -> Result<(), WireError> {
         text_ok(self.home, MAX_HOME)?;
+        // u32::MAX is "no id" everywhere; only an accepted login names an account
+        if self.uid == u32::MAX || (self.uid != 0 && self.status != Status::Ok) {
+            return Err(WireError::BadReply);
+        }
         let ok = match self.status {
             Status::Ok => self.value != 0 && self.home.starts_with('/'),
             Status::Locked => self.value != 0 && self.home.is_empty(),
@@ -217,6 +237,7 @@ impl<'a> Reply<'a> {
         let mut n = 0;
         put(out, &mut n, &[self.status as u8])?;
         put(out, &mut n, &self.value.to_le_bytes())?;
+        put(out, &mut n, &self.uid.to_le_bytes())?;
         put(out, &mut n, &[self.home.len() as u8])?;
         put(out, &mut n, self.home.as_bytes())?;
         Ok(n)
@@ -226,13 +247,23 @@ impl<'a> Reply<'a> {
         let mut i = In { b, n: 0 };
         let status = Status::from_u8(i.u8()?).ok_or(WireError::BadOp)?;
         let value = i.u64()?;
+        let mut u = [0u8; 4];
+        u.copy_from_slice(i.take(4)?);
+        let uid = u32::from_le_bytes(u);
         let hl = i.u8()? as usize;
         if hl > MAX_HOME {
             return Err(WireError::TooLong);
         }
         let home = core::str::from_utf8(i.take(hl)?).map_err(|_| WireError::BadString)?;
         i.done()?;
-        Reply::new(status, value, home)
+        let r = Reply {
+            status,
+            value,
+            home,
+            uid,
+        };
+        r.check()?;
+        Ok(r)
     }
 }
 
@@ -435,6 +466,7 @@ mod tests {
         // the same rules hold for what arrives from the wire
         let mut raw = vec![Status::Denied as u8];
         raw.extend_from_slice(&5u64.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
         raw.push(0);
         assert_eq!(Reply::decode(&raw), Err(WireError::BadReply));
     }
@@ -443,7 +475,7 @@ mod tests {
     fn reply_decoder_is_strict() {
         assert_eq!(Reply::decode(&[]), Err(WireError::Truncated));
         assert_eq!(
-            Reply::decode(&[9, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            Reply::decode(&[9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
             Err(WireError::BadOp)
         );
         let mut b = [0u8; MAX_MSG];
@@ -459,6 +491,7 @@ mod tests {
         assert_eq!(Reply::new(Status::Ok, 1, &long), Err(WireError::TooLong));
         let mut raw = vec![Status::Ok as u8];
         raw.extend_from_slice(&1u64.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
         raw.push((MAX_HOME + 1) as u8);
         raw.extend(vec![b'x'; MAX_HOME + 1]);
         assert_eq!(Reply::decode(&raw), Err(WireError::TooLong));
@@ -515,5 +548,28 @@ mod tests {
             )
         };
         let _: Vec<u8> = Vec::new();
+    }
+
+    #[test]
+    fn the_uid_travels_with_an_accepted_login_only() {
+        let b = &mut [0u8; MAX_MSG];
+        for uid in [0u32, 1000, 10_000, u32::MAX - 1] {
+            let r = Reply::granted(7, uid, "/home/a").unwrap();
+            let n = r.encode(b).unwrap();
+            assert_eq!(Reply::decode(&b[..n]).unwrap(), r);
+        }
+        assert_eq!(Reply::granted(7, u32::MAX, "/h"), Err(WireError::BadReply));
+        assert_eq!(Reply::granted(0, 1000, "/h"), Err(WireError::BadReply));
+        // a refusal never names an account: forge one on the wire
+        let n = Reply::new(Status::Denied, 0, "")
+            .unwrap()
+            .encode(b)
+            .unwrap();
+        b[9] = 1; // first byte of the uid
+        assert_eq!(Reply::decode(&b[..n]), Err(WireError::BadReply));
+        // and a truncated uid is truncation
+        let n = Reply::granted(7, 1000, "/h").unwrap().encode(b).unwrap();
+        assert_eq!(Reply::decode(&b[..10]), Err(WireError::Truncated));
+        assert!(n > 10);
     }
 }

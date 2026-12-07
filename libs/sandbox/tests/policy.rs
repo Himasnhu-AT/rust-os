@@ -175,3 +175,58 @@ fn a_chain_of_spawns_terminates() {
     }
     assert_eq!(n, MAX_SPAWN_DEPTH as usize);
 }
+
+#[test]
+fn only_a_system_process_can_choose_a_uid() {
+    let c = spawn_check_as(&SYS, "sh", &LOAD, 1000).unwrap();
+    assert_eq!((c.class, c.uid, c.depth), (Class::Session, 1000, 1));
+    // uid 0 and service accounts are valid ids for a system process to ask for
+    assert_eq!(spawn_check_as(&SYS, "sh", &LOAD, 0).unwrap().uid, 0);
+    assert_eq!(spawn_check_as(&SYS, "sh", &LOAD, 50).unwrap().uid, 50);
+    for class in [Class::Session, Class::App, Class::Helper] {
+        let parent = Identity {
+            class,
+            uid: 0,
+            depth: 1,
+        };
+        assert_eq!(
+            spawn_check_as(&parent, "sh", &LOAD, 1000),
+            Err(Deny::SetUid),
+            "{class:?}"
+        );
+        // not even to the uid it already has
+        assert_eq!(
+            spawn_check_as(&parent, "sh", &LOAD, 0),
+            Err(Deny::SetUid),
+            "{class:?}"
+        );
+    }
+}
+
+#[test]
+fn a_chosen_uid_is_checked_and_is_not_for_system_programs() {
+    assert_eq!(spawn_check_as(&SYS, "sh", &LOAD, NO_UID), Err(Deny::BadUid));
+    for p in SYSTEM_PROGRAMS {
+        assert_eq!(
+            spawn_check_as(&SYS, p, &LOAD, 1000),
+            Err(Deny::SystemProgram),
+            "{p}"
+        );
+    }
+}
+
+#[test]
+fn the_chosen_uid_is_inherited_and_limits_still_apply() {
+    let child = spawn_check_as(&SYS, "sh", &LOAD, 1000).unwrap();
+    let grand = spawn_check(&child, "ls", &LOAD).unwrap();
+    assert_eq!(
+        (grand.class, grand.uid, grand.depth),
+        (Class::Session, 1000, 2)
+    );
+    // reserve and depth rules apply to a spawn as a user too
+    let full = Load {
+        total: 128 - SYSTEM_RESERVE,
+        ..LOAD
+    };
+    assert_eq!(spawn_check_as(&SYS, "sh", &full, 1000), Err(Deny::Reserve));
+}

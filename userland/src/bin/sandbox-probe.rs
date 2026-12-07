@@ -36,6 +36,10 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     match (a.get(0), a.get(1)) {
         (None, _) => system(),
         (Some("unpriv"), _) => unpriv(),
+        (Some("asuser"), _) => asuser(),
+        (Some("inherit"), _) => inherit(),
+        (Some("nonet"), _) => nonet(),
+        (Some("deep"), _) => nonet_child(),
         (Some("nap"), _) => loop {
             sleep_ms(1000);
         },
@@ -49,6 +53,168 @@ fn identity() -> (u64, u64, u64) {
     (class as u64, rest as u64 & 0xffff_ffff, rest as u64 >> 32)
 }
 
+const ENOMEM: i64 = -12;
+const SPAWN_NO_NET: u64 = 1 << 32;
+const EBADF: i64 = -9;
+const EINVAL: i64 = -22;
+/// The account the system probe starts a child as.
+const USER_UID: u32 = 1000;
+
+/// The system process chooses uids through the checked path: what it may and may not ask for.
+fn system_choose_uid() {
+    // the kernel refuses a uid that is no account, system programs, and a mask word with stray bits
+    if spawn_user("sandbox-probe", &["asuser"], NO_CAP, 0, u32::MAX) != EINVAL {
+        fail(50, "uid u32::MAX was accepted");
+    }
+    if spawn_user("login", &[], NO_CAP, 0, USER_UID) != EPERM {
+        fail(51, "a system program was started as a user");
+    }
+    if spawn_user_raw(
+        "sandbox-probe",
+        NO_CAP,
+        1 << 8 | (USER_UID as u64) << 32,
+        0,
+        0,
+    ) != EINVAL
+    {
+        fail(52, "stray bits in the mask word were accepted");
+    }
+    if spawn_user("no-such-program", &[], NO_CAP, 0, USER_UID) != ENOENT {
+        fail(53, "an unknown program was not reported");
+    }
+    // a child as the user: it checks its own identity and what it cannot do
+    if spawn_user("sandbox-probe", &["asuser"], NO_CAP, 0, USER_UID) < 0 {
+        fail(54, "cannot start a child as a user");
+    }
+    if reap() != 0 {
+        fail(55, "the user probe failed");
+    }
+    // a child without network access: neither it nor what it starts can use sockets
+    if spawn_args("sandbox-probe", &["nonet"], NO_CAP, SPAWN_NO_NET) < 0 {
+        fail(56, "cannot start the no-network probe");
+    }
+    if reap() != 0 {
+        fail(57, "the no-network probe failed");
+    }
+    // the job memory quota ended the user's memory bomb, and the system still has memory
+    let (used, limit) = job_pages();
+    if used == 0 || used >= limit {
+        fail(58, "the system probe's own meter is not sane");
+    }
+}
+
+/// A process the system started as uid 1000: it is an unprivileged session process and it cannot
+/// change that.
+fn asuser() -> ! {
+    if identity() != (Class::Session.as_u64(), USER_UID as u64, 1) {
+        fail(60, "child is not (session, uid 1000, depth 1)");
+    }
+    // 1. it cannot choose a uid, not even its own, nor start a system program as a user
+    for uid in [0u32, USER_UID, 1001, 10000] {
+        if spawn_user("sandbox-probe", &["inherit"], NO_CAP, 0, uid) != EPERM {
+            fail(61, "an unprivileged process chose a uid");
+        }
+    }
+    // 2. its children keep its uid
+    if spawn_args("sandbox-probe", &["inherit"], NO_CAP, 0) < 0 {
+        fail(62, "cannot start a child");
+    }
+    if reap() != 0 {
+        fail(63, "the child did not keep the uid");
+    }
+    // 3. nothing it holds reaches a service: every handle number is dead
+    for h in 0..64u64 {
+        if send(h, b"x", NO_CAP) != EBADF {
+            fail(64, "a handle exists in a process that was given none");
+        }
+    }
+    // 4. a memory bomb (create, map and close the handle, so only the mapping keeps the pages) ends
+    // in ENOMEM at the job limit, the pages come back when they are unmapped, and the meter never
+    // exceeds the limit
+    let (base, limit) = job_pages();
+    let mut n = 0u64;
+    loop {
+        if n == 600 {
+            fail(65, "the memory bomb was never stopped");
+        }
+        let h = shm_create(16);
+        if h == ENOMEM {
+            break;
+        }
+        if h < 0 {
+            fail(66, "the memory bomb failed with another error");
+        }
+        if shm_map(h as u64, SHM_BASE + n * 0x1_0000) != 0 {
+            fail(72, "cannot map the shared memory");
+        }
+        if cap_close(h as u64) != 0 {
+            fail(69, "cannot close a handle");
+        }
+        n += 1;
+        if job_pages().0 > limit {
+            fail(67, "the job holds more than its limit");
+        }
+    }
+    let (full, _) = job_pages();
+    if limit - full >= 16 || n == 0 {
+        fail(68, "the bomb stopped before the limit");
+    }
+    for i in 0..n {
+        if shm_unmap(SHM_BASE + i * 0x1_0000) != 0 {
+            fail(73, "cannot unmap shared memory");
+        }
+    }
+    if job_pages().0 != base {
+        fail(70, "released memory was not credited back to the job");
+    }
+    if shm_create(1) < 0 {
+        fail(71, "no shared memory after the bomb was released");
+    }
+    uprintln!("sandbox-probe: user process confined (no uid change, memory quota enforced)");
+    exit(0)
+}
+
+/// A grandchild: the identity of a session process's child.
+fn inherit() -> ! {
+    let (class, uid, depth) = identity();
+    if class != Class::Session.as_u64() || depth < 1 {
+        fail(80, "not a session process");
+    }
+    if uid == 0 {
+        // started by the unprivileged probe (uid 0, via spawn): nothing to check about uid 1000
+        exit(0)
+    }
+    if uid != USER_UID as u64 || depth != 2 {
+        fail(81, "child of the user did not inherit uid 1000 at depth 2");
+    }
+    exit(0)
+}
+
+/// Started without network access: every socket call is refused, also in what it starts.
+fn nonet() -> ! {
+    if syscall(SYS_SOCKET, 0, 0, 0) != EPERM {
+        fail(90, "a process without network access opened a socket");
+    }
+    // the right does not come back through a child
+    if spawn_args("sandbox-probe", &["deep"], NO_CAP, 0) < 0 {
+        fail(92, "cannot start the child");
+    }
+    if reap() != 0 {
+        fail(
+            93,
+            "the child of a process without network access has network access",
+        );
+    }
+    exit(0)
+}
+
+fn nonet_child() -> ! {
+    if syscall(SYS_SOCKET, 0, 0, 0) != EPERM {
+        fail(94, "inherited network access");
+    }
+    exit(0)
+}
+
 /// The system process: starts the unprivileged probe, then shows system spawns still work.
 fn system() -> ! {
     if identity() != (Class::System.as_u64(), 0, 0) {
@@ -60,6 +226,7 @@ fn system() -> ! {
     if reap() != 0 {
         fail(5, "the unprivileged probe failed");
     }
+    system_choose_uid();
     // after the bomb, a system process can still start programs and a job slot is free again
     if spawn("hello", NO_CAP, 0) < 0 {
         fail(6, "system process cannot start a program after the bomb");
