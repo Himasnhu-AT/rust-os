@@ -142,6 +142,11 @@ if [ "$status" -ne 0 ]; then
   echo "boot test FAILED: qemu exited with status $status (124 = timeout/hang)"
   exit 1
 fi
+# a normal boot never takes a kernel exception or panic, whatever else it printed
+if echo "$out" | grep -q '^\*\*\* \(EXCEPTION\|KERNEL PANIC\)'; then
+  echo "boot test FAILED: the kernel took an exception or panicked"
+  exit 1
+fi
 echo "$out" | grep -q "selftest: frame allocator + heap OK"
 echo "$out" | grep -q "selftest: timer IRQ OK"
 echo "$out" | grep -q "selftest: scheduler OK"

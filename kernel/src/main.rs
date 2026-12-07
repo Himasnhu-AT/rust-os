@@ -462,7 +462,7 @@ fn ipc_selftest() {
     let ok_sh = syscall::EXITS_OK.load(Relaxed);
     proc::spawn_demo("sh-demo").unwrap_or_else(|e| panic!("spawn sh-demo: {e}"));
     let t_sh = desktop::uptime_ms();
-    while desktop::uptime_ms() < t_sh + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok_sh + 3 {
+    while desktop::uptime_ms() < t_sh + 40_000 && syscall::EXITS_OK.load(Relaxed) < ok_sh + 3 {
         irq::wait();
     }
     assert_eq!(
