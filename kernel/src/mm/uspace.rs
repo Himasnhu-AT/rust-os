@@ -215,13 +215,13 @@ impl AddrSpace {
         for p in 0..shm.frames.len() {
             self.clear_page(va + p * PAGE);
         }
-        // SAFETY: invalidates this core's cached translations for the address space that was just
-        // changed; barriers order the table writes before the invalidation and the invalidation
-        // before any later access.
+        // SAFETY: invalidates the cached translations of every CPU (inner-shareable broadcast) for the
+        // address space that was just changed; barriers order the table writes before the
+        // invalidation and the invalidation before any later access.
         unsafe {
             core::arch::asm!(
                 "dsb ishst",
-                "tlbi vmalle1",
+                "tlbi vmalle1is",
                 "dsb ish",
                 "isb",
                 options(nostack)

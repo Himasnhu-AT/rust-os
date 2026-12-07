@@ -106,6 +106,7 @@ dependencies = [
  "psinfo",
  "sandbox",
  "session",
+ "smp",
  "spawnargs",
  "spin",
  "utilspec",
@@ -180,6 +181,13 @@ dependencies = [
  "fsh",
  "gfx",
  "perm",
+]
+
+[[package]]
+name = "smp"
+version = "0.1.0"
+dependencies = [
+ "sandbox",
 ]
 
 [[package]]

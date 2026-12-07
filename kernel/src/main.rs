@@ -6,6 +6,7 @@ extern crate alloc;
 
 mod boot;
 mod console;
+mod cpu;
 mod desktop;
 mod display;
 mod fwcfg;
@@ -86,8 +87,10 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     sched::init();
     console::init_rx();
     irq::enable();
+    cpu::start_secondaries();
     irq_selftest();
     sched_selftest();
+    smp_selftest();
     mm::kstack::selftest();
     user_selftest();
     negtest::run();
@@ -203,6 +206,50 @@ fn sched_selftest() {
     STOP_SPINNERS.store(true, Relaxed);
     sched::yield_now();
     println!("selftest: scheduler OK (3 threads preempted; work counters {c:?})");
+}
+
+/// Worker of the SMP self-test: spins, recording which CPUs it has been scheduled on.
+extern "C" fn cpu_spinner(_: usize) {
+    use core::sync::atomic::Ordering::Relaxed;
+    while !SMP_STOP.load(Relaxed) {
+        SEEN_CPUS.fetch_or(1 << cpu::cpu_id(), Relaxed);
+        core::hint::spin_loop();
+    }
+}
+
+static SEEN_CPUS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SMP_STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Every online CPU must take timer interrupts and run real (non-idle) threads, and the threads must be
+/// able to run on any of them. One spinner per CPU plus the boot thread keeps all CPUs busy; the test
+/// waits (bounded) until every CPU has been seen running a spinner, and checks the per-CPU counters.
+fn smp_selftest() {
+    use core::sync::atomic::Ordering::Relaxed;
+    let n = cpu::online_count();
+    assert_eq!(n, cpu::configured(), "not every configured CPU is online");
+    let all: u64 = (1u64 << n) - 1;
+    for _ in 0..n + 1 {
+        sched::spawn("cpu-spin", cpu_spinner, 0).expect("spawn cpu-spin");
+    }
+    let t0 = desktop::uptime_ms();
+    while SEEN_CPUS.load(Relaxed) & all != all {
+        irq::wait();
+        assert!(
+            desktop::uptime_ms() < t0 + 5000,
+            "threads never ran on every CPU: seen mask {:#x}, wanted {all:#x}",
+            SEEN_CPUS.load(Relaxed)
+        );
+    }
+    SMP_STOP.store(true, Relaxed);
+    // the timer ticks on every CPU (a CPU whose timer is dead would never preempt)
+    for c in 0..n {
+        assert!(irq::cpu_ticks(c) > 0, "CPU {c} takes no timer interrupts");
+    }
+    let busy: alloc::vec::Vec<u64> = (0..n).map(sched::busy_ticks).collect();
+    let ipis: alloc::vec::Vec<u64> = (0..n).map(irq::cpu_ipis).collect();
+    println!(
+        "selftest: smp OK ({n} CPU(s) online, threads ran on every CPU, timer ticks on every CPU, busy ticks per CPU {busy:?}, reschedule IPIs per CPU {ipis:?})"
+    );
 }
 
 fn user_selftest() {

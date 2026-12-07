@@ -160,6 +160,14 @@ pub fn probe_dtb(x0: usize) {
     LOGIN_TEST.store(opts.login_test, core::sync::atomic::Ordering::Relaxed);
     LOGIN.store(opts.login, core::sync::atomic::Ordering::Relaxed);
     crate::power::set_conduit(f.string("psci", "method"));
+    let mut cpu_ids = [0u64; crate::cpu::MAX_CPUS];
+    let (cpus, total) = match f.cpu_ids(&mut cpu_ids) {
+        Ok(n) => (n, n),
+        // more CPUs than the kernel has tables for: the first MAX_CPUS are used, and discover() says so
+        Err(fdt::CpuListError::TooMany(n)) => (crate::cpu::MAX_CPUS, n),
+        Err(e) => panic!("device tree CPU list is unusable: {e:?}"),
+    };
+    crate::cpu::discover(&cpu_ids[..cpus], total);
     let (base, size) = f.memory().expect("device tree has no memory node");
     crate::println!(
         "dtb: {} bytes at {:#x}, model '{}', {} cpu(s), memory {:?}",

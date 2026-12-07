@@ -164,6 +164,44 @@ impl<'a> Fdt<'a> {
         n
     }
 
+    /// The `reg` values (MPIDR affinity fields) of the `/cpus/cpu@N` nodes, in tree order, written to
+    /// `out`; returns how many there are. A `reg` that is not one or two cells, a duplicate and more
+    /// CPUs than `out` can hold are errors (the caller decides what to do about the extra CPUs).
+    pub fn cpu_ids(&self, out: &mut [u64]) -> Result<usize, CpuListError> {
+        let mut n = 0usize;
+        let mut err = None;
+        self.walk(|p| {
+            let is_cpu = p.depth == 3
+                && p.path[1] == "cpus"
+                && p.path[2].starts_with("cpu@")
+                && p.name == "reg";
+            if !is_cpu || err.is_some() {
+                return;
+            }
+            if !matches!(p.value.len(), 4 | 8) {
+                err = Some(CpuListError::BadReg);
+                return;
+            }
+            let id = cells(p.value);
+            if out[..n.min(out.len())].contains(&id) {
+                err = Some(CpuListError::Duplicate(id));
+                return;
+            }
+            if n < out.len() {
+                out[n] = id;
+            }
+            n += 1;
+        })
+        .map_err(CpuListError::Tree)?;
+        if let Some(e) = err {
+            return Err(e);
+        }
+        if n > out.len() {
+            return Err(CpuListError::TooMany(n));
+        }
+        Ok(n)
+    }
+
     /// Value of a string property (e.g. /chosen bootargs or /model).
     pub fn string(&self, node_prefix: &str, name: &str) -> Option<&'a str> {
         let mut out = None;
@@ -176,6 +214,17 @@ impl<'a> Fdt<'a> {
         });
         out
     }
+}
+
+/// Why the CPU list could not be read.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CpuListError {
+    Tree(Error),
+    /// A cpu node whose `reg` is not one or two cells.
+    BadReg,
+    Duplicate(u64),
+    /// This many CPU nodes exist; more than the caller can hold.
+    TooMany(usize),
 }
 
 /// Boot options the kernel understands, from the `ferrite.*` words of the /chosen bootargs string
@@ -267,6 +316,7 @@ mod tests {
         node(&mut st, "cpus");
         node(&mut st, "cpu@0");
         prop(&mut st, 4, b"cpu\0");
+        prop(&mut st, 0, &0u32.to_be_bytes());
         st.extend(END_NODE.to_be_bytes());
         st.extend(END_NODE.to_be_bytes());
         st.extend(END_NODE.to_be_bytes());
@@ -301,6 +351,16 @@ mod tests {
         assert_eq!(f.memory(), Some((0x4000_0000, 0x2000_0000)));
         assert_eq!(f.cpu_count(), 1);
         assert_eq!(f.string("", "model"), Some("test-board"));
+    }
+
+    #[test]
+    fn lists_cpu_ids() {
+        let b = build();
+        let f = Fdt::parse(&b).unwrap();
+        let mut ids = [9u64; 4];
+        assert_eq!(f.cpu_ids(&mut ids), Ok(1));
+        assert_eq!(ids[0], 0);
+        assert_eq!(f.cpu_ids(&mut []), Err(CpuListError::TooMany(1)));
     }
 
     #[test]

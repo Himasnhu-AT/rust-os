@@ -17,6 +17,10 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
       - name: Boot test (QEMU TCG)
         run: sh scripts/ktest.sh
+      - name: Boot test on 2 CPUs (PSCI bring-up, shared run queue, IPIs)
+        run: KTEST_SMP=2 sh scripts/ktest.sh
+      - name: Boot test on 4 CPUs
+        run: KTEST_SMP=4 sh scripts/ktest.sh
       - name: Boot test without a disk (explicit virtio-blk skip)
         run: KTEST_NO_DISK=1 sh scripts/ktest.sh
       - name: Boot test without a network device (explicit virtio-net skip)

@@ -18,7 +18,8 @@ use kvm::{Layout, Table, TableMem};
 
 #[repr(C, align(4096))]
 struct Tbl(UnsafeCell<[u64; 512]>);
-// SAFETY: tables are written only during single-core early boot, and read-only afterwards.
+// SAFETY: tables are written only during single-core early boot (before any secondary CPU is started,
+// see smp.rs), and read-only afterwards; the secondary CPUs only read them (hardware walks).
 unsafe impl Sync for Tbl {}
 impl Tbl {
     const fn new() -> Self {
@@ -120,7 +121,19 @@ pub fn empty_root() -> usize {
     super::virt_to_phys(EMPTY_L1.ptr() as usize)
 }
 
-/// Installs a new TTBR0 root (a physical address) and flushes the TLB.
+/// Physical address of the temporary identity root. It is never modified after boot_map; a secondary
+/// CPU installs it as TTBR0 while it turns its MMU on (see smp.rs and boot.rs), then drops to the
+/// empty root like the boot CPU.
+pub fn boot_root() -> usize {
+    super::virt_to_phys(BOOT_L1.ptr() as usize)
+}
+
+/// Installs a new TTBR0 root (a physical address) and flushes this CPU's TLB.
+///
+/// The flush is local (`vmalle1`) on purpose: every root change on every CPU flushes that CPU, and a
+/// user address space is only ever used by one thread, which runs on one CPU at a time. So a CPU
+/// never holds entries of a space that is not the one it is running, and a space can be changed by
+/// its own thread (see `AddrSpace::unmap_shm`, which broadcasts anyway) without a remote shootdown.
 pub fn switch_root(root: usize) {
     // SAFETY: root is a valid level-1 table; the kernel itself runs from TTBR1, which this does not touch.
     unsafe {

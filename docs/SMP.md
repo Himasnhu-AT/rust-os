@@ -1,0 +1,105 @@
+# SMP: bring-up, scheduler and locking audit
+
+Status: the kernel starts every CPU the device tree lists (PSCI CPU_ON), schedules threads on all of
+them from one locked run queue with three priority classes, and boots and passes the whole boot test
+at 1, 2 and 4 CPUs (`KTEST_SMP=N sh scripts/ktest.sh`). Not done: per-CPU run queues and work stealing
+(a deliberate choice, see below), priority inheritance for IPC servers, CPU affinity, a shutdown path
+that parks the other CPUs first.
+
+## Bring-up
+
+1. `sys::probe_dtb` reads the `/cpus/cpu@N` `reg` values (`fdt::Fdt::cpu_ids`, host-tested) and the PSCI
+   conduit. `cpu::discover` makes the boot CPU index 0 (its MPIDR must be in the list, or the kernel
+   panics) and numbers the others in tree order. At most `smp::MAX_CPUS` (8) are used; if the tree lists
+   more, the kernel says so and leaves the rest off.
+2. After the interrupt controller and scheduler are up, `cpu::start_secondaries` fills a per-CPU
+   `CpuBoot` block (MAIR, TCR, TTBR1, SCTLR, CPACR copied from the boot CPU's live registers, the
+   temporary identity root, the stack top, the CPU index, the Rust entry), cleans it to the point of
+   coherency (the new CPU reads it with caches off) and calls PSCI `CPU_ON` with the physical address of
+   `secondary_start` (boot.rs) and the block as context. A refused CPU_ON or a CPU that is not online
+   after 2 s is a panic naming the CPU; there is no silent fallback to fewer CPUs.
+3. `secondary_start` runs with the MMU off, loads the registers, enables the MMU through the boot CPU's
+   identity map (`BOOT_L1`, never modified after boot, so it is still valid), sets the stack and
+   TPIDR_EL1 (= CPU index) and jumps to `cpu::secondary_entry` in the higher half. That drops the
+   identity map, installs the vectors, brings up the CPU's redistributor (found by matching its MPIDR
+   affinity to `GICR_TYPER`, `smp::gic::find_redistributor`), CPU interface and timer, registers its
+   idle thread with the scheduler, marks itself online and enters the idle loop.
+4. The secondary boot stacks are static 32 KiB buffers without guard pages (thread stacks have guards).
+
+## Scheduler
+
+* One run queue (`SCHED`, a spin mutex taken only with IRQs masked) for all CPUs. This is the
+  "locked global queue" option: at the thread limit (128) a scan under the lock is cheap, and a single
+  queue needs no stealing or balancing logic whose races would have to be audited as well. Per-CPU
+  queues with stealing are the upgrade if lock contention ever shows up.
+* Each CPU has a pinned idle thread (CPU 0's is an ordinary thread, the others are the CPUs' boot
+  contexts). Idle threads never compete with real threads.
+* Choosing the next thread is `smp::policy::pick` (host-tested): killed threads first; then class
+  System > Interactive > Background; within a class the thread that has been ready longest. A thread
+  whose class wait bound has passed competes as System (aging: 1 tick for Interactive, 4 for
+  Background), so nothing starves. Kernel threads and system processes are System, session and app
+  processes Interactive, helpers Background; an Interactive thread that uses 3 whole slices in a row
+  without blocking runs as Background until it blocks again (CPU hogs stay behind interactive work).
+* Preemption: every CPU's timer calls `sched::tick`. The system tick counter (`irq::ticks`) is advanced
+  by CPU 0's timer only, so deadlines and `HZ` do not depend on the CPU count.
+* IPIs: SGI 1 (`irq::IPI_RESCHEDULE`) asks a CPU to run the scheduler. It is sent when a thread becomes
+  ready (spawn, wake, message delivery) to one idle CPU, and when a thread is killed to the CPU it runs
+  on, so a kill takes effect at once on any CPU. A stale idle flag costs a needless IPI or a missed one,
+  which the next tick covers.
+* Switching without a race: a thread's `on_cpu` flag is set when a CPU picks it and cleared by
+  `switch_to` (store-release) only after its stack pointer is saved. The picker and the reaper skip
+  threads with the flag set, so no CPU resumes a stale stack pointer and no stack is freed while in use.
+  A thread that blocked itself and is woken before it switched away is still its CPU's current thread;
+  that CPU keeps it.
+
+## Audit: shared state
+
+Every `static` and lock in the kernel, and what makes it safe with several CPUs. There is no
+`static mut`. Lock order: object locks (endpoint, pipe, NET) before `SCHED`; `SCHED` before the leaf
+locks (heap, frame allocator, kernel-stack bitmap, console). A leaf lock never takes another lock.
+Every spin lock is taken with IRQs masked, so a CPU never takes an interrupt that wants a lock its own
+thread holds; other CPUs simply spin until it is released.
+
+| State | Protection |
+|---|---|
+| `sched::SCHED` (thread table, per-CPU current, exit records) | spin mutex, IRQs masked; see above |
+| `Thread::on_cpu` | atomic; set under SCHED, cleared by `switch_to` |
+| `sched::IDLE`, `BUSY_TICKS`, `LAST_EXIT_TICK` | atomics, Relaxed (hints and statistics) |
+| `mm::frame::FRAMES_ALLOC` | spin mutex via `with_frames` (IRQs masked) |
+| `mm::kstack::USED` | spin mutex via `with_used` (IRQs masked); the self-test claims every slot under one hold |
+| kernel heap (`IrqSafeHeap`) | `LockedHeap` spin lock plus IRQ masking |
+| `console::OUT` (UART output) | spin mutex per `print!`/`write_bytes` call, IRQs masked; owner CPU recorded so a panic inside a print does not deadlock |
+| `console::RX` (input ring) | spin mutex; only CPU 0's timer drains the UART, readers take it with IRQs masked |
+| `sys::KLOG` | spin mutex, IRQs masked |
+| `netdev::NET` (stack, NIC, sockets) | spin mutex via `with_net` (IRQs masked); `CLOSE_REQ`, `LIVE_SOCKETS` atomics |
+| endpoints (`ipc::Endpoint`), pipes (`pipe::State`) | one spin mutex each inside an `Arc`; taken with IRQs masked, before SCHED |
+| `ipc::LIVE_ENDPOINTS`, `pipe::LIVE_PIPES`, `uspace::LIVE_SHM`, `syscall::EXITS_OK/USER_FAULTS/SPAWN_DENIALS` | atomics (counters) |
+| capability table, mailbox, address space of a thread | inside the `Thread`; reached only through SCHED (`with_current`) or by the thread itself |
+| user address spaces (page tables) | owned by one thread, which runs on one CPU at a time; `switch_root` flushes the CPU's TLB on every root change and `unmap_shm` broadcasts (`tlbi vmalle1is`), so no CPU keeps entries of a space it is not running |
+| kernel page tables (`mmu::Tbl`, `unsafe impl Sync`) | written only in single-CPU early boot, before any secondary starts; read-only afterwards |
+| `mmu::BOOT_L1` | never modified after boot; read by hardware walks of a starting CPU |
+| `irq::TICKS`, `RELOAD`, `CPU_TICKS`, `CPU_IPIS` | atomics; TICKS written by CPU 0 only |
+| `power::CONDUIT`, `sys::LOGIN`, `LOGIN_TEST` | atomics written once at boot |
+| `cpu::MPIDR`, `CONFIGURED` | written in early boot before secondaries start; `ONLINE` atomic, bit set by the CPU itself |
+| `cpu::BOOT` blocks, `cpu::STACKS` (`unsafe impl Sync`) | each written by the boot CPU before its CPU_ON, then used by exactly one CPU |
+| exception stacks (`trap.rs`) | one 16 KiB stack per CPU, picked by TPIDR_EL1 |
+| display, input, GPU devices | used only by the boot thread (`kmain`); it is an ordinary thread and may migrate, but there is one logical user at a time |
+| instruction cache after loading code | `ic ialluis` and `dsb ish` (inner-shareable broadcast) in `proc::sync_icache` |
+
+Rules that used to be "syscalls run with interrupts masked, one CPU" and are now explicit:
+
+* A syscall still runs with IRQs masked on its CPU. That no longer means exclusive access: shared state
+  needs one of the locks above.
+* A killed process is torn down by itself at a kernel exit boundary (syscall return, IRQ return); the
+  victim may be running on another CPU, which is why `kill` sends an IPI there.
+* `sched::with_current_ident` (used by the fatal exception report) only try-locks SCHED.
+* Code that reads `cpu::cpu_id()` for per-CPU data runs with IRQs masked, so the thread cannot move.
+
+## Testing
+
+* Host: `cargo test -p smp -p fdt` (priority policy with a starvation bound, PSCI status decoding,
+  redistributor walk, SGI encoding, device-tree CPU list).
+* QEMU: `sh scripts/ktest.sh` (1 CPU), `KTEST_SMP=2 sh scripts/ktest.sh`, `KTEST_SMP=4 sh scripts/ktest.sh`.
+  Besides the whole existing boot test, the kernel's `selftest: smp OK` line requires: every configured CPU
+  online, a thread seen running on every CPU, timer interrupts on every CPU.
+* Not covered by any test: a machine with more than 8 CPUs, a machine without PSCI, real hardware.

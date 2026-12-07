@@ -1,12 +1,29 @@
-//! Kernel threads and a round-robin preemptive scheduler (one tick = one time slice).
+//! Kernel threads and the preemptive multi-CPU scheduler (one tick = one time slice).
+//!
+//! One locked run queue serves all CPUs: `SCHED` guards the thread table, and each CPU, from its
+//! timer tick, an IPI or a blocking call, picks the next thread with the class policy of the `smp`
+//! crate (killed first, then System > Interactive > Background, aging so nothing starves). Every
+//! CPU has a pinned idle thread that runs when nothing else is ready.
 //!
 //! Context switch saves only callee-saved registers (x19-x30 + sp). Preemption happens inside the
 //! timer IRQ handler after the interrupt is acknowledged, so a preempted thread simply resumes
-//! inside its own handler and returns through the IRQ exit path.
+//! inside its own handler and returns through the IRQ exit path (possibly on another CPU).
+//!
+//! The rules that make this safe on several CPUs (docs/SMP.md has the full audit):
+//! - `SCHED` is only taken with IRQs masked, and every other lock is taken *before* it (object lock,
+//!   then SCHED); nothing that can block or allocate a lot runs under it except the heap (a leaf lock).
+//! - A thread is run by at most one CPU: `on_cpu` is set when a CPU picks it and cleared by
+//!   `switch_to` only after the thread's stack pointer is saved. The picker and the reaper skip a
+//!   thread with `on_cpu` set, so no CPU resumes a stale stack pointer or frees a stack still in use.
+//! - A thread that blocked itself and is woken before it has switched away is still its CPU's
+//!   current thread; that CPU's next `schedule()` sees it ready and keeps running it.
+use crate::cpu::{self, MAX_CPUS};
 use crate::ipc::{Cap, CapTable};
 use crate::mm::{kstack::KStack, mmu, uspace::AddrSpace};
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::arch::{asm, global_asm};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use smp::policy::{self, Candidate, Class};
 use spin::Mutex;
 
 global_asm!(
@@ -23,6 +40,9 @@ switch_to:
     stp     x29, x30, [sp, #80]
     mov     x9, sp
     str     x9, [x0]
+    // the previous thread's context is saved: release it to the other CPUs (store-release orders the
+    // saved sp before the flag); no stack access happens between here and the stack switch
+    stlrb   wzr, [x2]
     mov     sp, x1
     ldp     x19, x20, [sp, #0]
     ldp     x21, x22, [sp, #16]
@@ -45,7 +65,7 @@ thread_trampoline:
 );
 
 unsafe extern "C" {
-    fn switch_to(prev_sp_slot: *mut usize, next_sp: usize);
+    fn switch_to(prev_sp_slot: *mut usize, next_sp: usize, prev_on_cpu: *const AtomicBool);
     fn thread_trampoline();
 }
 
@@ -96,17 +116,81 @@ pub struct Thread {
     /// May create sockets and use the resolver and the interface queries. Inherited by children
     /// (unless the spawner withholds it) and clearable, never regained: a ratchet.
     pub net_ok: bool,
+    /// True from the moment a CPU picks this thread until that CPU has saved its context in
+    /// `switch_to`; written without the lock by `switch_to`, hence atomic.
+    on_cpu: AtomicBool,
+    /// CPU the thread runs on while its state is Running.
+    cpu: usize,
+    /// Tick at which the thread last became ready (round-robin order and aging).
+    ready_since: u64,
+    /// Class from the process's privilege class; the class it runs in is `class()`.
+    base_class: Class,
+    /// Whole time slices used in a row without blocking (demotes CPU hogs, see smp::policy).
+    full_slices: u32,
+    /// The CPU this thread is the idle thread of (runs only there, only when nothing else is ready).
+    idle_of: Option<usize>,
 }
+
+impl Thread {
+    /// A thread record with every field at its neutral value; callers set what differs.
+    fn new(id: u32, name: String, state: State, ident: sandbox::Identity, job: u32) -> Thread {
+        Thread {
+            id,
+            name,
+            state,
+            ticks: 0,
+            sp: 0,
+            _stack: None,
+            space: None,
+            ttbr: mmu::empty_root(),
+            sp_el0: 0,
+            user_entry: 0,
+            user_sp: 0,
+            user_args: (0, 0),
+            kstack_top: 0,
+            caps: CapTable::default(),
+            confined: false,
+            killed: false,
+            deadline: None,
+            parent: None,
+            exit_code: 0,
+            mailbox: None,
+            ident,
+            job,
+            net_ok: false,
+            on_cpu: AtomicBool::new(false),
+            cpu: 0,
+            ready_since: 0,
+            base_class: Class::of_privilege(ident.class),
+            full_slices: 0,
+            idle_of: None,
+        }
+    }
+
+    /// The class the thread competes in now.
+    fn class(&self) -> Class {
+        self.base_class.effective(self.full_slices)
+    }
+
+    /// Makes a thread that waited (blocked, slept, or is new) ready; it starts a fresh slice count.
+    fn wake_up(&mut self, now: u64) {
+        self.state = State::Ready;
+        self.ready_since = now;
+        self.full_slices = 0;
+    }
+}
+
+/// `Sched::cur` entry of a CPU that has not registered yet.
+const NO_THREAD: usize = usize::MAX;
 
 struct Sched {
     // boxed so each thread's saved-sp slot keeps a stable address across Vec growth
     #[allow(clippy::vec_box)]
     threads: Vec<Box<Thread>>,
-    current: usize,
+    /// Index in `threads` of the thread each CPU is running (or NO_THREAD before the CPU registered).
+    cur: [usize; MAX_CPUS],
     next_id: u32,
     ready: bool,
-    /// Id of the idle thread: runs only when nothing else is Ready, so schedule() always has a target.
-    idle: u32,
     /// Exit statuses of finished children that their parent has not collected yet.
     exits: Vec<ExitRec>,
 }
@@ -125,14 +209,31 @@ const MAX_EXIT_RECORDS: usize = 256;
 pub const EXIT_KILLED: u64 = 137;
 pub const EXIT_FAULT: u64 = 139;
 
+impl Sched {
+    /// Index of the thread the calling CPU runs. IRQs must be masked (the thread cannot move).
+    fn current(&self) -> usize {
+        self.cur[cpu::cpu_id()]
+    }
+}
+
 static SCHED: Mutex<Sched> = Mutex::new(Sched {
     threads: Vec::new(),
-    current: 0,
+    cur: [NO_THREAD; MAX_CPUS],
     next_id: 1,
     ready: false,
-    idle: 0,
     exits: Vec::new(),
 });
+
+/// CPU i is running its idle thread (nothing ready for it). Written under `SCHED`, read without: a
+/// stale value only costs one needless or one missed IPI (the tick covers the latter).
+static IDLE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// Timer ticks CPU i spent running something other than its idle thread.
+static BUSY_TICKS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Timer ticks CPU `cpu` spent running real threads (not idle).
+pub fn busy_ticks(cpu: usize) -> u64 {
+    BUSY_TICKS[cpu].load(Ordering::Relaxed)
+}
 
 /// Upper bound on live threads so a spawn loop cannot exhaust kernel memory.
 pub const MAX_THREADS: usize = 128;
@@ -165,39 +266,63 @@ pub fn without_irq<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// Turns the boot flow into thread 0 ("kmain").
+/// Turns the boot flow into thread 0 ("kmain") on CPU 0 and starts CPU 0's idle thread.
 pub fn init() {
     without_irq(|| {
         let mut s = SCHED.lock();
-        s.threads.push(Box::new(Thread {
-            id: 0,
-            name: "kmain".into(),
-            state: State::Running,
-            ticks: 0,
-            sp: 0,
-            _stack: None,
-            space: None,
-            ttbr: mmu::empty_root(),
-            sp_el0: 0,
-            user_entry: 0,
-            user_sp: 0,
-            user_args: (0, 0),
-            kstack_top: 0,
-            caps: CapTable::default(),
-            confined: false,
-            killed: false,
-            deadline: None,
-            parent: None,
-            exit_code: 0,
-            mailbox: None,
-            ident: sandbox::Identity::KERNEL,
-            job: 0,
-            net_ok: false,
-        }));
+        let mut t = Thread::new(
+            0,
+            "kmain".into(),
+            State::Running,
+            sandbox::Identity::KERNEL,
+            0,
+        );
+        t.on_cpu = AtomicBool::new(true);
+        s.threads.push(Box::new(t));
+        s.cur[0] = 0;
         s.ready = true;
     });
     let idle = spawn("idle", idle_main, 0).expect("spawn idle");
-    without_irq(|| SCHED.lock().idle = idle);
+    without_irq(|| {
+        let mut s = SCHED.lock();
+        let t = s
+            .threads
+            .iter_mut()
+            .find(|t| t.id == idle)
+            .expect("the idle thread was just created");
+        t.idle_of = Some(0);
+    });
+}
+
+/// Turns the calling secondary CPU's boot context into its idle thread and makes it a scheduling
+/// target. Called once per CPU, on that CPU, with IRQs masked, before the CPU takes interrupts.
+pub fn register_cpu(cpu: usize) {
+    assert_eq!(cpu, cpu::cpu_id(), "register_cpu for another CPU");
+    without_irq(|| {
+        let mut s = SCHED.lock();
+        assert!(s.ready, "register_cpu before sched::init");
+        assert_eq!(s.cur[cpu], NO_THREAD, "CPU {cpu} registered twice");
+        assert!(
+            s.threads.len() < MAX_THREADS,
+            "no thread slot for the idle thread of CPU {cpu}"
+        );
+        let id = s.next_id;
+        s.next_id += 1;
+        let mut t = Thread::new(
+            id,
+            alloc::format!("idle{cpu}"),
+            State::Running,
+            sandbox::Identity::KERNEL,
+            id,
+        );
+        t.on_cpu = AtomicBool::new(true);
+        t.cpu = cpu;
+        t.idle_of = Some(cpu);
+        s.threads.push(Box::new(t));
+        let i = s.threads.len() - 1;
+        s.cur[cpu] = i;
+        IDLE[cpu].store(true, Ordering::Relaxed);
+    });
 }
 
 /// Who asks for a new process.
@@ -311,7 +436,7 @@ fn spawn_inner(
         let (ident, job, parent) = match origin {
             Origin::Kernel => (sandbox::Identity::KERNEL, id, None),
             Origin::Process => {
-                let p = &s.threads[s.current];
+                let p = &s.threads[s.current()];
                 let load = sandbox::Load {
                     total: s.threads.len(),
                     max_total: MAX_THREADS,
@@ -336,41 +461,31 @@ fn spawn_inner(
             }
         };
         s.next_id += 1;
-        s.threads.push(Box::new(Thread {
-            id,
-            name: name.into(),
-            state: State::Ready,
-            ticks: 0,
-            sp,
-            _stack: Some(stack),
-            ttbr: space
-                .as_ref()
-                .map(|s| s.root())
-                .unwrap_or_else(mmu::empty_root),
-            space,
-            sp_el0: 0,
-            user_entry,
-            user_sp,
-            user_args,
-            kstack_top: top,
-            caps: {
-                let mut t = CapTable::default();
-                for c in caps {
-                    // the callers check that they fit (at most 8, the table holds 64)
-                    assert!(t.insert(c).is_ok(), "spawn: capability table too small");
-                }
-                t
-            },
-            confined,
-            killed: false,
-            deadline: None,
-            parent,
-            exit_code: 0,
-            mailbox: None,
-            ident,
-            job,
-            net_ok,
-        }));
+        let mut t = Thread::new(id, name.into(), State::Ready, ident, job);
+        t.ready_since = crate::irq::ticks();
+        t.sp = sp;
+        t._stack = Some(stack);
+        t.ttbr = space
+            .as_ref()
+            .map(|s| s.root())
+            .unwrap_or_else(mmu::empty_root);
+        t.space = space;
+        t.user_entry = user_entry;
+        t.user_sp = user_sp;
+        t.user_args = user_args;
+        t.kstack_top = top;
+        t.caps = {
+            let mut c = CapTable::default();
+            for cap in caps {
+                // the callers check that they fit (at most 8, the table holds 64)
+                assert!(c.insert(cap).is_ok(), "spawn: capability table too small");
+            }
+            c
+        };
+        t.confined = confined;
+        t.parent = parent;
+        t.net_ok = net_ok;
+        s.threads.push(Box::new(t));
         Ok(id)
     })
     // an Err holds the capabilities: dropped here, outside the scheduler lock
@@ -378,64 +493,101 @@ fn spawn_inner(
         drop(caps);
         why
     })
+    .inspect(|_| kick_idle())
 }
 
-/// Picks the next runnable thread and switches to it. Must be called with IRQs masked.
+/// Asks one idle CPU to run the scheduler: something just became ready. A CPU that is not idle
+/// notices on its next tick or reschedule, so this only cuts the latency for an idle one.
+fn kick_idle() {
+    let me = cpu::cpu_id();
+    for (k, idle) in IDLE.iter().enumerate().take(cpu::configured()) {
+        if k != me && cpu::is_online(k) && idle.load(Ordering::Relaxed) {
+            crate::irq::send_ipi(k);
+            return;
+        }
+    }
+}
+
+/// Picks the next runnable thread for this CPU and switches to it. Must be called with IRQs masked.
 fn schedule() {
-    let (prev_slot, next_sp) = {
+    let (prev_slot, next_sp, prev_flag) = {
         let mut s = SCHED.lock();
         assert!(s.ready, "scheduler invoked before sched::init");
+        let cpu = cpu::cpu_id();
         let now = crate::irq::ticks();
         for t in s.threads.iter_mut() {
             match t.state {
-                State::Sleeping(until) if until <= now => t.state = State::Ready,
-                State::Blocked if t.deadline.is_some_and(|d| d <= now) => t.state = State::Ready,
+                State::Sleeping(until) if until <= now => t.wake_up(now),
+                State::Blocked if t.deadline.is_some_and(|d| d <= now) => t.wake_up(now),
                 _ => {}
             }
         }
-        // reap finished threads (never the current one: we are running on its stack)
+        // Reap finished threads. Never one that is still on a CPU (it may be running its exit path, or
+        // its CPU has not finished saving its context): its stack is in use until `on_cpu` clears.
         let mut i = 0;
         while i < s.threads.len() {
-            if s.threads[i].state == State::Dead && i != s.current {
+            if s.threads[i].state == State::Dead
+                && !s.threads[i].on_cpu.load(Ordering::Acquire)
+                && !s.cur.contains(&i)
+            {
                 s.threads.remove(i);
-                if i < s.current {
-                    s.current -= 1;
+                for c in s.cur.iter_mut() {
+                    if *c != NO_THREAD && *c > i {
+                        *c -= 1;
+                    }
                 }
             } else {
                 i += 1;
             }
         }
-        let n = s.threads.len();
-        let cur = s.current;
-        let idle = s.idle;
-        // round-robin over real threads; the idle thread is the last resort
-        // A killed process goes first: it only has to unwind and exit, which frees its memory, so a
-        // kill takes effect within a tick per victim however many other threads are runnable.
-        let next = (0..n)
-            .find(|&i| s.threads[i].state == State::Ready && s.threads[i].killed)
-            .or_else(|| {
-                (1..=n)
-                    .map(|k| (cur + k) % n)
-                    .find(|&i| s.threads[i].state == State::Ready && s.threads[i].id != idle)
-            })
-            .or_else(|| (s.threads[cur].state == State::Running).then_some(cur))
-            .or_else(|| {
-                s.threads
-                    .iter()
-                    .position(|t| t.id == idle && t.state == State::Ready)
-            });
-        // Every non-idle thread may be blocked, but the idle thread is always Ready or Running, so a
-        // target exists; if not, the invariant is broken and continuing would run a blocked thread.
+        let cur = s.cur[cpu];
+        // The class policy chooses among the ready threads that no other CPU holds, and this CPU's
+        // own current thread (which competes as if it had just become ready, so threads that have
+        // waited go first within a class). A killed thread goes first: it only has to unwind and
+        // exit, which frees its memory, so a kill takes effect within a tick per victim however many
+        // other threads are runnable. Idle threads never compete; this CPU's idle thread is the
+        // last resort.
+        let candidates = s.threads.iter().enumerate().filter_map(|(i, t)| {
+            let runnable = match t.state {
+                State::Ready => i == cur || !t.on_cpu.load(Ordering::Acquire),
+                State::Running => i == cur,
+                _ => false,
+            };
+            (runnable && t.idle_of.is_none()).then_some((
+                i,
+                Candidate {
+                    killed: t.killed,
+                    class: t.class(),
+                    ready_since: if t.state == State::Running {
+                        now
+                    } else {
+                        t.ready_since
+                    },
+                },
+            ))
+        });
+        let next = policy::pick(candidates, now).or_else(|| {
+            s.threads
+                .iter()
+                .position(|t| t.idle_of == Some(cpu))
+                .filter(|&i| i == cur || s.threads[i].state == State::Ready)
+        });
+        // The idle thread of this CPU is always Ready or Running, so a target exists; if not, the
+        // invariant is broken and continuing would run a blocked thread.
         let next = next.expect("scheduler: no runnable thread (idle thread missing)");
+        IDLE[cpu].store(s.threads[next].idle_of.is_some(), Ordering::Relaxed);
         if next == cur {
             s.threads[cur].state = State::Running;
             return;
         }
         if s.threads[cur].state == State::Running {
             s.threads[cur].state = State::Ready;
+            s.threads[cur].ready_since = now;
         }
         s.threads[next].state = State::Running;
-        s.current = next;
+        s.threads[next].cpu = cpu;
+        s.threads[next].on_cpu.store(true, Ordering::Release);
+        s.cur[cpu] = next;
         let sp_el0: u64;
         // SAFETY: reads the EL0 stack pointer register of the thread being switched out.
         unsafe { asm!("mrs {}, sp_el0", out(reg) sp_el0, options(nomem, nostack)) };
@@ -447,21 +599,39 @@ fn schedule() {
         // SAFETY: restores the incoming thread's EL0 stack pointer.
         unsafe { asm!("msr sp_el0, {}", in(reg) ns, options(nomem, nostack)) };
         let slot = &mut s.threads[cur].sp as *mut usize;
-        (slot, s.threads[next].sp)
+        let flag = &s.threads[cur].on_cpu as *const AtomicBool;
+        (slot, s.threads[next].sp, flag)
     };
-    // SAFETY: both stacks stay allocated (a dead thread is only reaped after another thread ran);
-    // the lock is released and IRQs are masked, so nothing else touches the saved sp slots.
-    unsafe { switch_to(prev_slot, next_sp) };
+    // SAFETY: the saved-sp slot and the flag live in the outgoing thread's Box<Thread>, which stays
+    // allocated (the reaper skips a thread with on_cpu set, and the flag is only cleared inside
+    // switch_to after the sp is stored); the incoming thread's stack and saved sp are valid because
+    // its on_cpu was clear when this CPU took it under the lock, so no other CPU runs it; IRQs are
+    // masked, so nothing on this CPU intervenes.
+    unsafe { switch_to(prev_slot, next_sp, prev_flag) };
 }
 
-/// Called from the timer IRQ after acknowledging it.
+/// Called from the timer IRQ after acknowledging it, on every CPU.
 pub fn tick() {
-    if let Some(mut s) = SCHED.try_lock() {
-        let c = s.current;
-        if let Some(t) = s.threads.get_mut(c) {
-            t.ticks += 1;
+    {
+        let mut s = SCHED.lock();
+        let c = s.current();
+        let t = &mut s.threads[c];
+        t.ticks += 1;
+        if t.idle_of.is_none() {
+            BUSY_TICKS[cpu::cpu_id()].fetch_add(1, Ordering::Relaxed);
+            // a thread that is still running at the tick used its whole slice
+            t.full_slices = t.full_slices.saturating_add(1);
         }
     }
+    reschedule();
+}
+
+/// Called from the reschedule IPI after acknowledging it.
+pub fn ipi() {
+    reschedule();
+}
+
+fn reschedule() {
     schedule();
     // A killed user thread is only ever preempted at EL0 (syscalls run with IRQs masked), so this
     // IRQ frame holds no locks or Arcs and the thread can be torn down here.
@@ -474,7 +644,7 @@ pub fn tick() {
 pub fn killed_user() -> bool {
     without_irq(|| {
         let s = SCHED.lock();
-        let t = &s.threads[s.current];
+        let t = &s.threads[s.current()];
         t.killed && t.space.is_some()
     })
 }
@@ -505,7 +675,7 @@ pub fn sleep_ms(ms: u64) {
     let d = irq_save();
     {
         let mut s = SCHED.lock();
-        let c = s.current;
+        let c = s.current();
         s.threads[c].state = State::Sleeping(until);
     }
     schedule();
@@ -529,7 +699,7 @@ extern "C" fn thread_exit() -> ! {
     // moment it is Dead, whenever the next schedule() call happens.
     let (space, caps) = {
         let mut s = SCHED.lock();
-        let c = s.current;
+        let c = s.current();
         s.threads[c].state = State::Dead;
         s.threads[c].ttbr = mmu::empty_root();
         let released = (
@@ -547,7 +717,7 @@ extern "C" fn thread_exit() -> ! {
         {
             // a parent blocked anywhere is woken; waiters re-check their condition, so this is safe
             if pt.state == State::Blocked {
-                pt.state = State::Ready;
+                pt.wake_up(crate::irq::ticks());
             }
             if s.exits.len() >= MAX_EXIT_RECORDS {
                 // drop this parent's oldest record rather than grow without bound
@@ -607,21 +777,31 @@ pub fn user_snapshot() -> Vec<(u32, String, State, u64)> {
 /// so nothing it holds (endpoint locks, capability Arcs) is leaked. Kernel threads cannot be killed:
 /// they may be preempted holding a non-IRQ lock, which would then never be released.
 pub fn kill(id: u32) -> bool {
-    without_irq(|| {
+    let (ok, ipi_to) = without_irq(|| {
         let mut s = SCHED.lock();
-        let cur = s.current;
+        let cur = s.current();
         match s.threads.iter().position(|t| t.id == id) {
             Some(i) if i != cur && s.threads[i].space.is_some() && !s.threads[i].killed => {
                 let t = &mut s.threads[i];
                 t.killed = true;
                 if matches!(t.state, State::Blocked | State::Sleeping(_)) {
-                    t.state = State::Ready;
+                    t.wake_up(crate::irq::ticks());
                 }
-                true
+                // a victim running on another CPU is told to look at its kill flag now instead of at
+                // its next tick, so a kill takes effect promptly whichever CPU the victim is on
+                let target = (t.state == State::Running && t.cpu != cpu::cpu_id()).then_some(t.cpu);
+                (true, target)
             }
-            _ => false,
+            _ => (false, None),
         }
-    })
+    });
+    if ok {
+        match ipi_to {
+            Some(c) if cpu::is_online(c) => crate::irq::send_ipi(c),
+            _ => kick_idle(),
+        }
+    }
+    ok
 }
 
 /// Hands the running thread's id and name to f, for the fatal fault report. Never blocks and never
@@ -631,7 +811,7 @@ pub fn with_current_ident(f: impl FnOnce(u32, &str)) -> bool {
     let Some(s) = SCHED.try_lock() else {
         return false;
     };
-    let Some(t) = s.threads.get(s.current) else {
+    let Some(t) = s.threads.get(s.current()) else {
         return false;
     };
     f(t.id, &t.name);
@@ -642,7 +822,7 @@ pub fn with_current_ident(f: impl FnOnce(u32, &str)) -> bool {
 pub fn with_current<R>(f: impl FnOnce(&mut Thread) -> R) -> R {
     without_irq(|| {
         let mut s = SCHED.lock();
-        let c = s.current;
+        let c = s.current();
         f(&mut s.threads[c])
     })
 }
@@ -684,7 +864,7 @@ pub fn wait_child(deadline: Option<u64>) -> Result<(u32, u64), WaitError> {
     let d = irq_save();
     let r = loop {
         let mut s = SCHED.lock();
-        let c = s.current;
+        let c = s.current();
         let me = s.threads[c].id;
         if let Some(i) = s.exits.iter().position(|e| e.parent == me) {
             let e = s.exits.remove(i);
@@ -718,7 +898,7 @@ pub fn wait_child(deadline: Option<u64>) -> Result<(u32, u64), WaitError> {
 pub fn set_blocked(deadline: Option<u64>) {
     without_irq(|| {
         let mut s = SCHED.lock();
-        let c = s.current;
+        let c = s.current();
         s.threads[c].state = State::Blocked;
         s.threads[c].deadline = deadline;
     })
@@ -747,29 +927,38 @@ pub fn deadline_passed(deadline: Option<u64>) -> bool {
 
 /// Makes a blocked thread runnable (no effect if it is not blocked).
 pub fn wake(id: u32) {
-    without_irq(|| {
+    let woke = without_irq(|| {
         let mut s = SCHED.lock();
-        if let Some(t) = s.threads.iter_mut().find(|t| t.id == id)
-            && t.state == State::Blocked
-        {
-            t.state = State::Ready;
+        match s.threads.iter_mut().find(|t| t.id == id) {
+            Some(t) if t.state == State::Blocked => {
+                t.wake_up(crate::irq::ticks());
+                true
+            }
+            _ => false,
         }
-    })
+    });
+    if woke {
+        kick_idle();
+    }
 }
 
 /// Hands a message to a blocked receiver; gives the message back if the receiver is gone.
 pub fn deliver(id: u32, msg: crate::ipc::Msg) -> Result<(), crate::ipc::Msg> {
-    without_irq(|| {
+    let r = without_irq(|| {
         let mut s = SCHED.lock();
         match s.threads.iter_mut().find(|t| t.id == id) {
             Some(t) if t.state == State::Blocked => {
                 t.mailbox = Some(msg);
-                t.state = State::Ready;
+                t.wake_up(crate::irq::ticks());
                 Ok(())
             }
             _ => Err(msg),
         }
-    })
+    });
+    if r.is_ok() {
+        kick_idle();
+    }
+    r
 }
 
 /// Takes the message delivered to the current thread, if any.

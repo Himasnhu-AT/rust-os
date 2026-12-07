@@ -28,7 +28,7 @@ Phase 1 produced verified building blocks; phase 2 connects them into a system a
 | # | Milestone | Done when | Quality bar |
 |---|---|---|---|
 | M14 | Persistent system | `vfsd` serves `ffs` over virtio-blk; files survive reboot; power-cut test at VM level; `/etc` persisted, installer runs once | per-block checksums on **file data** too; fsck in CI |
-| M15 | SMP scheduler | PSCI bring-up, per-CPU run queues, IPIs, stealing, priority classes with inheritance for IPC servers; tests run at 1 and 4 CPUs | priority classes and inheritance; SMP in the default CI run, not manual |
+| M15 | SMP scheduler | PSCI bring-up, per-CPU run queues, IPIs, stealing, priority classes with inheritance for IPC servers; tests run at 1 and 4 CPUs | priority classes and inheritance; SMP in the default CI run, not manual. Partly done: PSCI bring-up, one locked run queue, IPIs, priority classes with aging, boot test at 1, 2 and 4 CPUs in CI (docs/SMP.md); not done: per-CPU queues and stealing, priority inheritance for IPC servers |
 | M16 | Real desktop | compositor owns virtio-gpu/input; window protocol over IPC with shared-memory surfaces; terminal (EL0 `sh` on a pty), files, editor, settings, monitor, calculator; graphical login | popup/subsurface window types, clipboard with drag and drop, keyboard layout set beyond two, UTF-8 beyond Latin via a fallback font chain |
 | M17 | Sockets and TCP | TCP (NewReno, window scaling, reassembly, RFC 5961, randomised ISN), UDP sockets API, `curl`/`nc`/`host` tools, loopback | IPv6 and SACK are in scope. Partly done: TCP, TCP sockets, loopback, `nc`/`wget`/`host`; not done: UDP sockets, IPv6, SACK (see the M17 table) |
 | M18 | Crypto and secure transport | AES-GCM, ChaCha20-Poly1305, X25519, Ed25519, SHA-2, HKDF, constant-time, Wycheproof/CAVP vectors; TLS 1.3 client and server; entropy from virtio-rng with CSPRNG | TLS server and 1.2 fallback decision documented; **no** hand-rolled ECDSA/RSA verification without differential tests against an independent implementation |
@@ -258,7 +258,7 @@ Design: the TCP engine is `libs/net/src/tcp.rs` (`forbid(unsafe_code)`, no alloc
 ### M13 Hardening & release — OSTEP ch. 26-32 on SMP
 | Edge case | Status |
 |---|---|
-| SMP: every lock-order and IRQ-masking assumption in `sched.rs` and `ipc.rs` (currently "syscalls run with interrupts masked, one CPU") is revisited; those comments name #28 | P |
+| SMP: every lock-order and IRQ-masking assumption in `sched.rs` and `ipc.rs` is revisited; the audit of every static and lock is in docs/SMP.md | P (audited by reading and by the 2- and 4-CPU boot tests; no race detector) |
 | Data-race checking of host crates under Miri | P |
 | ASLR, PAC/BTI | P |
 
