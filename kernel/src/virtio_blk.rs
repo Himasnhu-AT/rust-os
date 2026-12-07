@@ -213,14 +213,14 @@ fn pattern(sector: u64, buf: &mut [u8]) {
 /// Boot self-test. Non-destructive: every sector it touches is restored, so it is safe on a disk
 /// that holds data. Prints SKIPPED (not OK) when no device is attached; ktest decides whether that
 /// is acceptable (scripts/ktest.sh with KTEST_NO_DISK=1).
-pub fn selftest() {
+pub fn selftest() -> Option<BlockDev> {
     let mut dev = match BlockDev::init() {
         Ok(d) => d,
         Err(InitError::NoDevice) => {
             crate::println!(
                 "selftest: virtio-blk SKIPPED: no virtio-blk device attached (use -device virtio-blk-device)"
             );
-            return;
+            return None;
         }
         Err(e) => panic!("virtio-blk: device present but init failed: {e:?}"),
     };
@@ -249,7 +249,7 @@ pub fn selftest() {
         crate::println!(
             "selftest: virtio-blk OK ({cap} sectors, READ-ONLY device: reads and {REJECTED}+1 rejections checked, write path not exercised)"
         );
-        return;
+        return Some(dev);
     }
 
     // single sectors: first, second, middle, last
@@ -316,4 +316,101 @@ pub fn selftest() {
     crate::println!(
         "selftest: virtio-blk OK ({cap} sectors, first/last/middle patterned and restored, 35 KiB multi-chunk transfer, flush, {REJECTED} bad requests rejected, 4 KiB adapter)"
     );
+    Some(b4.into_inner())
+}
+
+/// The one device, kept after the boot self-test for the file service (the driver stays in the
+/// kernel, like the network driver: EL0 has no way to map device registers or get DMA memory).
+static DEV: spin::Mutex<Option<BlockDev>> = spin::Mutex::new(None);
+const NO_OWNER: u64 = u64::MAX;
+/// Thread id of the process that holds the device (see [claim]).
+static OWNER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(NO_OWNER);
+
+/// Keeps the device the self-test brought up.
+pub fn install(dev: BlockDev) {
+    *DEV.lock() = Some(dev);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClaimError {
+    NoDevice,
+    ReadOnly,
+    /// Another live process holds the device.
+    Busy,
+}
+
+/// Gives the device to process `id` (at most one live holder: two file services on one disk
+/// would corrupt it). A holder that has died (`alive` says so) loses it. Returns the capacity in
+/// 4 KiB blocks. Callers decide who may ask; this only enforces exclusivity.
+pub fn claim(id: u32, alive: impl Fn(u32) -> bool) -> Result<u64, ClaimError> {
+    crate::sched::without_irq(|| {
+        let g = DEV.lock();
+        let dev = g.as_ref().ok_or(ClaimError::NoDevice)?;
+        let geo = dev.geometry();
+        if geo.read_only {
+            return Err(ClaimError::ReadOnly);
+        }
+        let cur = OWNER.load(Ordering::Acquire);
+        if cur != NO_OWNER && cur != u64::from(id) && alive(cur as u32) {
+            return Err(ClaimError::Busy);
+        }
+        OWNER.store(u64::from(id), Ordering::Release);
+        Ok(geo.capacity_sectors / blkdev::SECTORS_PER_BLOCK)
+    })
+}
+
+/// True when process `id` is the holder.
+pub fn holds(id: u32) -> bool {
+    OWNER.load(Ordering::Acquire) == u64::from(id)
+}
+
+fn with_dev<R>(f: impl FnOnce(&mut BlockDev) -> Result<R, BlkError>) -> Result<R, BlkError> {
+    crate::sched::without_irq(|| {
+        let mut g = DEV.lock();
+        f(g.as_mut().ok_or(BlkError::DeviceBroken)?)
+    })
+}
+
+/// Reads filesystem block `block` (4096 bytes).
+pub fn read_block(block: u64, buf: &mut [u8]) -> Result<(), BlkError> {
+    with_dev(|d| {
+        let s = block
+            .checked_mul(blkdev::SECTORS_PER_BLOCK)
+            .ok_or(BlkError::OutOfRange)?;
+        if buf.len() != BLOCK_SIZE {
+            return Err(BlkError::BadBlockBuffer);
+        }
+        d.read(s, buf)
+    })
+}
+
+/// Writes filesystem block `block` (4096 bytes).
+pub fn write_block(block: u64, buf: &[u8]) -> Result<(), BlkError> {
+    with_dev(|d| {
+        let s = block
+            .checked_mul(blkdev::SECTORS_PER_BLOCK)
+            .ok_or(BlkError::OutOfRange)?;
+        if buf.len() != BLOCK_SIZE {
+            return Err(BlkError::BadBlockBuffer);
+        }
+        d.write(s, buf)
+    })
+}
+
+pub fn flush() -> Result<(), BlkError> {
+    with_dev(|d| d.flush())
+}
+
+/// Called before the machine stops: makes everything written so far durable. Silent when there is
+/// no (writable) device; a failure is reported, there is nothing else left to do about it.
+pub fn shutdown_flush() {
+    let present =
+        crate::sched::without_irq(|| DEV.lock().as_ref().is_some_and(|d| !d.geometry().read_only));
+    if !present {
+        return;
+    }
+    match flush() {
+        Ok(()) => crate::println!("virtio-blk: flushed at shutdown"),
+        Err(e) => crate::println!("virtio-blk: FLUSH AT SHUTDOWN FAILED: {e:?}"),
+    }
 }

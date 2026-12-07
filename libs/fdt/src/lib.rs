@@ -189,6 +189,9 @@ pub struct BootOptions {
     pub login_test: bool,
     /// `ferrite.login=1`: start the interactive login on the console after the self-tests.
     pub login: bool,
+    /// `ferrite.persist-check=1` (with `ferrite.login-test=1`): a second boot on a disk that an
+    /// earlier boot wrote. Runs only the login scenario, against the files that boot left.
+    pub persist_check: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,12 +202,14 @@ pub enum OptionError<'a> {
     Duplicate(&'a str),
     /// `ferrite.login=1` and `ferrite.login-test=1` together: both would own the console.
     Conflict,
+    /// `ferrite.persist-check=1` without `ferrite.login-test=1`: there is nothing for it to check.
+    NeedsLoginTest,
 }
 
 impl BootOptions {
     pub fn parse(bootargs: &str) -> Result<BootOptions, OptionError<'_>> {
         let mut o = BootOptions::default();
-        let (mut seen_test, mut seen_login) = (false, false);
+        let (mut seen_test, mut seen_login, mut seen_persist) = (false, false, false);
         for word in bootargs.split(' ').filter(|w| !w.is_empty()) {
             let Some(opt) = word.strip_prefix("ferrite.") else {
                 continue;
@@ -213,6 +218,7 @@ impl BootOptions {
             let (slot, seen) = match key {
                 "login-test" => (&mut o.login_test, &mut seen_test),
                 "login" => (&mut o.login, &mut seen_login),
+                "persist-check" => (&mut o.persist_check, &mut seen_persist),
                 _ => return Err(OptionError::Unknown(word)),
             };
             if value != "1" {
@@ -225,6 +231,9 @@ impl BootOptions {
         }
         if o.login && o.login_test {
             return Err(OptionError::Conflict);
+        }
+        if o.persist_check && !o.login_test {
+            return Err(OptionError::NeedsLoginTest);
         }
         Ok(o)
     }
@@ -334,6 +343,16 @@ mod tests {
         assert!(t.login_test && !t.login);
         let l = BootOptions::parse("ferrite.login=1").unwrap();
         assert!(l.login && !l.login_test);
+    }
+
+    #[test]
+    fn persist_check_needs_the_login_test() {
+        let o = BootOptions::parse("ferrite.login-test=1 ferrite.persist-check=1").unwrap();
+        assert!(o.login_test && o.persist_check);
+        assert_eq!(
+            BootOptions::parse("ferrite.persist-check=1"),
+            Err(OptionError::NeedsLoginTest)
+        );
     }
 
     #[test]

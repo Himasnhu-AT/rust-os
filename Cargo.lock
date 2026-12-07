@@ -150,6 +150,14 @@ name = "perm"
 version = "0.1.0"
 
 [[package]]
+name = "persist"
+version = "0.1.0"
+dependencies = [
+ "ffs",
+ "vfs",
+]
+
+[[package]]
 name = "pipe"
 version = "0.1.0"
 

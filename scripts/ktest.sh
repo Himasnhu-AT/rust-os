@@ -4,8 +4,10 @@
 set -eu
 cd "$(dirname "$0")/.."
 cargo kbuild
-# A zeroed 8 MiB raw disk is attached as virtio-blk. KTEST_NO_DISK=1 boots without a disk instead and
-# then requires the kernel's explicit "virtio-blk SKIPPED" line; there is no other way to skip the disk test.
+# A zeroed 8 MiB raw disk is attached as virtio-blk. The first boot formats it (the file service keeps
+# the login scenario's files there) and a second boot on the same image checks that they survived (see
+# the end of this script). KTEST_NO_DISK=1 boots without a disk instead and then requires the kernel's
+# explicit "virtio-blk SKIPPED" line; there is no other way to skip the disk test.
 dir=$(mktemp -d)
 log=$dir/log
 disk=$dir/disk.img
@@ -55,6 +57,8 @@ PYEOF
   fw_args="-fw_cfg name=opt/ferrite/http-port,string=$http_port"
 fi
 status=0
+# a random value the first boot writes to the disk and the second boot must read back
+token=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
 # The login scenario reads the console: ferrite.login-test=1 enables it, and the serial input is a fifo
 # that a feeder fills, step by step, after it has seen each prompt in the log. Nothing is timed by
 # sleeping except the wait for a lockout to expire; every other step waits for the text it needs and
@@ -123,6 +127,7 @@ feeder() {
   await '$ ' && feed 'echo one\necho two\n'
   await '$ '
   await '$ ' && feed "$(printf 'echo %0250d' 0)\n"
+  await '$ ' && feed "echo persist-$token > persist-token\n"
   await '$ ' && feed 'exit 0\n'
   await "login: done" 30
 }
@@ -265,10 +270,14 @@ echo "$out" | grep -q "sandbox-probe: spawn policy OK"
 echo "$out" | grep -q "selftest: sandbox OK"
 if [ "${KTEST_NO_DISK:-0}" = 1 ]; then
   echo "$out" | grep -q "selftest: virtio-blk SKIPPED: no virtio-blk device attached"
+  echo "$out" | grep -q "^vfsd: no block device: files live in memory only"
 else
   echo "$out" | grep -q "selftest: virtio-blk OK (.* sectors, first/last/middle patterned and restored"
-  # the self-test is non-destructive: the host image must be all zeros again
-  [ "$(cksum <"$disk")" = "$(head -c 8388608 /dev/zero | cksum)" ]
+  # the file service found the disk blank and formatted it; the image now holds a filesystem
+  echo "$out" | grep -q "^vfsd: formatted a blank disk (2048 blocks of 4096 bytes)"
+  ! echo "$out" | grep -q "^vfsd: mounted the disk"
+  echo "$out" | grep -q "^virtio-blk: flushed at shutdown"
+  [ "$(cksum <"$disk")" != "$(head -c 8388608 /dev/zero | cksum)" ] || { echo "boot test FAILED: nothing was written to the disk"; exit 1; }
 fi
 if [ "${KTEST_NO_NET:-0}" = 1 ]; then
   echo "$out" | grep -q "selftest: virtio-net SKIPPED: no virtio-net device attached"
@@ -310,4 +319,57 @@ fi
 echo "$out" | grep -q "selftest: user mode OK"
 echo "$out" | grep -q "dtb: .*memory (1073741824, 536870912)"
 echo "$out" | grep -q "Hello Ferrite"
+# Second boot on the same disk image: the accounts the installer made and the files alice wrote are
+# still there, nothing is formatted, the installer sees it already ran, and alice can log in with the
+# password hash that was stored on the disk.
+if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
+  log=$dir/log2
+  fifo2=$dir/in2
+  mkfifo "$fifo2"
+  exec 3<>"$fifo2"
+  pos=0
+  feeder2() {
+    await "login: " && feed 'alice\n'
+    await "Password: " && feed 'wonderland\n'
+    await "login: starting a session for alice" 90
+    await '$ ' && feed 'cat persist-token\n'
+    await '$ ' && feed 'cat session-note\n'
+    await '$ ' && feed 'exit 0\n'
+    await "login: done" 30
+  }
+  # shellcheck disable=SC2086
+  timeout 180 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -nographic -semihosting $disk_args \
+    -append "ferrite.login-test=1 ferrite.persist-check=1" -kernel target/aarch64-unknown-none-softfloat/debug/kernel <"$fifo2" >"$log" 2>&1 &
+  qpid=$!
+  feeder2 &
+  fpid=$!
+  status=0
+  wait "$qpid" || status=$?
+  kill "$fpid" 2>/dev/null || true
+  exec 3>&-
+  out2=$(cat "$log")
+  echo "$out2"
+  if [ -s "$dir/feeder.err" ]; then
+    cat "$dir/feeder.err"
+    echo "second boot FAILED: the scripted console session stopped"
+    exit 1
+  fi
+  [ "$status" -eq 0 ] || { echo "second boot FAILED: qemu exited with status $status (124 = timeout/hang)"; exit 1; }
+  ! echo "$out2" | grep -q '^\*\*\* \(EXCEPTION\|KERNEL PANIC\)' || { echo "second boot FAILED: exception or panic"; exit 1; }
+  clean2=$(printf '%s\n' "$out2" | tr -d '\r')
+  p2() { printf '%s\n' "$clean2" | grep -qE -- "$1" || { echo "second boot FAILED: missing: $1"; exit 1; }; }
+  p2 "^selftest: virtio-blk OK "
+  p2 "^vfsd: mounted the disk: journal replayed if needed, filesystem check clean, snapshot [1-9][0-9]* "
+  ! printf '%s\n' "$clean2" | grep -q "^vfsd: formatted" || { echo "second boot FAILED: the disk was formatted again"; exit 1; }
+  p2 "^installer: already installed "
+  ! printf '%s\n' "$clean2" | grep -q "installer: created" || { echo "second boot FAILED: the installer ran again"; exit 1; }
+  printf '%s\n' "$clean2" | grep -qxF "persist-$token" || { echo "second boot FAILED: the token written by the first boot did not come back"; exit 1; }
+  p2 "^written by alice$"
+  p2 "^login-demo: /home/alice/session-note is owned by uid 1000 gid 100"
+  p2 "^login-demo: /etc/shadow is mode 0600 owned by uid 50 gid 50"
+  p2 "^selftest: login OK "
+  p2 "^selftest: persistence OK "
+  p2 "^virtio-blk: flushed at shutdown"
+  echo "second boot passed: files, accounts and password hashes survived a reboot"
+fi
 echo "boot test passed"

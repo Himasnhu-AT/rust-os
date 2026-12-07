@@ -5,6 +5,11 @@
 //! development defaults in authd::defaults, then fixes owners and modes: shadow is 0600 owned by the
 //! authd service account, so only authd and root can read the password hashes. It never overwrites
 //! anything: a file that exists already is an error (O_EXCL), and every step is checked.
+//!
+//! It runs once per disk: its last step creates `/etc/installed`. When that marker is there the
+//! accounts are checked to be present and the installer ends with status 0 without touching them.
+//! When /etc exists without the marker, an earlier install was cut short; that is an error that
+//! needs a person, not something to redo over the top of what is there.
 #![no_std]
 #![no_main]
 
@@ -27,6 +32,9 @@ static ALLOC: LockedHeap = LockedHeap::empty();
 
 #[unsafe(link_section = ".bss.heap")]
 static mut HEAP: [u8; HEAP_SIZE] = [0; HEAP_SIZE];
+
+/// Created last: its presence says the install finished.
+const MARKER: &str = "/etc/installed";
 
 fn fail(what: &str, e: FsError) -> ! {
     print(&alloc::format!("installer: {what}: {}\n", status_msg(e.0)));
@@ -66,6 +74,26 @@ pub extern "C" fn _start() -> ! {
         Err(e) => fail("whoami", e),
     }
 
+    match fs.stat(MARKER) {
+        Ok(_) => {
+            for p in ["/etc/passwd", "/etc/group", "/etc/shadow"] {
+                fs.stat(p).unwrap_or_else(|e| fail(p, e));
+            }
+            print(
+                "installer: already installed (/etc/installed exists): accounts and files left as they are\n",
+            );
+            exit(0)
+        }
+        Err(FsError(ENOENT)) => {}
+        Err(e) => fail(MARKER, e),
+    }
+    if fs.stat("/etc").is_ok() {
+        print(
+            "installer: /etc exists but /etc/installed does not: an earlier install was interrupted, refusing to guess\n",
+        );
+        exit(1)
+    }
+
     let t0 = uptime_ms();
     let mut scratch = vec![ZERO_BLOCK; DEV_PARAMS.blocks()];
     let files = defaults::render(|u, pw| {
@@ -101,6 +129,8 @@ pub extern "C" fn _start() -> ! {
         0o600,
         Some((AUTHD_UID, AUTHD_GID)),
     );
+
+    write_file(&fs, MARKER, "installed\n", 0o644, None);
 
     let accounts = defaults::USERS.len();
     let mut msg = String::new();

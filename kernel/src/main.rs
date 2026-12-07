@@ -89,9 +89,20 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     irq_selftest();
     sched_selftest();
     mm::kstack::selftest();
+    // before the user-mode tests: the login scenario's file service keeps its files on this disk
+    if let Some(dev) = virtio_blk::selftest() {
+        virtio_blk::install(dev);
+    }
+    if sys::persist_check() {
+        // second boot of the persistence test: only the login scenario runs, on the files the
+        // first boot left on the disk
+        login_selftest();
+        println!("selftest: persistence OK (the second boot found the first boot's files)");
+        virtio_blk::shutdown_flush();
+        semihosting::exit(0)
+    }
     user_selftest();
     negtest::run();
-    virtio_blk::selftest();
     netdev::selftest();
 
     #[cfg(feature = "fault-test")]
@@ -111,6 +122,7 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     let Some(mut disp) = display::Display::init() else {
         println!("no display device: headless mode");
         println!("Hello Ferrite");
+        virtio_blk::shutdown_flush();
         semihosting::exit(0)
     };
     let mut devs = input::init();

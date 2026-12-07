@@ -114,6 +114,12 @@ impl Host for KernelHost {
 
 static LOGIN_TEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static LOGIN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static PERSIST_CHECK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// `ferrite.persist-check=1` was given: this is the second boot of the persistence test.
+pub fn persist_check() -> bool {
+    PERSIST_CHECK.load(core::sync::atomic::Ordering::Relaxed)
+}
 
 /// `ferrite.login-test=1` was given: run the scripted login scenario (it needs console input).
 pub fn login_test() -> bool {
@@ -159,6 +165,7 @@ pub fn probe_dtb(x0: usize) {
         .unwrap_or_else(|e| panic!("bad boot argument in '{bootargs}': {e:?}"));
     LOGIN_TEST.store(opts.login_test, core::sync::atomic::Ordering::Relaxed);
     LOGIN.store(opts.login, core::sync::atomic::Ordering::Relaxed);
+    PERSIST_CHECK.store(opts.persist_check, core::sync::atomic::Ordering::Relaxed);
     crate::power::set_conduit(f.string("psci", "method"));
     let (base, size) = f.memory().expect("device tree has no memory node");
     crate::println!(

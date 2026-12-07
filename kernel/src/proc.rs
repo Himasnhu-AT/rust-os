@@ -5,7 +5,8 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::arch::global_asm;
 
-pub const STACK_PAGES: usize = 8;
+/// 128 KiB: the filesystem (ffs) keeps several 4 KiB blocks on the stack at once.
+pub const STACK_PAGES: usize = 32;
 pub const STACK_TOP: usize = USER_BASE + 0x80_0000;
 
 global_asm!(

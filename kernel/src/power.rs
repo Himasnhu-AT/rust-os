@@ -63,6 +63,7 @@ fn call(function: u64) -> Result<i64, Error> {
 /// Powers the machine off. Returns only if that was not possible.
 pub fn power_off() -> Error {
     crate::sys::klog("power off requested");
+    crate::virtio_blk::shutdown_flush();
     match call(SYSTEM_OFF) {
         Ok(status) => Error::Failed(status),
         Err(e) => e,
@@ -72,6 +73,7 @@ pub fn power_off() -> Error {
 /// Restarts the machine. Returns only if that was not possible.
 pub fn restart() -> Error {
     crate::sys::klog("restart requested");
+    crate::virtio_blk::shutdown_flush();
     match call(SYSTEM_RESET) {
         Ok(status) => Error::Failed(status),
         Err(e) => e,

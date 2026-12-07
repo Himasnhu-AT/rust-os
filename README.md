@@ -23,7 +23,7 @@ Heavy commands are best run one at a time; the boot test takes about a minute af
 
 ### Trying the login and shell by hand
 `ferrite.login=1` (QEMU `-append`) starts the text login on the serial console; the first-boot installer creates `/etc/passwd`, `/etc/group`
-and `/etc/shadow`. The file service is still in memory, so accounts are recreated at every boot.
+and `/etc/shadow`. With a virtio-blk disk the file service keeps its tree there (a blank disk is formatted on first boot, the installer runs once); without one it is in memory and the accounts are recreated at every boot.
 
 **Development accounts (public, development only; fixed salts because there is no entropy source yet):**
 
