@@ -352,8 +352,11 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     };
     let fs = match Fs::connect(0) {
         Ok(f) => f,
-        Err(_) => {
-            print("sh: cannot connect to the file service\n");
+        Err(e) => {
+            print(&alloc::format!(
+                "sh: cannot connect to the file service: {}\n",
+                ush::errmsg(e.0)
+            ));
             exit(10)
         }
     };

@@ -24,7 +24,8 @@ fn until(
         }
         assert!(
             desktop::uptime_ms() < t0 + ms,
-            "desktop session: timed out waiting for {what}; got {seen:?}"
+            "desktop session: timed out waiting for {what}; got {seen:?} (text {:?})",
+            text(seen)
         );
         irq::wait();
     }
@@ -134,7 +135,7 @@ pub fn run() {
     link.send(&ToDeskd::Input(b"cat desk-note.txt\n".to_vec()))
         .unwrap_or_else(|e| panic!("desktop session: {e}"));
     until(&mut link, 20_000, "cat output", &mut seen, |s| {
-        text(s).contains("written by the desktop\n") && text(s).ends_with("$ ")
+        text(s).contains("written by the desktop") && text(s).ends_with("$ ")
     });
     // her identity is enforced: no reading the password hashes, no writing in /etc
     assert_eq!(

@@ -60,7 +60,10 @@ fn fail(why: &str) {
 
 struct Session {
     shell: i64,
+    /// The file-service badges of the shell's session and of the daemon's own (a badge can be
+    /// attached by one client only).
     badge: u64,
+    fs_badge: u64,
     /// The identity the user's file requests run under (a second session next to the shell's).
     fs: Fs,
     /// The capability `fs` was connected with.
@@ -196,15 +199,20 @@ impl Daemon {
         if self.session.is_some() {
             return fail("a session is already open");
         }
-        let badge = self.next_badge;
-        self.next_badge += 1;
+        let (badge, fs_badge) = (self.next_badge, self.next_badge + 1);
+        self.next_badge += 2;
         if self.control.bind(badge, uid, gid, groups).is_err() {
+            return fail("cannot bind the user's identity at the file service");
+        }
+        if self.control.bind(fs_badge, uid, gid, groups).is_err() {
+            let _ = self.control.unbind(badge);
             return fail("cannot bind the user's identity at the file service");
         }
         let undo = |d: &Daemon| {
             let _ = d.control.unbind(badge);
+            let _ = d.control.unbind(fs_badge);
         };
-        let mine = cap_derive_badged(self.ep, R_SEND | R_GRANT, badge);
+        let mine = cap_derive_badged(self.ep, R_SEND | R_GRANT, fs_badge);
         let theirs = cap_derive_badged(self.ep, R_SEND | R_GRANT, badge);
         if mine < 0 || theirs < 0 {
             for c in [mine, theirs] {
@@ -255,6 +263,7 @@ impl Daemon {
         self.session = Some(Session {
             shell,
             badge,
+            fs_badge,
             fs,
             fs_cap: mine as u64,
             to_shell: in_w,
@@ -270,8 +279,10 @@ impl Daemon {
         cap_close(s.from_shell);
         s.fs.close();
         cap_close(s.fs_cap);
-        if self.control.unbind(s.badge).is_err() {
-            uprintln!("deskd: cannot revoke the session identity");
+        for b in [s.badge, s.fs_badge] {
+            if self.control.unbind(b).is_err() {
+                uprintln!("deskd: cannot revoke the session identity");
+            }
         }
     }
 

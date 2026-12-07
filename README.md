@@ -16,7 +16,7 @@ kernel tests; nothing else is needed.
 | Full headless boot test | `sh scripts/ktest.sh` | boots the kernel in QEMU and checks 100+ output lines: MMU audit, scheduler, IPC, file service, shell session, **scripted login**, virtio-blk, virtio-net (DHCP + ping), compositor checksum |
 | Same, without devices | `KTEST_NO_DISK=1 sh scripts/ktest.sh`, `KTEST_NO_NET=1 sh scripts/ktest.sh`, `KTEST_NO_RNG=1 sh scripts/ktest.sh` | the explicit "device missing" paths (without virtio-rng TCP fails closed) |
 | Kernel fault tests | `sh scripts/fault-tests.sh` | W^X violation, kernel stack overflow (thread and boot stack), heap exhaustion each end in the expected diagnostic |
-| Desktop in a window | `cargo krun` | virtio-gpu desktop with anti-aliased fonts, mouse and keyboard, dock, damage-region repaint, Terminal running `fsh` |
+| Desktop in a window | `cargo krun` | virtio-gpu desktop with anti-aliased fonts, mouse and keyboard, dock, damage-region repaint, Terminal running the EL0 `sh`, Files, Text Editor, Calculator, Settings |
 | Build only | `cargo kbuild` | |
 
 Heavy commands are best run one at a time; the boot test takes about a minute after the first build.
@@ -50,8 +50,8 @@ Working and tested:
 - **Network:** virtio-net, ARP, IPv4, ICMP, UDP, DHCP, DNS (host-tested, boot-tested against QEMU user networking). No TCP or sockets yet.
 - **GUI:** the compositor and widget toolkit exist as host-tested libraries and render a checksummed scene headlessly. The on-screen desktop (`libs/deskui`, host-tested, anti-aliased fonts, native 2x rendering)
   boots to a graphical login (development accounts below, Argon2id, lockout, Shut down / Restart), then shows the session user in the top bar with a clock (RTC), power (QEMU: AC only), network and
-  volume (no audio device: shown as such) tray, quick settings, minimise to the dock, Alt-Tab, and lock / log out. The Terminal runs `fsh` as the signed-in user with real permission checks.
-  Limits: that shell is the in-kernel one, not the EL0 `sh`; the compositor and the desktop are not connected; no audio driver, no battery on QEMU, no password change; power buttons use PSCI and are untested.
+  volume (no audio device: shown as such) tray, quick settings, minimise to the dock, Alt-Tab, and lock / log out. The Terminal runs the EL0 `sh` on pipes as the signed-in user (identity bound at the file service by the session daemon `deskd`), and Files, Text Editor, Calculator and Settings work on the same file service.
+  Limits: the compositor and the desktop are not connected (the desktop is drawn by the kernel); the apps have no rename, copy or selection, and their settings are not saved; no audio driver, no battery on QEMU, no password change; power buttons use PSCI and are untested.
 
 Not done (see the roadmap for the plan): persistent root filesystem, TLS, SMP, graphical session on the new compositor and apps, memory
 quotas, KASLR/PAC/BTI, CI matrix with fuzzing and Miri. Known weak spot: the kernel scheduler is a single-CPU round-robin without priorities.
