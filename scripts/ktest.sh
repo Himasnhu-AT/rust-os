@@ -57,7 +57,7 @@ fi
 # KTEST_SMP=N boots with N CPUs (QEMU -smp N); the kernel must bring them all up with PSCI and the
 # SMP self-test must see threads run on every one. Default: one CPU.
 smp=${KTEST_SMP:-1}
-case $smp in [1-9]) ;; *) echo "ktest: KTEST_SMP must be a CPU count from 1 to 9, got '$smp'"; exit 1 ;; esac
+case $smp in [1-8]) ;; *) echo "ktest: KTEST_SMP must be a CPU count from 1 to 8 (the kernel's limit), got '$smp'"; exit 1 ;; esac
 status=0
 # The login scenario reads the console: ferrite.login-test=1 enables it, and the serial input is a fifo
 # that a feeder fills, step by step, after it has seen each prompt in the log. Nothing is timed by

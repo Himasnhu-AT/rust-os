@@ -185,9 +185,11 @@ extern "C" fn sleeper(i: usize) {
 
 fn sched_selftest() {
     use core::sync::atomic::Ordering::Relaxed;
-    sched::spawn("spin-a", spinner, 0).expect("spawn");
-    sched::spawn("spin-b", spinner, 1).expect("spawn");
-    sched::spawn("sleeper", sleeper, 2).expect("spawn");
+    let workers = [
+        sched::spawn("spin-a", spinner, 0).expect("spawn"),
+        sched::spawn("spin-b", spinner, 1).expect("spawn"),
+        sched::spawn("sleeper", sleeper, 2).expect("spawn"),
+    ];
     let t0 = desktop::uptime_ms();
     while desktop::uptime_ms() < t0 + 3000 {
         irq::wait();
@@ -204,7 +206,11 @@ fn sched_selftest() {
         "scheduler did not run all threads: {c:?}"
     );
     STOP_SPINNERS.store(true, Relaxed);
-    sched::yield_now();
+    // Wait (bounded) until the workers are gone and reaped: with several CPUs a thread reaped in the
+    // middle of a later self-test (kernel stack slots, frame counts) would change what it counts.
+    for id in workers {
+        wait_gone(id);
+    }
     println!("selftest: scheduler OK (3 threads preempted; work counters {c:?})");
 }
 
@@ -228,9 +234,9 @@ fn smp_selftest() {
     let n = cpu::online_count();
     assert_eq!(n, cpu::configured(), "not every configured CPU is online");
     let all: u64 = (1u64 << n) - 1;
-    for _ in 0..n + 1 {
-        sched::spawn("cpu-spin", cpu_spinner, 0).expect("spawn cpu-spin");
-    }
+    let workers: alloc::vec::Vec<u32> = (0..n + 1)
+        .map(|_| sched::spawn("cpu-spin", cpu_spinner, 0).expect("spawn cpu-spin"))
+        .collect();
     let t0 = desktop::uptime_ms();
     while SEEN_CPUS.load(Relaxed) & all != all {
         irq::wait();
@@ -241,6 +247,10 @@ fn smp_selftest() {
         );
     }
     SMP_STOP.store(true, Relaxed);
+    // the spinners must be gone and reaped before the next self-test counts kernel stack slots
+    for id in workers {
+        wait_gone(id);
+    }
     // the timer ticks on every CPU (a CPU whose timer is dead would never preempt)
     for c in 0..n {
         assert!(irq::cpu_ticks(c) > 0, "CPU {c} takes no timer interrupts");
