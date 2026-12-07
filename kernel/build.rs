@@ -77,6 +77,7 @@ fn main() {
         "echo-server",
         "echo-client",
         "sandbox-probe",
+        "escape",
         "stress",
         "stress-worker",
         "blocker-recv",

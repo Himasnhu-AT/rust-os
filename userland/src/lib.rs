@@ -544,6 +544,21 @@ pub fn spawn_user(name: &str, args: &[&str], cap: u64, mask: u64, uid: u32) -> i
     )
 }
 
+/// [spawn_user] for a child that must have no network access (a sandboxed application).
+pub fn spawn_user_nonet(name: &str, args: &[&str], cap: u64, mask: u64, uid: u32) -> i64 {
+    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    let Ok(n) = spawnargs::encode(args, &mut blob) else {
+        return -22; // EINVAL
+    };
+    spawn_user_raw(
+        name,
+        cap,
+        mask | 1 << 8 | (uid as u64) << 32,
+        blob.as_ptr() as u64,
+        n as u64,
+    )
+}
+
 /// [spawn_user] with the mask word exactly as given (for tests of hostile values).
 pub fn spawn_user_raw(name: &str, cap: u64, mask_and_uid: u64, ptr: u64, len: u64) -> i64 {
     let r: u64;

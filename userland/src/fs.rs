@@ -301,6 +301,32 @@ impl Control {
         self.call(r, NO_CAP).map(|_| ())
     }
 
+    /// Like [Control::bind], but sessions with this badge can only name things beneath `root` (an
+    /// absolute directory path): the sandbox's private root. Never uid 0.
+    pub fn bind_confined(
+        &self,
+        badge: u64,
+        uid: u32,
+        gid: u32,
+        groups: &[u32],
+        root: &str,
+    ) -> Res<()> {
+        let mut g = [0u32; MAX_GROUPS];
+        if groups.len() > MAX_GROUPS {
+            return Err(FsError(EINVAL));
+        }
+        g[..groups.len()].copy_from_slice(groups);
+        let r = Request::BindConfined {
+            badge,
+            uid,
+            gid,
+            groups: g,
+            ngroups: groups.len() as u8,
+            root,
+        };
+        self.call(r, NO_CAP).map(|_| ())
+    }
+
     pub fn unbind(&self, badge: u64) -> Res<()> {
         self.call(Request::Unbind { badge }, NO_CAP).map(|_| ())
     }

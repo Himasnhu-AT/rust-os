@@ -33,9 +33,12 @@ pub const SYS_STREAM_WRITE: u64 = 24;
 pub const SYS_CONSOLE_CAP: u64 = 25;
 pub const SYS_SPAWN_CAPS: u64 = 26;
 pub const SYS_SHM_UNMAP: u64 = 27;
-/// Like SYS_SPAWN, but the child runs as a given uid. a3 = rights mask in its low 8 bits (bits 8..32
-/// must be zero) and the uid in bits 32..64. Only a system process may use it (EPERM otherwise).
+/// Like SYS_SPAWN, but the child runs as a given uid. a3 = rights mask in its low 8 bits, option
+/// bits in bits 8..32 (only [SPAWN_USER_NO_NET] is defined, any other bit is EINVAL) and the uid in
+/// bits 32..64. Only a system process may use it (EPERM otherwise).
 pub const SYS_SPAWN_USER: u64 = 28;
+/// SYS_SPAWN_USER option: the child (and everything it starts) has no network access.
+pub const SPAWN_USER_NO_NET: u64 = 1 << 8;
 pub const SYS_SOCKET: u64 = 40;
 pub const SYS_CONNECT: u64 = 41;
 pub const SYS_BIND: u64 = 42;
@@ -491,7 +494,7 @@ fn dispatch(f: &mut Frame) {
             // mask, a4/a5 = arguments (spawnargs blob; length 0 = none, the pointer is then ignored).
             // SYS_SPAWN_USER: a3 also carries the child's uid in bits 32..64 (see the constant).
             let origin = if f.x[8] == SYS_SPAWN_USER {
-                if a3 & 0x0000_0000_ffff_ff00 != 0 {
+                if a3 & 0x0000_0000_ffff_fe00 != 0 {
                     return f.x[0] = EINVAL;
                 }
                 sched::Origin::ProcessAs((a3 >> 32) as u32)
@@ -538,7 +541,10 @@ fn dispatch(f: &mut Frame) {
             };
             // the child inherits network access unless the spawner withholds it (SPAWN_NO_NET); a
             // confined utility never passes it on, and a utility program never gets it
-            let withheld = f.x[8] == SYS_SPAWN && a3 & SPAWN_NO_NET != 0;
+            let withheld = match f.x[8] {
+                SYS_SPAWN => a3 & SPAWN_NO_NET != 0,
+                _ => a3 & SPAWN_USER_NO_NET != 0,
+            };
             let child_net = child_net_ok(name, withheld);
             start_program(name, image, boot, &args, child_net, origin)
         }

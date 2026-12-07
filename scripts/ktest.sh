@@ -269,6 +269,10 @@ echo "$out" | grep -q "sandbox: pid [0-9]* started sandbox-probe as pid [0-9]* w
 # the login session's shell is started as the user by the same path
 echo "$out" | grep -q "sandbox: pid [0-9]* started sh as pid [0-9]* with uid 1000"
 echo "$out" | grep -q "login: starting a session for alice (uid 1000)"
+# sandboxed application: confined file session, no system program, no network, nothing outside its root changed
+echo "$out" | grep -q "escape: all [0-9]* attempts to get out were refused as specified"
+echo "$out" | grep -q "login-demo: sandboxed application stayed in its root"
+! echo "$out" | grep -q "escape: FAILED"
 # per-job memory quota: the user's memory bomb ends at the limit, in an error
 echo "$out" | grep -q "may not create shared memory: job memory quota (JobLimit)"
 echo "$out" | grep -q "sandbox-probe: user process confined (no uid change, memory quota enforced)"

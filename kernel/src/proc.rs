@@ -444,6 +444,10 @@ pub static PROGRAMS: &[(&str, &[u8])] = &[
         include_bytes!(concat!(env!("OUT_DIR"), "/sandbox-probe.elf")),
     ),
     (
+        "escape",
+        include_bytes!(concat!(env!("OUT_DIR"), "/escape.elf")),
+    ),
+    (
         "netcheck",
         include_bytes!(concat!(env!("OUT_DIR"), "/netcheck.elf")),
     ),

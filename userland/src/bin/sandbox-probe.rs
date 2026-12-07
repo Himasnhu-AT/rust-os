@@ -72,7 +72,7 @@ fn system_choose_uid() {
     if spawn_user_raw(
         "sandbox-probe",
         NO_CAP,
-        1 << 8 | (USER_UID as u64) << 32,
+        1 << 9 | (USER_UID as u64) << 32,
         0,
         0,
     ) != EINVAL

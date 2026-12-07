@@ -436,13 +436,15 @@ fn login_selftest() {
     let ok0 = syscall::EXITS_OK.load(Relaxed);
     proc::spawn_demo("login-demo").unwrap_or_else(|e| panic!("spawn login-demo: {e}"));
     let t0 = desktop::uptime_ms();
-    // installer + login + sh + login-demo exit 0 (authd and vfsd are killed)
-    while desktop::uptime_ms() < t0 + 90_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + 4 {
+    // installer + login + sh + the sandboxed application and the program it starts + login-demo
+    // exit 0 (authd and vfsd are killed)
+    const FINISHERS: u32 = 6;
+    while desktop::uptime_ms() < t0 + 90_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + FINISHERS {
         irq::wait();
     }
     assert_eq!(
         syscall::EXITS_OK.load(Relaxed),
-        ok0 + 4,
+        ok0 + FINISHERS,
         "the login scenario did not finish"
     );
     // killed services are torn down by the scheduler shortly after: wait for that (a condition, not a
