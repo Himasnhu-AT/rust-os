@@ -573,9 +573,29 @@ impl Desk {
     }
 
     /// Area redrawn when the dock hover or tooltip changes.
+    ///
+    /// The tooltip is centred on its icon and as wide as its label, so it can stick out past the
+    /// dock panel on either side; the area is the panel's plus every icon's widest possible
+    /// tooltip (with its shadow), never a fixed margin.
     fn dock_damage(&self) -> Rect {
+        rr(self.dock_area())
+    }
+
+    /// Everything the dock paints: its panel and soft shadow (20 px sideways, 26 px down), the
+    /// lifted icons and every tooltip. Painting is skipped when the clip misses this area.
+    pub(crate) fn dock_area(&self) -> R {
         let (x, y, w, h) = self.dock_panel();
-        rc(x - 16, y - 56, w + 32, h + 64)
+        let mut area = (x - 24, y - 56, w + 48, h + 88);
+        for (i, (name, _)) in DOCK.iter().enumerate() {
+            let (ix, ..) = self.dock_icon(i);
+            let label = format!("{name} (not available yet)");
+            let tw = (self.fonts.small.measure(&label) + self.scale - 1) / self.scale + 20;
+            let tx = (ix + 28 - tw / 2).clamp(4, (self.w - tw - 4).max(4));
+            // the tooltip box plus its soft shadow (10 px blur) on every side
+            let tip = (tx - 12, y - 56, tw + 24, 40);
+            area = union(area, tip);
+        }
+        area
     }
 
     /// The Terminal's text area geometry: (origin x, origin y, columns, rows).

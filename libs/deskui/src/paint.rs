@@ -145,7 +145,8 @@ impl Desk {
     fn draw_dock<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Gx<'_, S>) {
         let (px, py, pw, ph) = self.dock_panel();
         let (cx0, cy0, cx1, cy1) = c.clip_rect();
-        if px - 16 >= cx1 || px + pw + 16 <= cx0 || py - 64 >= cy1 || py + ph + 16 <= cy0 {
+        let (ax, ay, aw, ah) = self.dock_area();
+        if ax >= cx1 || ax + aw <= cx0 || ay >= cy1 || ay + ah <= cy0 {
             return;
         }
         c.shadow_soft(px, py, pw, ph, 24, 6, 20, 90);
