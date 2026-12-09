@@ -31,6 +31,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ffs"
+version = "0.1.0"
+
+[[package]]
 name = "font8x8"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -93,6 +97,14 @@ version = "0.1.0"
 [[package]]
 name = "perm"
 version = "0.1.0"
+
+[[package]]
+name = "persist"
+version = "0.1.0"
+dependencies = [
+ "ffs",
+ "vfs",
+]
 
 [[package]]
 name = "power"
@@ -192,10 +204,12 @@ dependencies = [
 name = "vfsd"
 version = "0.1.0"
 dependencies = [
+ "ffs",
  "fsproto",
  "fsserver",
  "linked_list_allocator",
  "perm",
+ "persist",
  "userland",
 ]
 

@@ -33,6 +33,11 @@ pub const SYS_STREAM_WRITE: u64 = 24;
 pub const SYS_CONSOLE_CAP: u64 = 25;
 pub const SYS_SPAWN_CAPS: u64 = 26;
 pub const SYS_SHM_UNMAP: u64 = 27;
+/// Block device calls (file service only): claim the disk, read, write, flush one 4096-byte block.
+pub const SYS_BLK_OPEN: u64 = 60;
+pub const SYS_BLK_READ: u64 = 61;
+pub const SYS_BLK_WRITE: u64 = 62;
+pub const SYS_BLK_FLUSH: u64 = 63;
 pub const SYS_SOCKET: u64 = 40;
 pub const SYS_CONNECT: u64 = 41;
 pub const SYS_BIND: u64 = 42;
@@ -361,6 +366,27 @@ pub fn parse_port(s: &str) -> Option<u16> {
         return None;
     }
     s.parse::<u16>().ok().filter(|&p| p != 0)
+}
+
+/// Claims the block device. Returns its size in 4096-byte blocks, or a negative error (ENODEV: no
+/// device, EBUSY: another process holds it, EPERM: not the file service, EROFS: read-only).
+pub fn blk_open() -> i64 {
+    syscall(SYS_BLK_OPEN, 0, 0, 0)
+}
+
+/// Reads block `block` of the claimed device.
+pub fn blk_read(block: u64, buf: &mut [u8; 4096]) -> i64 {
+    syscall(SYS_BLK_READ, block, buf.as_mut_ptr() as u64, 0)
+}
+
+/// Writes block `block` of the claimed device.
+pub fn blk_write(block: u64, buf: &[u8; 4096]) -> i64 {
+    syscall(SYS_BLK_WRITE, block, buf.as_ptr() as u64, 0)
+}
+
+/// Makes the blocks written so far durable.
+pub fn blk_flush() -> i64 {
+    syscall(SYS_BLK_FLUSH, 0, 0, 0)
 }
 
 pub fn sleep_ms(ms: u64) {

@@ -50,6 +50,14 @@ impl Errno {
 }
 
 pub type Res<T> = Result<T, Errno>;
+
+/// Why a saved node table cannot become a [Vfs] (see [Vfs::restore]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreError {
+    /// The slot the problem was found at.
+    pub ino: usize,
+    pub why: &'static str,
+}
 pub type Ino = usize;
 
 const MAX_NAME: usize = 255;
@@ -293,6 +301,164 @@ impl Vfs {
 
     pub fn used_bytes(&self) -> usize {
         self.used
+    }
+
+    /// The node table, slot by slot (inode number = index), for persisting the tree. A node that
+    /// lost its last name but is still open (pinned) is reported as free: it is gone for good once
+    /// the machine restarts, exactly as an unlinked-but-open file is after a crash.
+    pub fn slots(&self) -> impl Iterator<Item = Option<&Node>> {
+        self.nodes
+            .iter()
+            .map(|n| n.as_ref().filter(|n| n.nlink > 0))
+    }
+
+    /// Number of slots in the node table (see [Vfs::slots]).
+    pub fn slot_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Paths protected with [Vfs::protect] beside [SYSTEM_PATHS].
+    pub fn extra_protected(&self) -> &[String] {
+        &self.extra_protected
+    }
+
+    /// Current time (seconds) stamped on changes.
+    pub fn clock(&self) -> u64 {
+        self.now
+    }
+
+    /// Rebuilds a tree from a node table saved with [Vfs::slots]. Nothing is taken on trust: the
+    /// result must be a tree rooted at slot 0 in which every directory has exactly one name and
+    /// the parent it says, every entry names a live node, link counts equal the number of names
+    /// (directories: 2 plus their subdirectories), every live node is reachable, names are valid,
+    /// modes fit in 12 bits and the contents fit in `capacity`. Anything else is an error that
+    /// names the offending slot; there is no repair.
+    pub fn restore(
+        nodes: Vec<Option<Node>>,
+        extra_protected: Vec<String>,
+        capacity: usize,
+        now: u64,
+    ) -> Result<Vfs, RestoreError> {
+        let bad = |ino: usize, why: &'static str| Err(RestoreError { ino, why });
+        match nodes.first() {
+            Some(Some(Node {
+                kind: Kind::Dir { parent: 0, .. },
+                ..
+            })) => {}
+            _ => return bad(0, "slot 0 is not a root directory"),
+        }
+        let n = nodes.len();
+        let mut names = alloc::vec![0u32; n];
+        let mut subdirs = alloc::vec![0u32; n];
+        let mut used = 0usize;
+        for (i, slot) in nodes.iter().enumerate() {
+            let Some(node) = slot else { continue };
+            if node.mode > 0o7777 {
+                return bad(i, "mode has bits above 0o7777");
+            }
+            match &node.kind {
+                Kind::File(d) => used = used.saturating_add(d.len()),
+                Kind::Symlink(t) => {
+                    used = used.saturating_add(t.len());
+                }
+                Kind::Dir { entries, parent } => {
+                    if !matches!(
+                        nodes.get(*parent),
+                        Some(Some(Node {
+                            kind: Kind::Dir { .. },
+                            ..
+                        }))
+                    ) {
+                        return bad(i, "parent is not a directory");
+                    }
+                    for (name, &child) in entries {
+                        if name.is_empty()
+                            || name.len() > MAX_NAME
+                            || name == "."
+                            || name == ".."
+                            || name.contains('/')
+                            || name.contains('\0')
+                        {
+                            return bad(i, "invalid entry name");
+                        }
+                        let Some(Some(c)) = nodes.get(child) else {
+                            return bad(i, "entry names a free or missing slot");
+                        };
+                        names[child] += 1;
+                        if let Kind::Dir { parent: cp, .. } = &c.kind {
+                            if *cp != i {
+                                return bad(child, "directory parent does not match its name");
+                            }
+                            subdirs[i] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if used > capacity {
+            return bad(0, "contents exceed the capacity");
+        }
+        for (i, slot) in nodes.iter().enumerate() {
+            let Some(node) = slot else { continue };
+            if matches!(node.kind, Kind::Dir { .. }) {
+                let want = if i == 0 { 0 } else { 1 };
+                if names[i] != want {
+                    return bad(i, "directory must have exactly one name");
+                }
+                if node.nlink != 2 + subdirs[i] {
+                    return bad(i, "directory link count is wrong");
+                }
+            } else {
+                if names[i] == 0 {
+                    return bad(i, "node has no name");
+                }
+                if node.nlink != names[i] {
+                    return bad(i, "link count is wrong");
+                }
+            }
+        }
+        // every live node must hang off the root (this rules out detached directory cycles)
+        let mut seen = alloc::vec![false; n];
+        let mut stack = alloc::vec![0usize];
+        seen[0] = true;
+        while let Some(d) = stack.pop() {
+            if let Some(Some(Node {
+                kind: Kind::Dir { entries, .. },
+                ..
+            })) = nodes.get(d)
+            {
+                for &c in entries.values() {
+                    if !seen[c] {
+                        seen[c] = true;
+                        stack.push(c);
+                    }
+                }
+            }
+        }
+        if let Some(i) = (0..n).find(|&i| nodes[i].is_some() && !seen[i]) {
+            return bad(i, "node is not reachable from the root");
+        }
+        let free = (0..n).rev().filter(|&i| nodes[i].is_none()).collect();
+        let mut v = Vfs {
+            cred: None,
+            nodes,
+            free,
+            now,
+            capacity,
+            used,
+            pins: BTreeMap::new(),
+            extra_protected: Vec::new(),
+        };
+        for p in &extra_protected {
+            if p != &normalize(p) || !p.starts_with('/') {
+                return bad(0, "protected path is not absolute and normalized");
+            }
+            v.protect(p).map_err(|_| RestoreError {
+                ino: 0,
+                why: "protected path rejected",
+            })?;
+        }
+        Ok(v)
     }
 
     pub fn node(&self, ino: Ino) -> Res<&Node> {

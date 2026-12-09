@@ -8,18 +8,27 @@
 //! around them are in fsserver (host-tested); this program only moves messages. All filesystem
 //! logic is in fsproto::server (host-tested); this program only moves messages, capabilities and
 //! shared memory.
+//!
+//! With `--disk` the tree is kept on the block device (see the `persist` crate): a blank disk is
+//! formatted, a valid one is mounted and checked, anything else is a fatal error with the reason
+//! printed, and every request that changes the tree is saved before it is answered. Without
+//! `--disk` the tree lives in memory only. If `--disk` is given on a machine with no block device
+//! the service says so and runs in memory.
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
 use core::ptr::{read_volatile, write_volatile};
+use ffs::{BLOCK_SIZE, BlockDevice, IoError};
 use fsproto::wire::*;
 use fsserver::{Buf, MAX_SESSIONS, Server};
 use linked_list_allocator::LockedHeap;
+use persist::{OpenError, Origin, Store};
 use userland::*;
 
-const HEAP_SIZE: usize = 2 * 1024 * 1024;
+/// The tree (up to FS_CAPACITY), a copy of it while it is encoded or decoded, and the filesystem's buffers.
+const HEAP_SIZE: usize = 6 * 1024 * 1024;
 const FS_CAPACITY: usize = 1024 * 1024;
 /// Address-space spacing of the per-session shared buffers (BUF_SIZE rounded up generously).
 const SLOT_STRIDE: u64 = 0x1_0000;
@@ -58,6 +67,111 @@ impl Buf for ShmBuf {
     }
 }
 
+/// The disk behind the block-device system calls, one 4 KiB filesystem block at a time.
+struct KernelDisk {
+    blocks: u64,
+}
+
+impl BlockDevice for KernelDisk {
+    fn block_count(&self) -> u64 {
+        self.blocks
+    }
+    fn read_block(&mut self, block: u64, buf: &mut [u8; BLOCK_SIZE]) -> Result<(), IoError> {
+        if block >= self.blocks {
+            return Err(IoError::OutOfRange);
+        }
+        match blk_read(block, buf) {
+            0 => Ok(()),
+            _ => Err(IoError::Device),
+        }
+    }
+    fn write_block(&mut self, block: u64, buf: &[u8; BLOCK_SIZE]) -> Result<(), IoError> {
+        if block >= self.blocks {
+            return Err(IoError::OutOfRange);
+        }
+        match blk_write(block, buf) {
+            0 => Ok(()),
+            _ => Err(IoError::Device),
+        }
+    }
+    fn flush(&mut self) -> Result<(), IoError> {
+        match blk_flush() {
+            0 => Ok(()),
+            _ => Err(IoError::Device),
+        }
+    }
+}
+
+fn fatal(what: &str) -> ! {
+    print(what);
+    exit(1)
+}
+
+/// Brings the disk up as the policy in `persist` says. Returns None when the machine has no block
+/// device (said out loud); every other problem is fatal and nothing is written to a disk that
+/// failed verification.
+fn open_disk(server: &mut Server) -> Option<Store<KernelDisk>> {
+    let blocks = blk_open();
+    if blocks == ENODEV {
+        print("vfsd: no block device: files live in memory only and are lost at power off\n");
+        return None;
+    }
+    if blocks <= 0 {
+        fatal(&alloc::format!(
+            "vfsd: cannot claim the disk (error {blocks})\n"
+        ));
+    }
+    let disk = KernelDisk {
+        blocks: blocks as u64,
+    };
+    match Store::open(disk, FS_CAPACITY) {
+        Ok(o) => {
+            match o.origin {
+                Origin::Formatted => print(&alloc::format!(
+                    "vfsd: formatted a blank disk ({blocks} blocks of 4096 bytes)\n"
+                )),
+                Origin::Mounted => print(&alloc::format!(
+                    "vfsd: mounted the disk: journal replayed if needed, filesystem check clean, snapshot {} ({} bytes of files)\n",
+                    o.store.generation(),
+                    o.vfs.used_bytes()
+                )),
+            }
+            if !o.found_snapshot && o.origin == Origin::Mounted {
+                print("vfsd: the disk holds a filesystem but no saved tree: starting empty\n");
+            }
+            *server.vfs_mut() = o.vfs;
+            Some(o.store)
+        }
+        Err(e) => {
+            let why = match e {
+                OpenError::NotBlank { block } => alloc::format!(
+                    "block 0 is empty but block {block} is not: this disk holds data or is damaged, it is NOT being formatted"
+                ),
+                OpenError::Fsck { issues, first } => {
+                    alloc::format!(
+                        "the filesystem check found {issues} problem(s), the first is {first:?}"
+                    )
+                }
+                other => alloc::format!("{other:?}"),
+            };
+            fatal(&alloc::format!(
+                "vfsd: FATAL: the disk is not usable and was left untouched: {why}\n"
+            ))
+        }
+    }
+}
+
+/// Saves the tree; failing to do so is fatal (stopping is better than telling clients that data is
+/// safe when it is not).
+fn save(store: &mut Store<KernelDisk>, server: &Server) {
+    if let Err(e) = store.commit(server.vfs()) {
+        print(&alloc::format!(
+            "vfsd: FATAL: cannot save the tree to the disk: {e:?}\n"
+        ));
+        exit(3);
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Link {
     /// Send capability for answering this client (-1 = none yet).
@@ -83,10 +197,23 @@ fn send_reply_cap(reply: i64, r: &Reply, xfer: u64) -> bool {
 
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
-pub extern "C" fn _start() -> ! {
+pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     // SAFETY: HEAP is a private static handed to the allocator exactly once, before any allocation.
     unsafe { ALLOC.lock().init((&raw mut HEAP).cast::<u8>(), HEAP_SIZE) };
+    let want_disk = match args(ptr, len) {
+        Ok(a) if a.is_empty() => false,
+        Ok(a) if a.len() == 1 && a.get(0) == Some("--disk") => true,
+        _ => {
+            print("usage: vfsd [--disk]\n");
+            exit(2)
+        }
+    };
     let mut server = Server::new(FS_CAPACITY);
+    let mut store = if want_disk {
+        open_disk(&mut server)
+    } else {
+        None
+    };
     let mut links = [Link {
         reply: -1,
         base: None,
@@ -125,6 +252,7 @@ pub extern "C" fn _start() -> ! {
                 continue;
             }
         };
+        let mutates = req.mutates();
         let link = &mut links[slot];
         // the capability to hand over with the reply (Delegate), closed here once sent
         let mut xfer = NO_CAP;
@@ -214,6 +342,10 @@ pub extern "C" fn _start() -> ! {
                 }
             }
         };
+        // what changed is on the disk before anyone is told it succeeded
+        if mutates && let Some(st) = store.as_mut() {
+            save(st, &server);
+        }
         let reply_to = links[slot].reply;
         if reply_to >= 0 && !send_reply_cap(reply_to, &reply, xfer) {
             // the client is gone or stuck: forget it and release what it held open

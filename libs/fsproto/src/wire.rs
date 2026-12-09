@@ -160,6 +160,38 @@ pub enum Request<'a> {
     },
 }
 
+impl Request<'_> {
+    /// Whether serving this request can change the tree, so that a file service that saves its
+    /// state must save it before answering. The match has no catch-all arm: a new request kind
+    /// does not compile until someone decides which side it is on.
+    pub fn mutates(&self) -> bool {
+        match self {
+            Request::Open { flags, .. } => flags & (O_CREATE | O_TRUNC) != 0,
+            Request::Write { .. }
+            | Request::Truncate { .. }
+            | Request::Mkdir { .. }
+            | Request::Unlink { .. }
+            | Request::Rmdir { .. }
+            | Request::Rename { .. }
+            | Request::Chmod { .. }
+            | Request::Chown { .. } => true,
+            Request::AttachReply
+            | Request::AttachShm { .. }
+            | Request::Close { .. }
+            | Request::Read { .. }
+            | Request::Fstat { .. }
+            | Request::Stat { .. }
+            | Request::ReadDir { .. }
+            | Request::Whoami
+            | Request::Owner { .. }
+            | Request::Bind { .. }
+            | Request::Unbind { .. }
+            | Request::Delegate
+            | Request::Revoke { .. } => false,
+        }
+    }
+}
+
 const OP_ATTACH_REPLY: u8 = 1;
 const OP_ATTACH_SHM: u8 = 2;
 const OP_OPEN: u8 = 3;
@@ -853,5 +885,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn which_requests_change_the_tree() {
+        assert!(Request::Mkdir { path: "/a" }.mutates());
+        assert!(
+            Request::Write {
+                handle: 1,
+                offset: 0,
+                len: 1
+            }
+            .mutates()
+        );
+        assert!(
+            Request::Open {
+                flags: O_WRITE | O_CREATE,
+                path: "/a"
+            }
+            .mutates()
+        );
+        assert!(
+            Request::Open {
+                flags: O_READ | O_TRUNC,
+                path: "/a"
+            }
+            .mutates()
+        );
+        assert!(
+            !Request::Open {
+                flags: O_READ,
+                path: "/a"
+            }
+            .mutates()
+        );
+        assert!(
+            !Request::Open {
+                flags: O_WRITE | O_APPEND,
+                path: "/a"
+            }
+            .mutates()
+        );
+        assert!(
+            !Request::Read {
+                handle: 1,
+                offset: 0,
+                len: 1
+            }
+            .mutates()
+        );
+        assert!(!Request::Stat { path: "/a" }.mutates());
+        assert!(!Request::Close { handle: 1 }.mutates());
     }
 }

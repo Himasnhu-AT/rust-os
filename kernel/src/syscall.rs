@@ -33,6 +33,12 @@ pub const SYS_STREAM_WRITE: u64 = 24;
 pub const SYS_CONSOLE_CAP: u64 = 25;
 pub const SYS_SPAWN_CAPS: u64 = 26;
 pub const SYS_SHM_UNMAP: u64 = 27;
+/// Block device access for the file service (60 to 63): open (claim) the disk, read, write and flush
+/// one 4096-byte block. Only the program `vfsd` may use them, and only one live process at a time.
+pub const SYS_BLK_OPEN: u64 = 60;
+pub const SYS_BLK_READ: u64 = 61;
+pub const SYS_BLK_WRITE: u64 = 62;
+pub const SYS_BLK_FLUSH: u64 = 63;
 pub const SYS_SOCKET: u64 = 40;
 pub const SYS_CONNECT: u64 = 41;
 pub const SYS_BIND: u64 = 42;
@@ -82,6 +88,10 @@ const ECHILD: u64 = (-10i64) as u64;
 const ETIMEDOUT: u64 = (-110i64) as u64;
 const ESRCH: u64 = (-3i64) as u64;
 const ERANGE: u64 = (-34i64) as u64;
+const EIO: u64 = (-5i64) as u64;
+const EBUSY: u64 = (-16i64) as u64;
+const ENODEV: u64 = (-19i64) as u64;
+const EROFS: u64 = (-30i64) as u64;
 /// The capability table is full.
 const EMFILE: u64 = (-24i64) as u64;
 /// Writing to a pipe nobody reads.
@@ -147,6 +157,44 @@ fn net_deadline(ms: u64) -> Result<Option<u64>, u64> {
         Ok(Some(0))
     } else {
         deadline_arg(ms)
+    }
+}
+
+/// The block-device calls are for the file service only: the program must be `vfsd` (itself a system
+/// program, so only a system process can have started it) and must hold the device ([blk_open]).
+fn blk_caller() -> Result<u32, u64> {
+    sched::with_current(|t| {
+        if t.name == "vfsd" {
+            Ok(t.id)
+        } else {
+            Err(EPERM)
+        }
+    })
+}
+
+fn blk_err(e: blkdev::BlkError) -> u64 {
+    match e {
+        blkdev::BlkError::OutOfRange => ERANGE,
+        blkdev::BlkError::ReadOnly => EROFS,
+        _ => EIO,
+    }
+}
+
+fn blk_open() -> u64 {
+    let id = match blk_caller() {
+        Ok(id) => id,
+        Err(e) => return e,
+    };
+    let alive = |other: u32| {
+        sched::snapshot()
+            .iter()
+            .any(|t| t.0 == other && t.2 != sched::State::Dead)
+    };
+    match crate::virtio_blk::claim(id, alive) {
+        Ok(blocks) => blocks,
+        Err(crate::virtio_blk::ClaimError::NoDevice) => ENODEV,
+        Err(crate::virtio_blk::ClaimError::ReadOnly) => EROFS,
+        Err(crate::virtio_blk::ClaimError::Busy) => EBUSY,
     }
 }
 
@@ -779,6 +827,37 @@ fn dispatch(f: &mut Frame) {
             let id = sched::with_current(|t| t.ident);
             f.x[1] = id.uid as u64 | (id.depth as u64) << 32;
             id.class.as_u64()
+        }
+        SYS_BLK_OPEN => blk_open(),
+        SYS_BLK_READ | SYS_BLK_WRITE | SYS_BLK_FLUSH => {
+            // a0 = block number, a1 = user buffer of 4096 bytes (not used by flush)
+            let id = match blk_caller() {
+                Ok(id) if crate::virtio_blk::holds(id) => id,
+                Ok(_) => return f.x[0] = EPERM,
+                Err(e) => return f.x[0] = e,
+            };
+            let _ = id;
+            match f.x[8] {
+                SYS_BLK_FLUSH => match crate::virtio_blk::flush() {
+                    Ok(()) => 0,
+                    Err(e) => blk_err(e),
+                },
+                SYS_BLK_READ => {
+                    let mut buf = alloc::vec![0u8; blkdev::BLOCK_SIZE];
+                    match crate::virtio_blk::read_block(a0, &mut buf) {
+                        Ok(()) if user_write(a1, &buf) => 0,
+                        Ok(()) => EFAULT,
+                        Err(e) => blk_err(e),
+                    }
+                }
+                _ => match user_read(a1, blkdev::BLOCK_SIZE as u64) {
+                    Some(d) => match crate::virtio_blk::write_block(a0, &d) {
+                        Ok(()) => 0,
+                        Err(e) => blk_err(e),
+                    },
+                    None => EFAULT,
+                },
+            }
         }
         SYS_NET_DROP => {
             // gives up the right to create sockets, resolve names and query the interface, for this
