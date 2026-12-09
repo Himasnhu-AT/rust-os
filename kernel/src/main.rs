@@ -524,14 +524,15 @@ fn login_selftest() {
     proc::spawn_demo("login-demo").unwrap_or_else(|e| panic!("spawn login-demo: {e}"));
     let t0 = desktop::uptime_ms();
     // installer + login + sh + the sandboxed application and the program it starts + login-demo
-    // exit 0 (authd and vfsd are killed)
-    const FINISHERS: u32 = 6;
-    while desktop::uptime_ms() < t0 + 90_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + FINISHERS {
+    // exit 0 (authd and vfsd are killed). On the second boot of the persistence test the sandbox
+    // escape test is skipped (an earlier boot of the disk ran it), so those two do not run.
+    let finishers: u32 = if sys::persist_check() { 4 } else { 6 };
+    while desktop::uptime_ms() < t0 + 90_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + finishers {
         irq::wait();
     }
     assert_eq!(
         syscall::EXITS_OK.load(Relaxed),
-        ok0 + FINISHERS,
+        ok0 + finishers,
         "the login scenario did not finish"
     );
     // killed services are torn down by the scheduler shortly after: wait for that (a condition, not a

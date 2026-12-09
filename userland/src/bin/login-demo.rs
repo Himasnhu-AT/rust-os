@@ -12,7 +12,7 @@
 
 use authproto::{AUTHD_BADGE, AUTHD_GID, AUTHD_UID, BOOT_MSG, SESSION_BADGE_BASE};
 use fsproto::wire::*;
-use userland::fs::{Control, Fs};
+use userland::fs::{Control, Fs, FsError};
 use userland::*;
 
 use core::sync::atomic::{AtomicI64, Ordering};
@@ -62,9 +62,22 @@ fn wait_for(pid: i64, what: &str) -> i64 {
 
 /// Makes the sandboxed application's private directory (uid 10000), a canary that must never be
 /// readable, changed or removed by the app, and the app's confined session; returns the capability.
-fn prepare_app(control: &Control, fs: &Fs, ep: u64) -> u64 {
+///
+/// The test runs once per disk: /apps survives a reboot, so finding it means an earlier boot of this
+/// disk already ran it, and this boot says so and skips it (None).
+fn prepare_app(control: &Control, fs: &Fs, ep: u64) -> Option<u64> {
+    match fs.mkdir("/apps") {
+        Ok(()) => {}
+        Err(FsError(EEXIST)) => {
+            uprintln!(
+                "login-demo: sandbox escape test skipped: an earlier boot of this disk ran it"
+            );
+            return None;
+        }
+        Err(_) => fail("cannot make /apps"),
+    }
     check(
-        fs.mkdir("/apps").is_ok() && fs.mkdir(APP_ROOT).is_ok(),
+        fs.mkdir(APP_ROOT).is_ok(),
         "cannot make the app's directory",
     );
     check(
@@ -91,7 +104,7 @@ fn prepare_app(control: &Control, fs: &Fs, ep: u64) -> u64 {
     );
     let cap = cap_derive_badged(ep, R_SEND | R_GRANT, APP_BADGE);
     check(cap >= 0, "cannot derive the app's session capability");
-    cap as u64
+    Some(cap as u64)
 }
 
 /// Starts the sandboxed application (uid 10000, session confined to its private directory, no
@@ -257,7 +270,9 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         "the closed session's badge was not refused",
     );
     uprintln!("login-demo: the closed session's badge is refused (EACCES)");
-    escape_test(&fs, app_cap);
+    if let Some(cap) = app_cap {
+        escape_test(&fs, cap);
+    }
     check(
         kill(authd) == 0 && kill(vfsd) == 0,
         "cannot stop the services",

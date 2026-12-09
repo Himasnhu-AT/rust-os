@@ -164,7 +164,10 @@ fn asuser() -> ! {
             fail(73, "cannot unmap shared memory");
         }
     }
-    if job_pages().0 != base {
+    // not above the starting level: every page the bomb took is credited back. It may be below it,
+    // because on several CPUs a process of this job that exited just before `base` was read can be
+    // reaped (and its pages credited) afterwards.
+    if job_pages().0 > base {
         fail(70, "released memory was not credited back to the job");
     }
     if shm_create(1) < 0 {

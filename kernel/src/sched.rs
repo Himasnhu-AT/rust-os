@@ -23,8 +23,8 @@ use crate::mm::{kstack::KStack, mmu, uspace::AddrSpace};
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use smp::policy::{self, Candidate, Class};
 use sandbox::quota::{Charge, Meter, Refused, page_limit};
+use smp::policy::{self, Candidate, Class};
 use spin::Mutex;
 
 global_asm!(
