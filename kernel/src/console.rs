@@ -1,5 +1,34 @@
-//! PL011 UART console (QEMU virt: 0x0900_0000). Single-core for now, so no lock.
+//! PL011 UART console (QEMU virt: 0x0900_0000).
+//!
+//! Output from several CPUs is serialised by a lock taken per `print!` / `write_bytes` call (with IRQs
+//! masked, so an interrupt handler that prints cannot deadlock against the thread it interrupted), so
+//! one call's text is never interleaved with another's. The fatal paths (panic, exception) print
+//! through [_print] too: if the CPU already owns the lock (a panic inside a print) it prints without
+//! it instead of deadlocking on itself.
 use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+/// Serialises output. Leaf lock: nothing else is taken while it is held (formatting arguments must
+/// not print or take other locks).
+static OUT: spin::Mutex<()> = spin::Mutex::new(());
+/// CPU index + 1 of the lock holder, 0 when free; lets the holder re-enter (panic inside a print).
+static OUT_OWNER: AtomicUsize = AtomicUsize::new(0);
+
+/// Runs f holding the output lock, with IRQs masked.
+fn with_out(f: impl FnOnce()) {
+    let d = crate::sched::irq_save();
+    let me = crate::cpu::cpu_id() + 1;
+    if OUT_OWNER.load(Ordering::Relaxed) == me {
+        // this CPU already holds the lock further up the stack: a fatal error while printing
+        f();
+    } else {
+        let _g = OUT.lock();
+        OUT_OWNER.store(me, Ordering::Relaxed);
+        f();
+        OUT_OWNER.store(0, Ordering::Relaxed);
+    }
+    crate::sched::irq_restore(d);
+}
 
 const UART0: *mut u32 = crate::mm::mmio(0x0900_0000) as *mut u32;
 
@@ -104,16 +133,20 @@ fn read_masked(out: &mut [u8], deadline: Option<u64>) -> Result<usize, ReadError
 
 /// Writes raw bytes (user program output) to the UART.
 pub fn write_bytes(b: &[u8]) {
-    for &c in b {
-        if c == b'\n' {
-            put(b'\r');
+    with_out(|| {
+        for &c in b {
+            if c == b'\n' {
+                put(b'\r');
+            }
+            put(c);
         }
-        put(c);
-    }
+    });
 }
 
 pub fn _print(args: fmt::Arguments) {
-    let _ = Uart.write_fmt(args);
+    with_out(|| {
+        let _ = Uart.write_fmt(args);
+    });
 }
 
 #[macro_export]

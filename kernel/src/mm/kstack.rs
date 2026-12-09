@@ -58,7 +58,8 @@ pub fn guard_slot(addr: usize) -> Option<usize> {
 static USED: Mutex<u128> = Mutex::new(0);
 
 /// The scheduler reaps (drops) stacks inside the timer IRQ path, so the bitmap is only touched with
-/// IRQs masked: a thread preempted while holding the lock would deadlock the reaper.
+/// IRQs masked: a thread preempted while holding the lock would deadlock the reaper (on the same CPU;
+/// other CPUs just spin until it is released).
 fn with_used<R>(f: impl FnOnce(&mut u128) -> R) -> R {
     crate::sched::without_irq(|| f(&mut USED.lock()))
 }
@@ -119,14 +120,17 @@ pub fn free_slots() -> usize {
 pub fn selftest() {
     use super::mmu;
     use alloc::vec::Vec;
-    // Interrupts stay masked while counting: a thread being reaped on another path would free a
-    // slot between the two measurements and make them differ (the vector is sized up front so no
-    // allocation happens inside the section).
+    // Every free slot is claimed under one hold of the bitmap lock: with several CPUs, a thread
+    // reaped on another CPU would otherwise free a slot between counting and claiming (the vector
+    // is sized up front so no allocation happens inside the section).
     let mut held: Vec<KStack> = Vec::with_capacity(SLOTS);
-    let free = crate::sched::without_irq(|| {
-        let free = free_slots();
-        while let Some(s) = KStack::alloc() {
-            held.push(s);
+    let free = with_used(|u| {
+        let free = SLOTS - u.count_ones() as usize;
+        for slot in 0..SLOTS {
+            if *u >> slot & 1 == 0 {
+                *u |= 1u128 << slot;
+                held.push(KStack { slot });
+            }
         }
         free
     });

@@ -53,8 +53,8 @@ Working and tested:
   volume (no audio device: shown as such) tray, quick settings, minimise to the dock, Alt-Tab, and lock / log out. The Terminal runs `fsh` as the signed-in user with real permission checks.
   Limits: that shell is the in-kernel one, not the EL0 `sh`; the compositor and the desktop are not connected; no audio driver, no battery on QEMU, no password change; power buttons use PSCI (the call is boot-tested by scripts/power-tests.sh, the click path is not).
 
-Not done (see the roadmap for the plan): persistent root filesystem, TLS, SMP, graphical session on the new compositor and apps, memory
-quotas, KASLR/PAC/BTI, CI matrix with fuzzing and Miri. Known weak spot: the kernel scheduler is a single-CPU round-robin without priorities.
+Not done (see the roadmap for the plan): persistent root filesystem, TLS, per-CPU run queues and priority inheritance for the SMP scheduler, graphical session on the new compositor and apps, memory
+quotas, KASLR/PAC/BTI, CI matrix with fuzzing and Miri. Multi-CPU: the kernel starts the CPUs the device tree lists (PSCI) and schedules on all of them from one locked queue with three priority classes (docs/SMP.md); the classes are weak by design (short aging) and have no host-independent test of their effect.
 
 ## Layout
 `kernel/` kernel; `libs/` host-testable `no_std` crates (vfs, ffs, fsproto, fsserver, authd, perm, manifest, net, wm, widget, gfx, kvm, elf, fdt, ...);

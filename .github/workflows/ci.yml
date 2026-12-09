@@ -49,6 +49,12 @@ jobs:
         run: |
           if [ -n "${{ matrix.variant }}" ]; then export "${{ matrix.variant }}=1"; fi
           KTEST_PROFILE=${{ matrix.profile }} sh scripts/ktest.sh
+      - name: Boot test on 2 CPUs (PSCI bring-up, shared run queue, IPIs)
+        if: matrix.variant == ''
+        run: KTEST_PROFILE=${{ matrix.profile }} KTEST_SMP=2 sh scripts/ktest.sh
+      - name: Boot test on 4 CPUs
+        if: matrix.variant == ''
+        run: KTEST_PROFILE=${{ matrix.profile }} KTEST_SMP=4 sh scripts/ktest.sh
   faults:
     runs-on: ubuntu-latest
     needs: check

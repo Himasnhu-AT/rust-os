@@ -62,6 +62,10 @@ PYEOF
   http_port=$(cat "$dir/port")
   fw_args="-fw_cfg name=opt/ferrite/http-port,string=$http_port"
 fi
+# KTEST_SMP=N boots with N CPUs (QEMU -smp N); the kernel must bring them all up with PSCI and the
+# SMP self-test must see threads run on every one. Default: one CPU.
+smp=${KTEST_SMP:-1}
+case $smp in [1-8]) ;; *) echo "ktest: KTEST_SMP must be a CPU count from 1 to 8 (the kernel's limit), got '$smp'"; exit 1 ;; esac
 status=0
 # a random value the first boot writes to the disk and the second boot must read back
 token=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
@@ -73,7 +77,7 @@ fifo=$dir/in
 mkfifo "$fifo"
 exec 3<>"$fifo" # keeps the write end open for the whole run, so QEMU never sees end of input
 # shellcheck disable=SC2086
-timeout 240 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -nographic -semihosting $disk_args $net_args $rng_args $fw_args \
+timeout 240 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m 512M -nographic -semihosting $disk_args $net_args $rng_args $fw_args \
   -append "ferrite.login-test=1" -kernel target/aarch64-unknown-none-softfloat/$profile/kernel <"$fifo" >"$log" 2>&1 &
 qpid=$!
 
@@ -171,6 +175,12 @@ fi
 echo "$out" | grep -q "selftest: frame allocator + heap OK"
 echo "$out" | grep -q "selftest: timer IRQ OK"
 echo "$out" | grep -q "selftest: scheduler OK"
+if [ "$smp" = 1 ]; then
+  echo "$out" | grep -q "^smp: 1 CPU online (single-CPU machine)"
+else
+  echo "$out" | grep -q "^smp: $smp CPUs online "
+fi
+echo "$out" | grep -q "selftest: smp OK ($smp CPU(s) online, threads ran on every CPU, timer ticks on every CPU, busy ticks per CPU "
 echo "$out" | grep -q "selftest: kernel stack guard pages OK"
 echo "$out" | grep -q "hello from EL0!"
 echo "$out" | grep -q "hello from a real ELF in EL0!"
@@ -255,7 +265,8 @@ for m in nonexistent2 nonexistent4; do
   [ "$(printf '%s\n' "$clean" | grep -cxF "cat: /$m: no such file or directory")" -eq 1 ] || { echo "boot test FAILED: /$m error not exactly once"; exit 1; }
 done
 sh_re '^\[[0-9]+\] spin$'
-sh_re '^ +[0-9]+ r +[0-9]+ spin$'
+# 'r' = ready, 'R' = running on another CPU (with more than one CPU the background job is running, not queued)
+sh_re '^ +[0-9]+ [rR] +[0-9]+ spin$'
 # commands that must have been refused ran nothing
 ! printf '%s\n' "$clean" | grep -qxF -- "and-skipped"
 ! printf '%s\n' "$clean" | grep -qF -- "the shell failed"

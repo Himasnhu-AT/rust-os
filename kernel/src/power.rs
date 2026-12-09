@@ -20,6 +20,8 @@ pub enum Error {
     NoPsci,
     /// Firmware returned this PSCI status instead of powering off.
     Failed(i64),
+    /// CPU_ON was refused.
+    CpuOn(smp::psci::CpuOnError),
 }
 
 impl core::fmt::Display for Error {
@@ -27,6 +29,7 @@ impl core::fmt::Display for Error {
         match self {
             Error::NoPsci => write!(f, "this machine reports no PSCI firmware interface"),
             Error::Failed(c) => write!(f, "PSCI returned status {c}"),
+            Error::CpuOn(e) => write!(f, "PSCI CPU_ON failed: {e}"),
         }
     }
 }
@@ -43,21 +46,34 @@ pub fn set_conduit(method: Option<&str>) {
 }
 
 fn call(function: u64) -> Result<i64, Error> {
+    call_args(function, 0, 0, 0)
+}
+
+fn call_args(function: u64, a1: u64, a2: u64, a3: u64) -> Result<i64, Error> {
     let mut x0 = function;
     match CONDUIT.load(Ordering::Relaxed) {
-        // SAFETY: HVC #0 with a PSCI function id in x0 is the documented PSCI call; for
-        // SYSTEM_OFF and SYSTEM_RESET the hypervisor/firmware either powers the machine off or
-        // returns a status in x0. No memory is accessed and x1-x3 are caller-saved scratch.
+        // SAFETY: HVC #0 with a PSCI function id in x0 and arguments in x1-x3 is the documented PSCI
+        // call; the hypervisor/firmware returns a status in x0 (or, for SYSTEM_OFF and
+        // SYSTEM_RESET, does not return). The registers are only values: any memory an argument
+        // names (CPU_ON's entry point and context) is not accessed by this instruction, and x1-x3
+        // are caller-saved scratch.
         HVC => unsafe {
-            core::arch::asm!("hvc #0", inout("x0") x0, inout("x1") 0u64 => _, inout("x2") 0u64 => _, inout("x3") 0u64 => _, options(nomem, nostack));
+            core::arch::asm!("hvc #0", inout("x0") x0, inout("x1") a1 => _, inout("x2") a2 => _, inout("x3") a3 => _, options(nomem, nostack));
         },
         // SAFETY: as above with the SMC conduit.
         SMC => unsafe {
-            core::arch::asm!("smc #0", inout("x0") x0, inout("x1") 0u64 => _, inout("x2") 0u64 => _, inout("x3") 0u64 => _, options(nomem, nostack));
+            core::arch::asm!("smc #0", inout("x0") x0, inout("x1") a1 => _, inout("x2") a2 => _, inout("x3") a3 => _, options(nomem, nostack));
         },
         _ => return Err(Error::NoPsci),
     }
     Ok(x0 as i64)
+}
+
+/// Starts the CPU with the given MPIDR affinity at the physical address `entry`, passing `context` in
+/// x0 (PSCI CPU_ON). Returns once the firmware accepted the request; the CPU is not running yet.
+pub fn cpu_on(mpidr: u64, entry: u64, context: u64) -> Result<(), Error> {
+    let status = call_args(smp::psci::CPU_ON_64, mpidr, entry, context)?;
+    smp::psci::cpu_on_status(status).map_err(Error::CpuOn)
 }
 
 /// Powers the machine off. Returns only if that was not possible.

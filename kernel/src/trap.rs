@@ -25,9 +25,13 @@ exception_vectors:
 exception_entry:
     // Every exception that lands here is fatal. Leave the faulting stack (it may be a stack that just
     // overflowed into its guard page, where pushing anything would fault again) for a dedicated one.
+    // (one stack per CPU, picked by the CPU index in TPIDR_EL1, so two CPUs faulting at once do not share one)
     mov     x1, sp
-    adrp    x2, exc_stack_top
-    add     x2, x2, :lo12:exc_stack_top
+    adrp    x2, exc_stack_base
+    add     x2, x2, :lo12:exc_stack_base
+    mrs     x3, tpidr_el1
+    add     x3, x3, #1
+    add     x2, x2, x3, lsl #14
     mov     sp, x2
     bl      exception_handler
 1:  wfe
@@ -114,9 +118,10 @@ irq_entry:
 
     .section .bss.exc_stack, "aw", @nobits
     .balign 16
-    .skip   16384
-exc_stack_top:
-"#
+exc_stack_base:
+    .skip   {EXC_STACKS_BYTES}
+"#,
+    EXC_STACKS_BYTES = const crate::cpu::MAX_CPUS * 16384,
 );
 
 unsafe extern "C" {
