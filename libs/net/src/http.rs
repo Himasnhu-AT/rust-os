@@ -1,8 +1,8 @@
 //! The parts of an HTTP/1.0 client that can be decided without a network: URL parsing, the
 //! request line and headers, and a strict response-head parser.
 //!
-//! Scope, deliberately small: `http://` only (no TLS, so no `https://`, which is refused by name),
-//! GET only, one request per connection, no redirects followed (a 3xx is reported with its
+//! Scope, deliberately small: `http://` and `https://` (the URL parser only records the scheme and
+//! the default port 80 or 443; the TLS client lives in `libs/tls` and the tool wires it), GET only, one request per connection, no redirects followed (a 3xx is reported with its
 //! `Location`), no chunked bodies (the request is HTTP/1.0, for which a server may not chunk; a
 //! chunked answer is refused instead of being passed through as if it were the body).
 use crate::Ipv4;
@@ -15,9 +15,8 @@ pub const MAX_HEAD: usize = 8192;
 pub enum UrlError {
     Empty,
     TooLong,
-    /// Anything but `http://`; `https://` has its own error because it is the likely mistake.
+    /// Anything but `http://` or `https://`.
     Scheme,
-    Https,
     /// Control characters, spaces, non-ASCII bytes or characters not allowed in a URL.
     BadChar,
     /// Empty, over-long or malformed host name.
@@ -28,6 +27,21 @@ pub enum UrlError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scheme {
+    Http,
+    Https,
+}
+
+impl Scheme {
+    pub fn default_port(self) -> u16 {
+        match self {
+            Scheme::Http => 80,
+            Scheme::Https => 443,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Host<'a> {
     Addr(Ipv4),
     Name(&'a str),
@@ -35,6 +49,7 @@ pub enum Host<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Url<'a> {
+    pub scheme: Scheme,
     pub host: Host<'a>,
     /// The host exactly as written (for the Host header).
     pub host_text: &'a str,
@@ -87,10 +102,10 @@ impl<'a> Url<'a> {
         let lower_starts = |p: &str| {
             s.len() >= p.len() && s.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes())
         };
-        let rest = if lower_starts("http://") {
-            &s[7..]
+        let (scheme, rest) = if lower_starts("http://") {
+            (Scheme::Http, &s[7..])
         } else if lower_starts("https://") {
-            return Err(UrlError::Https);
+            (Scheme::Https, &s[8..])
         } else {
             return Err(UrlError::Scheme);
         };
@@ -115,7 +130,7 @@ impl<'a> Url<'a> {
                 }
                 (h, v as u16)
             }
-            None => (auth, 80),
+            None => (auth, scheme.default_port()),
         };
         let host = if let Some(a) = parse_ipv4(host_text) {
             Host::Addr(a)
@@ -130,6 +145,7 @@ impl<'a> Url<'a> {
             Host::Name(host_text)
         };
         Ok(Url {
+            scheme,
             host,
             host_text,
             port,
@@ -148,7 +164,7 @@ impl<'a> Url<'a> {
         w.put(self.path.as_bytes())?;
         w.put(b" HTTP/1.0\r\nHost: ")?;
         w.put(self.host_text.as_bytes())?;
-        if self.port != 80 {
+        if self.port != self.scheme.default_port() {
             w.put(b":")?;
             let mut digits = [0u8; 5];
             let mut n = 0;

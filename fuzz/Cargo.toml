@@ -21,6 +21,7 @@ fdt = { path = "../libs/fdt" }
 fsh = { path = "../libs/fsh" }
 net = { path = "../libs/net" }
 manifest = { path = "../libs/manifest" }
+tls = { path = "../libs/tls" }
 
 [[bin]]
 name = "elf"
@@ -81,6 +82,27 @@ bench = false
 [[bin]]
 name = "http"
 path = "fuzz_targets/http.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tls_record"
+path = "fuzz_targets/tls_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tls_handshake"
+path = "fuzz_targets/tls_handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tls_x509"
+path = "fuzz_targets/tls_x509.rs"
 test = false
 doc = false
 bench = false

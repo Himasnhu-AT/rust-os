@@ -9,6 +9,7 @@ mod console;
 mod cpu;
 mod desktop;
 mod display;
+mod entropy;
 mod fwcfg;
 mod gfx;
 mod gpu;
@@ -108,6 +109,7 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     }
     user_selftest();
     negtest::run();
+    entropy::init();
     netdev::selftest();
 
     #[cfg(feature = "fault-test")]
