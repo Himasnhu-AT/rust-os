@@ -10,6 +10,7 @@
 //! scheduler lock is held (the capability table hands capabilities back instead of dropping them).
 use crate::sched;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use pipe::{Pipe, ReadOutcome, WaitList, WriteOutcome};
 use spin::Mutex;
@@ -148,6 +149,64 @@ fn read_masked(
             }
         }
     }
+}
+
+/// What a read that never waits found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Poll {
+    Data(usize),
+    Empty,
+    Eof,
+}
+
+/// Reads what is buffered without ever parking the caller (for the kernel's own use: the desktop
+/// loop must not wait on a process).
+pub fn try_read(end: &End, out: &mut [u8]) -> Poll {
+    debug_assert!(!end.write);
+    let d = sched::irq_save();
+    let (r, woken) = {
+        let mut s = end.shared.state.lock();
+        match s.pipe.read(out) {
+            ReadOutcome::Data(n) => (Poll::Data(n), s.writers.take_all()),
+            ReadOutcome::Empty => (Poll::Empty, Vec::new()),
+            ReadOutcome::Eof => (Poll::Eof, Vec::new()),
+        }
+    };
+    for id in woken {
+        sched::wake(id);
+    }
+    sched::irq_restore(d);
+    r
+}
+
+/// Writes as much of `data` as fits without ever parking the caller; returns how many bytes were
+/// taken (0 when the pipe is full or `data` is empty).
+pub fn try_write(end: &End, data: &[u8]) -> Result<usize, PipeError> {
+    debug_assert!(end.write);
+    if data.is_empty() {
+        return Ok(0);
+    }
+    let d = sched::irq_save();
+    let r = {
+        let mut s = end.shared.state.lock();
+        match s.pipe.write(data) {
+            WriteOutcome::Wrote(n) => Ok((n, s.readers.take_all())),
+            WriteOutcome::Full => Ok((0, Vec::new())),
+            WriteOutcome::Broken => Err(PipeError::Broken),
+            WriteOutcome::Closed => Err(PipeError::Closed),
+        }
+    };
+    let out = match r {
+        Ok((n, woken)) => {
+            for id in woken {
+                sched::wake(id);
+            }
+            Ok(n)
+        }
+        Err(e) => Err(e),
+    };
+    sched::irq_restore(d);
+    out
 }
 
 /// Writes at least one byte of `data` (blocking while the pipe is full); returns how many were

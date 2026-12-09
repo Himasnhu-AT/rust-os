@@ -69,6 +69,14 @@ impl Fs {
         Ok(fs)
     }
 
+    /// Ends the client side of the session: the transfer buffer is unmapped (so another session
+    /// can be opened in this process) and the reply endpoint is closed. The caller ends the identity
+    /// at the service (unbind or revoke) and closes the capability it connected with.
+    pub fn close(self) {
+        shm_unmap(SHM_BASE);
+        cap_close(self.reply);
+    }
+
     fn call(&self, req: Request) -> Res<Reply> {
         self.call_with(req, NO_CAP)
     }

@@ -433,6 +433,10 @@ pub static PROGRAMS: &[(&str, &[u8])] = &[
         include_bytes!(concat!(env!("OUT_DIR"), "/login-demo.elf")),
     ),
     (
+        "deskd",
+        include_bytes!(concat!(env!("OUT_DIR"), "/deskd.elf")),
+    ),
+    (
         "echo-server",
         include_bytes!(concat!(env!("OUT_DIR"), "/echo-server.elf")),
     ),

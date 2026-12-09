@@ -1,0 +1,761 @@
+//! The byte-stream protocol between the desktop in the kernel and the EL0 session daemon `deskd`.
+//!
+//! One pipe carries [`ToDeskd`] messages, the other [`FromDeskd`] messages. Every message is a frame:
+//! one type byte, a 16-bit little-endian payload length, the payload. A frame is never longer than
+//! [`MAX_PAYLOAD`] bytes; an unknown type, an over-long frame or a payload that does not decode
+//! exactly is an error, never skipped. [`Framer`] reassembles frames from arbitrary read sizes.
+//!
+//! The same channel carries the terminal's bytes (what the shell reads and prints) and the file
+//! requests of the desktop's file manager and text editor, so both see the file service as the
+//! signed-in user.
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+use alloc::{string::String, vec::Vec};
+
+/// Longest payload of one frame.
+pub const MAX_PAYLOAD: usize = 1000;
+/// Bytes before the payload: type and length.
+pub const HEADER: usize = 3;
+/// Most bytes one file read or write request moves.
+pub const MAX_DATA: usize = 800;
+/// Longest path a request may name (the file service's limit).
+pub const MAX_PATH: usize = 120;
+/// Most supplementary groups of a session.
+pub const MAX_GROUPS: usize = 16;
+
+/// Why bytes are not a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtoError {
+    UnknownType(u8),
+    TooLong(usize),
+    /// The payload ended early, had bytes left over, or held invalid text.
+    Malformed,
+}
+
+/// What a file request asks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FsReq {
+    Stat {
+        path: String,
+    },
+    /// The `index`-th entry of a directory.
+    Entry {
+        path: String,
+        index: u32,
+    },
+    Read {
+        path: String,
+        offset: u64,
+        len: u32,
+    },
+    /// Writes at `offset`; `truncate` first creates or empties the file.
+    Write {
+        path: String,
+        offset: u64,
+        truncate: bool,
+        data: Vec<u8>,
+    },
+    Mkdir {
+        path: String,
+    },
+    /// Removes a file or an empty directory.
+    Remove {
+        path: String,
+    },
+}
+
+/// What the file service answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FsRep {
+    /// A negative file-service error number.
+    Err(i32),
+    Stat {
+        size: u64,
+        dir: bool,
+        mode: u16,
+    },
+    /// A directory entry, or `None` past the last one.
+    Entry(Option<String>),
+    Data(Vec<u8>),
+    /// How many bytes a write took.
+    Wrote(u32),
+    Done,
+}
+
+/// Kernel to daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToDeskd {
+    /// Starts the signed-in user's shell.
+    Start {
+        uid: u32,
+        gid: u32,
+        groups: Vec<u32>,
+        home: String,
+    },
+    /// Keystrokes for the shell.
+    Input(Vec<u8>),
+    /// Ends the session: the shell and the user's file-service identity go away.
+    Stop,
+    Fs {
+        id: u32,
+        req: FsReq,
+    },
+}
+
+/// Daemon to kernel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FromDeskd {
+    /// The file service is up and the system files are installed.
+    Ready,
+    /// The shell of the session is running.
+    Started,
+    /// What the shell printed.
+    Output(Vec<u8>),
+    /// The shell ended (with its exit status); the session is closed.
+    Exited(i64),
+    /// A request could not be carried out.
+    Fail(String),
+    Fs {
+        id: u32,
+        rep: FsRep,
+    },
+}
+
+struct W(Vec<u8>);
+
+impl W {
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn i32(&mut self, v: i32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn i64(&mut self, v: i64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        self.u16(b.len() as u16);
+        self.0.extend_from_slice(b);
+    }
+    fn str(&mut self, s: &str) {
+        self.bytes(s.as_bytes());
+    }
+}
+
+struct R<'a>(&'a [u8]);
+
+impl<'a> R<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], ProtoError> {
+        if self.0.len() < n {
+            return Err(ProtoError::Malformed);
+        }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Ok(a)
+    }
+    fn u8(&mut self) -> Result<u8, ProtoError> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Result<u16, ProtoError> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().expect("2")))
+    }
+    fn u32(&mut self) -> Result<u32, ProtoError> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4")))
+    }
+    fn i32(&mut self) -> Result<i32, ProtoError> {
+        Ok(i32::from_le_bytes(self.take(4)?.try_into().expect("4")))
+    }
+    fn u64(&mut self) -> Result<u64, ProtoError> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8")))
+    }
+    fn i64(&mut self) -> Result<i64, ProtoError> {
+        Ok(i64::from_le_bytes(self.take(8)?.try_into().expect("8")))
+    }
+    fn bytes(&mut self) -> Result<Vec<u8>, ProtoError> {
+        let n = self.u16()? as usize;
+        Ok(self.take(n)?.to_vec())
+    }
+    fn str(&mut self) -> Result<String, ProtoError> {
+        String::from_utf8(self.bytes()?).map_err(|_| ProtoError::Malformed)
+    }
+    fn path(&mut self) -> Result<String, ProtoError> {
+        let s = self.str()?;
+        if s.len() > MAX_PATH {
+            return Err(ProtoError::Malformed);
+        }
+        Ok(s)
+    }
+    fn finish(self) -> Result<(), ProtoError> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(ProtoError::Malformed)
+        }
+    }
+}
+
+fn frame(ty: u8, w: W) -> Result<Vec<u8>, ProtoError> {
+    if w.0.len() > MAX_PAYLOAD {
+        return Err(ProtoError::TooLong(w.0.len()));
+    }
+    let mut out = Vec::with_capacity(HEADER + w.0.len());
+    out.push(ty);
+    out.extend_from_slice(&(w.0.len() as u16).to_le_bytes());
+    out.extend_from_slice(&w.0);
+    Ok(out)
+}
+
+impl FsReq {
+    fn put(&self, w: &mut W) {
+        match self {
+            FsReq::Stat { path } => {
+                w.u8(1);
+                w.str(path);
+            }
+            FsReq::Entry { path, index } => {
+                w.u8(2);
+                w.str(path);
+                w.u32(*index);
+            }
+            FsReq::Read { path, offset, len } => {
+                w.u8(3);
+                w.str(path);
+                w.u64(*offset);
+                w.u32(*len);
+            }
+            FsReq::Write {
+                path,
+                offset,
+                truncate,
+                data,
+            } => {
+                w.u8(4);
+                w.str(path);
+                w.u64(*offset);
+                w.u8(*truncate as u8);
+                w.bytes(data);
+            }
+            FsReq::Mkdir { path } => {
+                w.u8(5);
+                w.str(path);
+            }
+            FsReq::Remove { path } => {
+                w.u8(6);
+                w.str(path);
+            }
+        }
+    }
+
+    fn get(r: &mut R) -> Result<FsReq, ProtoError> {
+        Ok(match r.u8()? {
+            1 => FsReq::Stat { path: r.path()? },
+            2 => FsReq::Entry {
+                path: r.path()?,
+                index: r.u32()?,
+            },
+            3 => {
+                let (path, offset, len) = (r.path()?, r.u64()?, r.u32()?);
+                if len as usize > MAX_DATA {
+                    return Err(ProtoError::Malformed);
+                }
+                FsReq::Read { path, offset, len }
+            }
+            4 => {
+                let (path, offset) = (r.path()?, r.u64()?);
+                let truncate = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(ProtoError::Malformed),
+                };
+                let data = r.bytes()?;
+                if data.len() > MAX_DATA {
+                    return Err(ProtoError::Malformed);
+                }
+                FsReq::Write {
+                    path,
+                    offset,
+                    truncate,
+                    data,
+                }
+            }
+            5 => FsReq::Mkdir { path: r.path()? },
+            6 => FsReq::Remove { path: r.path()? },
+            _ => return Err(ProtoError::Malformed),
+        })
+    }
+}
+
+impl FsRep {
+    fn put(&self, w: &mut W) {
+        match self {
+            FsRep::Err(e) => {
+                w.u8(1);
+                w.i32(*e);
+            }
+            FsRep::Stat { size, dir, mode } => {
+                w.u8(2);
+                w.u64(*size);
+                w.u8(*dir as u8);
+                w.u16(*mode);
+            }
+            FsRep::Entry(None) => {
+                w.u8(3);
+                w.u8(0);
+            }
+            FsRep::Entry(Some(n)) => {
+                w.u8(3);
+                w.u8(1);
+                w.str(n);
+            }
+            FsRep::Data(d) => {
+                w.u8(4);
+                w.bytes(d);
+            }
+            FsRep::Wrote(n) => {
+                w.u8(5);
+                w.u32(*n);
+            }
+            FsRep::Done => w.u8(6),
+        }
+    }
+
+    fn get(r: &mut R) -> Result<FsRep, ProtoError> {
+        Ok(match r.u8()? {
+            1 => FsRep::Err(r.i32()?),
+            2 => {
+                let size = r.u64()?;
+                let dir = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(ProtoError::Malformed),
+                };
+                FsRep::Stat {
+                    size,
+                    dir,
+                    mode: r.u16()?,
+                }
+            }
+            3 => match r.u8()? {
+                0 => FsRep::Entry(None),
+                1 => FsRep::Entry(Some(r.str()?)),
+                _ => return Err(ProtoError::Malformed),
+            },
+            4 => {
+                let d = r.bytes()?;
+                if d.len() > MAX_DATA {
+                    return Err(ProtoError::Malformed);
+                }
+                FsRep::Data(d)
+            }
+            5 => FsRep::Wrote(r.u32()?),
+            6 => FsRep::Done,
+            _ => return Err(ProtoError::Malformed),
+        })
+    }
+}
+
+/// A message that can travel in a frame.
+pub trait Message: Sized {
+    fn encode(&self) -> Result<Vec<u8>, ProtoError>;
+    fn decode(ty: u8, payload: &[u8]) -> Result<Self, ProtoError>;
+}
+
+impl Message for ToDeskd {
+    fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let mut w = W(Vec::new());
+        let ty = match self {
+            ToDeskd::Start {
+                uid,
+                gid,
+                groups,
+                home,
+            } => {
+                if groups.len() > MAX_GROUPS {
+                    return Err(ProtoError::Malformed);
+                }
+                w.u32(*uid);
+                w.u32(*gid);
+                w.u8(groups.len() as u8);
+                for g in groups {
+                    w.u32(*g);
+                }
+                w.str(home);
+                1
+            }
+            ToDeskd::Input(b) => {
+                w.0.extend_from_slice(b);
+                2
+            }
+            ToDeskd::Stop => 3,
+            ToDeskd::Fs { id, req } => {
+                w.u32(*id);
+                req.put(&mut w);
+                4
+            }
+        };
+        frame(ty, w)
+    }
+
+    fn decode(ty: u8, payload: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = R(payload);
+        let m = match ty {
+            1 => {
+                let (uid, gid, n) = (r.u32()?, r.u32()?, r.u8()? as usize);
+                if n > MAX_GROUPS {
+                    return Err(ProtoError::Malformed);
+                }
+                let mut groups = Vec::new();
+                for _ in 0..n {
+                    groups.push(r.u32()?);
+                }
+                let home = r.path()?;
+                ToDeskd::Start {
+                    uid,
+                    gid,
+                    groups,
+                    home,
+                }
+            }
+            2 => {
+                let b = r.0.to_vec();
+                r.0 = &[];
+                ToDeskd::Input(b)
+            }
+            3 => ToDeskd::Stop,
+            4 => ToDeskd::Fs {
+                id: r.u32()?,
+                req: FsReq::get(&mut r)?,
+            },
+            t => return Err(ProtoError::UnknownType(t)),
+        };
+        r.finish()?;
+        Ok(m)
+    }
+}
+
+impl Message for FromDeskd {
+    fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let mut w = W(Vec::new());
+        let ty = match self {
+            FromDeskd::Ready => 1,
+            FromDeskd::Started => 2,
+            FromDeskd::Output(b) => {
+                w.0.extend_from_slice(b);
+                3
+            }
+            FromDeskd::Exited(c) => {
+                w.i64(*c);
+                4
+            }
+            FromDeskd::Fail(s) => {
+                w.str(s);
+                5
+            }
+            FromDeskd::Fs { id, rep } => {
+                w.u32(*id);
+                rep.put(&mut w);
+                6
+            }
+        };
+        frame(ty, w)
+    }
+
+    fn decode(ty: u8, payload: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = R(payload);
+        let m = match ty {
+            1 => FromDeskd::Ready,
+            2 => FromDeskd::Started,
+            3 => {
+                let b = r.0.to_vec();
+                r.0 = &[];
+                FromDeskd::Output(b)
+            }
+            4 => FromDeskd::Exited(r.i64()?),
+            5 => FromDeskd::Fail(r.str()?),
+            6 => FromDeskd::Fs {
+                id: r.u32()?,
+                rep: FsRep::get(&mut r)?,
+            },
+            t => return Err(ProtoError::UnknownType(t)),
+        };
+        r.finish()?;
+        Ok(m)
+    }
+}
+
+/// Reassembles frames from a byte stream read in pieces of any size.
+#[derive(Debug, Default)]
+pub struct Framer {
+    buf: Vec<u8>,
+}
+
+impl Framer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// Bytes held that do not make a whole frame yet.
+    pub fn pending(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// The next whole message, `None` when more bytes are needed. After an error the stream is
+    /// out of step and cannot be used any more: the caller must stop the session.
+    pub fn pop<M: Message>(&mut self) -> Result<Option<M>, ProtoError> {
+        if self.buf.len() < HEADER {
+            return Ok(None);
+        }
+        let len = u16::from_le_bytes([self.buf[1], self.buf[2]]) as usize;
+        if len > MAX_PAYLOAD {
+            return Err(ProtoError::TooLong(len));
+        }
+        if self.buf.len() < HEADER + len {
+            return Ok(None);
+        }
+        let ty = self.buf[0];
+        let m = M::decode(ty, &self.buf[HEADER..HEADER + len])?;
+        self.buf.drain(..HEADER + len);
+        Ok(Some(m))
+    }
+}
+
+/// Splits shell output or keystrokes into messages that fit a frame.
+pub fn chunks(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    data.chunks(MAX_PAYLOAD)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::{string::ToString, vec};
+
+    fn to_all() -> Vec<ToDeskd> {
+        let p = || "/home/alice/a.txt".to_string();
+        vec![
+            ToDeskd::Start {
+                uid: 1000,
+                gid: 100,
+                groups: vec![10, 20],
+                home: "/home/alice".into(),
+            },
+            ToDeskd::Input(b"ls\n".to_vec()),
+            ToDeskd::Stop,
+            ToDeskd::Fs {
+                id: 7,
+                req: FsReq::Stat { path: p() },
+            },
+            ToDeskd::Fs {
+                id: 8,
+                req: FsReq::Entry {
+                    path: "/".into(),
+                    index: 3,
+                },
+            },
+            ToDeskd::Fs {
+                id: 9,
+                req: FsReq::Read {
+                    path: p(),
+                    offset: 1 << 40,
+                    len: 800,
+                },
+            },
+            ToDeskd::Fs {
+                id: 10,
+                req: FsReq::Write {
+                    path: p(),
+                    offset: 5,
+                    truncate: true,
+                    data: vec![1; 800],
+                },
+            },
+            ToDeskd::Fs {
+                id: 11,
+                req: FsReq::Mkdir { path: p() },
+            },
+            ToDeskd::Fs {
+                id: 12,
+                req: FsReq::Remove { path: p() },
+            },
+        ]
+    }
+
+    fn from_all() -> Vec<FromDeskd> {
+        vec![
+            FromDeskd::Ready,
+            FromDeskd::Started,
+            FromDeskd::Output(b"hi \xe6\x97\xa5".to_vec()),
+            FromDeskd::Exited(-3),
+            FromDeskd::Fail("no".into()),
+            FromDeskd::Fs {
+                id: 1,
+                rep: FsRep::Err(-2),
+            },
+            FromDeskd::Fs {
+                id: 2,
+                rep: FsRep::Stat {
+                    size: 99,
+                    dir: true,
+                    mode: 0o755,
+                },
+            },
+            FromDeskd::Fs {
+                id: 3,
+                rep: FsRep::Entry(None),
+            },
+            FromDeskd::Fs {
+                id: 4,
+                rep: FsRep::Entry(Some("x".into())),
+            },
+            FromDeskd::Fs {
+                id: 5,
+                rep: FsRep::Data(vec![9; 800]),
+            },
+            FromDeskd::Fs {
+                id: 6,
+                rep: FsRep::Wrote(800),
+            },
+            FromDeskd::Fs {
+                id: 7,
+                rep: FsRep::Done,
+            },
+        ]
+    }
+
+    #[test]
+    fn every_message_round_trips_through_any_read_size() {
+        for step in [1, 2, 3, 7, 64, 5000] {
+            let mut f = Framer::new();
+            let mut got = Vec::new();
+            let all = to_all();
+            let bytes: Vec<u8> = all.iter().flat_map(|m| m.encode().unwrap()).collect();
+            for piece in bytes.chunks(step) {
+                f.push(piece);
+                while let Some(m) = f.pop::<ToDeskd>().unwrap() {
+                    got.push(m);
+                }
+            }
+            assert_eq!(got, all, "step {step}");
+            assert_eq!(f.pending(), 0);
+        }
+        let mut f = Framer::new();
+        let all = from_all();
+        for m in &all {
+            f.push(&m.encode().unwrap());
+        }
+        for m in &all {
+            assert_eq!(f.pop::<FromDeskd>().unwrap().as_ref(), Some(m));
+        }
+        assert_eq!(f.pop::<FromDeskd>().unwrap(), None);
+    }
+
+    #[test]
+    fn a_partial_frame_waits() {
+        let mut f = Framer::new();
+        let b = ToDeskd::Input(b"abc".to_vec()).encode().unwrap();
+        f.push(&b[..b.len() - 1]);
+        assert_eq!(f.pop::<ToDeskd>(), Ok(None));
+        f.push(&b[b.len() - 1..]);
+        assert_eq!(
+            f.pop::<ToDeskd>(),
+            Ok(Some(ToDeskd::Input(b"abc".to_vec())))
+        );
+    }
+
+    #[test]
+    fn bad_frames_are_errors() {
+        let mut f = Framer::new();
+        f.push(&[99, 0, 0]);
+        assert_eq!(f.pop::<ToDeskd>(), Err(ProtoError::UnknownType(99)));
+        let mut f = Framer::new();
+        f.push(&[2, 0xff, 0xff]);
+        assert!(matches!(f.pop::<ToDeskd>(), Err(ProtoError::TooLong(_))));
+        // trailing byte after a Stop
+        let mut f = Framer::new();
+        f.push(&[3, 1, 0, 0]);
+        assert_eq!(f.pop::<ToDeskd>(), Err(ProtoError::Malformed));
+        // a truncated Start
+        let mut f = Framer::new();
+        f.push(&[1, 2, 0, 1, 0]);
+        assert_eq!(f.pop::<ToDeskd>(), Err(ProtoError::Malformed));
+        // a bad bool in a write request
+        let mut m = ToDeskd::Fs {
+            id: 1,
+            req: FsReq::Write {
+                path: "/a".into(),
+                offset: 0,
+                truncate: false,
+                data: vec![],
+            },
+        }
+        .encode()
+        .unwrap();
+        let i = m.len() - 3; // the truncate byte sits before the two length bytes
+        m[i] = 2;
+        let mut f = Framer::new();
+        f.push(&m);
+        assert_eq!(f.pop::<ToDeskd>(), Err(ProtoError::Malformed));
+    }
+
+    #[test]
+    fn limits_are_enforced_on_both_sides() {
+        assert!(
+            ToDeskd::Fs {
+                id: 0,
+                req: FsReq::Write {
+                    path: "/a".into(),
+                    offset: 0,
+                    truncate: false,
+                    data: vec![0; MAX_PAYLOAD]
+                }
+            }
+            .encode()
+            .is_err()
+        );
+        let long = "a".repeat(MAX_PATH + 1);
+        let m = ToDeskd::Fs {
+            id: 0,
+            req: FsReq::Stat { path: long },
+        }
+        .encode()
+        .unwrap();
+        let mut f = Framer::new();
+        f.push(&m);
+        assert_eq!(f.pop::<ToDeskd>(), Err(ProtoError::Malformed));
+        assert!(
+            ToDeskd::Start {
+                uid: 0,
+                gid: 0,
+                groups: vec![0; MAX_GROUPS + 1],
+                home: "/".into()
+            }
+            .encode()
+            .is_err()
+        );
+        let big = FromDeskd::Fs {
+            id: 0,
+            rep: FsRep::Data(vec![0; MAX_DATA + 1]),
+        }
+        .encode()
+        .unwrap();
+        let mut f = Framer::new();
+        f.push(&big);
+        assert_eq!(f.pop::<FromDeskd>(), Err(ProtoError::Malformed));
+        assert!(chunks(&[0; 2500]).all(|c| c.len() <= MAX_PAYLOAD));
+        assert_eq!(chunks(&[0; 2500]).count(), 3);
+    }
+}

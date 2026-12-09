@@ -108,7 +108,7 @@ pub fn demo_checksum_2x() -> u64 {
 }
 
 /// The expected checksum, pinned by `libs/deskui/tests/render.rs` and checked at boot by `wm-demo`.
-pub const DESK_CHECKSUM: u64 = 11151975323139616209;
+pub const DESK_CHECKSUM: u64 = 1559353874338171441;
 
 /// The expected 2x checksum, pinned by `libs/deskui/tests/hidpi.rs`.
-pub const DESK_CHECKSUM_2X: u64 = 7825058523928899269;
+pub const DESK_CHECKSUM_2X: u64 = 2883112401846401975;

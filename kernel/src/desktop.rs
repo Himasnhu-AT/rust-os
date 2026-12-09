@@ -1,8 +1,10 @@
-//! The desktop in the kernel: input events, the session (login screen, the shell behind the
+//! The desktop in the kernel: input events, the session (login screen, the EL0 shell behind the
 //! Terminal as the signed-in user) and the system statistics. Layout, window management, the login
 //! and lock screens, the tray, damage tracking and all painting live in the host-tested `deskui`
-//! crate; the shell session lives in the host-tested `session` crate. This file feeds them events,
-//! time and numbers, and acts on what they report (sign-in, sign-out, power).
+//! crate; the shell runs in EL0 (`sh -t`) under the session daemon `deskd`, which this file talks
+//! to over two pipes in the host-tested `deskproto` framing (see `deskd.rs`). This file feeds the
+//! desktop events, time and numbers, and acts on what it reports (sign-in, sign-out, power).
+use crate::deskd::{self, Link};
 use crate::gfx::Canvas;
 use crate::input::{Event, key_char};
 use crate::mm::{self, frame};
@@ -10,19 +12,19 @@ use alloc::vec::Vec;
 use authd::auth::Authenticator;
 use authd::defaults::{DEV_PARAMS, DEV_POLICY, dev_db};
 use authd::userdb::UserDb;
+use deskproto::{FromDeskd, ToDeskd};
 use deskui::{Desk, Key, Kind, Mods, Net, Rect, Stats};
-use fsh::Proc;
-use fsh::vfs::Vfs;
-use session::{Effect, Terminal};
 
 pub struct Desktop {
     desk: Desk,
     /// The account database (home directories for new sessions).
     accounts: UserDb,
-    /// The shell of the signed-in user; `None` at the login screen.
-    terminal: Option<Terminal>,
-    /// The file system while nobody is signed in (a session owns it otherwise).
-    vfs: Option<Vfs>,
+    /// The link to the session daemon; `None` once it failed (the reason is on the Terminal).
+    link: Option<Link>,
+    /// The daemon finished starting the file service.
+    daemon_ready: bool,
+    /// A session was started at the daemon and has not ended.
+    session_open: bool,
     mods: Mods,
 }
 
@@ -72,8 +74,7 @@ impl Desktop {
         crate::sys::klog("desktop started");
         let accounts =
             dev_db().unwrap_or_else(|e| panic!("the default accounts do not parse: {e:?}"));
-        let vfs = session::boot_vfs(&accounts)
-            .unwrap_or_else(|e| panic!("cannot install the accounts in the file system: {e:?}"));
+        let link = deskd::spawn().unwrap_or_else(|e| panic!("session daemon: {e}"));
         let auth = Authenticator::new(accounts.clone(), DEV_POLICY, DEV_PARAMS)
             .unwrap_or_else(|e| panic!("invalid password hashing parameters: {e:?}"));
         let mut desk = Desk::new(w, h, scale, env!("CARGO_PKG_VERSION"));
@@ -83,8 +84,9 @@ impl Desktop {
         Desktop {
             desk,
             accounts,
-            terminal: None,
-            vfs: Some(vfs),
+            link: Some(link),
+            daemon_ready: false,
+            session_open: false,
             mods: Mods::default(),
         }
     }
@@ -97,7 +99,82 @@ impl Desktop {
     /// Advances clocks and statistics; call about once per timer tick.
     pub fn tick(&mut self) {
         self.desk.tick(uptime_ms(), gather_stats);
+        self.pump_daemon();
         self.react();
+    }
+
+    /// Takes what the session daemon sent: the shell's output, the end of the session, replies.
+    fn pump_daemon(&mut self) {
+        let Some(link) = self.link.as_mut() else {
+            return;
+        };
+        let mut msgs = Vec::new();
+        let status = link.poll(&mut msgs);
+        for m in msgs {
+            match m {
+                FromDeskd::Ready => {
+                    self.daemon_ready = true;
+                    crate::sys::klog("session daemon ready");
+                }
+                FromDeskd::Started => {
+                    self.desk.term.reset();
+                    self.desk.damage_kind(Kind::Terminal);
+                }
+                FromDeskd::Output(b) => {
+                    let cols = self.desk.term_cols();
+                    self.desk.term.feed(&b, cols);
+                    self.desk.damage_kind(Kind::Terminal);
+                }
+                FromDeskd::Exited(code) => {
+                    crate::sys::klog(&alloc::format!("shell exited with status {code}"));
+                    self.session_open = false;
+                    self.desk.logout();
+                }
+                FromDeskd::Fail(why) => self.terminal_note(&alloc::format!("desktop: {why}\n")),
+                FromDeskd::Fs { id, rep } => self.desk.fs_reply(id, rep),
+            }
+        }
+        if let Err(e) = status {
+            self.link = None;
+            self.session_open = false;
+            self.desk.fs_abort();
+            self.terminal_note(&alloc::format!("desktop: {e}\n"));
+            crate::sys::klog(&e);
+        }
+    }
+
+    /// Sends the file requests the applications made to the daemon.
+    fn send_fs_requests(&mut self) {
+        for (id, req) in self.desk.take_fs_requests() {
+            if self.session_open {
+                self.send_daemon(&ToDeskd::Fs { id, req });
+            } else {
+                // no session to ask (signed out, or the daemon is gone): the apps say so
+                self.desk
+                    .fs_reply(id, deskproto::FsRep::Err(apps::xfer::EIO));
+            }
+        }
+    }
+
+    /// Writes a line of the desktop's own into the Terminal.
+    fn terminal_note(&mut self, text: &str) {
+        let cols = self.desk.term_cols();
+        self.desk.term.feed(text.as_bytes(), cols);
+        self.desk.damage_kind(Kind::Terminal);
+    }
+
+    /// Sends a message to the daemon; a failed link is reported once and dropped.
+    fn send_daemon(&mut self, m: &ToDeskd) {
+        let Some(link) = self.link.as_mut() else {
+            return;
+        };
+        if let Err(e) = link.send(m) {
+            self.link = None;
+            self.session_open = false;
+            self.desk.fs_abort();
+            self.terminal_note(&alloc::format!("desktop: {e}\n"));
+            crate::sys::klog(&e);
+        }
     }
 
     /// Repaints what changed into `c`; returns the rectangles (device pixels) to present.
@@ -141,6 +218,13 @@ impl Desktop {
             1 => Key::Escape,
             103 => Key::Up,
             108 => Key::Down,
+            105 => Key::Left,
+            106 => Key::Right,
+            102 => Key::Home,
+            107 => Key::End,
+            111 => Key::Delete,
+            104 => Key::PageUp,
+            109 => Key::PageDown,
             c => Key::Char(key_char(c, self.mods.shift)?),
         })
     }
@@ -152,53 +236,32 @@ impl Desktop {
         if self.desk.key(key, self.mods) {
             return; // the desktop used it (login and lock screens, Alt-Tab, popups)
         }
-        if self.desk.top_kind() != Some(Kind::Terminal) {
+        if self.desk.top_kind() != Some(Kind::Terminal) || !self.session_open {
             return;
         }
-        let cols = self.desk.term_cols();
-        let Some(t) = self.terminal.as_mut() else {
-            return;
-        };
-        // commands need the process list only when a line is run
-        let mut host = crate::sys::KernelHost {
-            screen: (
-                (self.desk.w * self.desk.scale) as u32,
-                (self.desk.h * self.desk.scale) as u32,
-            ),
-            procs: if key == Key::Enter {
-                self.desk
-                    .windows()
-                    .iter()
-                    .map(|w| Proc {
-                        pid: w.pid,
-                        name: w.title.into(),
-                        state: 'S',
-                        mem_kib: 256,
-                    })
-                    .collect()
-            } else {
-                Vec::new()
+        let bytes: Vec<u8> = match key {
+            Key::Enter => alloc::vec![b'\n'],
+            Key::Backspace => alloc::vec![0x7f],
+            Key::Char(c) if self.mods.ctrl => match c.to_ascii_lowercase() {
+                // the line editor's control keys: interrupt, end of file, kill line, kill word
+                'c' => alloc::vec![0x03],
+                'd' => alloc::vec![0x04],
+                'u' => alloc::vec![0x15],
+                'w' => alloc::vec![0x17],
+                _ => return,
             },
-            killed: Vec::new(),
-        };
-        if key == Key::Enter {
-            t.shell_mut().vfs.now = crate::sys::unix_time();
-        }
-        let effect = t.key(&mut self.desk.term, cols, key, self.mods, &mut host);
-        self.desk.damage_kind(Kind::Terminal);
-        for pid in host.killed {
-            if pid >= 500 {
-                crate::sched::kill(pid - 500);
+            Key::Char(c) => {
+                let mut b = [0u8; 4];
+                c.encode_utf8(&mut b).as_bytes().to_vec()
             }
-            self.desk.close_pid(pid);
-        }
-        if effect == Effect::Logout {
-            self.desk.logout();
-        }
+            _ => return,
+        };
+        self.send_daemon(&ToDeskd::Input(bytes));
     }
 
     /// Acts on what the desktop reported: sessions starting and ending, power requests.
     fn react(&mut self) {
+        self.send_fs_requests();
         for ev in self.desk.take_events() {
             match ev {
                 deskui::Event::LoggedIn { name, cred } => self.start_session(&name, cred),
@@ -211,33 +274,41 @@ impl Desktop {
     }
 
     fn start_session(&mut self, name: &str, cred: perm::Cred) {
-        let Some(vfs) = self.vfs.take() else {
-            panic!("a session started while another one still owns the file system");
-        };
         let home = match self.accounts.user(name) {
             Some(u) => u.home.clone(),
             None => panic!("{name} signed in but has no passwd entry"),
         };
         crate::sys::klog(&alloc::format!("login: {name} (uid {})", cred.uid()));
-        let t = Terminal::open(vfs, name, cred, &home);
-        self.desk.term.clear();
-        let cols = self.desk.term_cols();
-        let greeting = t.greeting(env!("CARGO_PKG_VERSION"));
-        self.desk.term.push_text(&greeting, false, cols);
-        t.sync(&mut self.desk.term);
-        self.desk.term.input.clear();
-        self.terminal = Some(t);
-        self.desk.damage_kind(Kind::Terminal);
+        self.desk.term.reset();
+        self.desk.session_started(&home);
+        let wait = if self.daemon_ready {
+            ""
+        } else {
+            " (the file service is still starting)"
+        };
+        self.terminal_note(&alloc::format!(
+            "Ferrite OS {} - starting the shell for {name}{wait}\n",
+            env!("CARGO_PKG_VERSION")
+        ));
+        if self.link.is_none() {
+            return;
+        }
+        self.session_open = true;
+        self.send_daemon(&ToDeskd::Start {
+            uid: cred.uid(),
+            gid: cred.gid(),
+            groups: cred.supplementary().to_vec(),
+            home,
+        });
     }
 
     fn end_session(&mut self) {
-        if let Some(t) = self.terminal.take() {
-            self.vfs = Some(t.close());
+        if self.session_open {
+            self.session_open = false;
+            self.send_daemon(&ToDeskd::Stop);
         }
         crate::sys::klog("logout");
-        self.desk.term.clear();
-        self.desk.term.prompt.clear();
-        self.desk.term.input.clear();
+        self.desk.term.reset();
     }
 
     /// Powers off or restarts the machine. PSCI does not return on success; on failure the reason

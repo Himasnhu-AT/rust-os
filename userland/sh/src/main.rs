@@ -7,7 +7,10 @@
 //! The file-service capability is handle 0 (see sh-demo and login). Without arguments the shell runs
 //! one script, the file [SCRIPT]; `sh -i [HOME]` is the interactive shell: it reads command lines
 //! from the console (line editing is in the host-tested `lineedit` crate), starts in HOME, and
-//! leaves on `exit` or ^D. Any other arguments are a usage error.
+//! leaves on `exit` or ^D. `sh -t HOME` is the same shell on a terminal: the capabilities are the
+//! file-service session (handle 0), the stream it reads (handle 1) and the stream it prints to
+//! (handle 2), which the utilities it starts get as their standard streams; nothing touches the
+//! serial console. Any other arguments are a usage error.
 #![no_std]
 #![no_main]
 
@@ -17,7 +20,7 @@ use alloc::{string::String, vec::Vec};
 use lineedit::{Completer, Done, IoError, LineReader, Matches, Reject};
 use linked_list_allocator::LockedHeap;
 use psinfo::{PsEntry, RECORD_SIZE};
-use userland::console::SysConsole;
+use userland::console::{PipeConsole, SysConsole};
 use userland::fs::{File, Fs};
 use userland::*;
 use ush::{E, EFAULT, Procs, Res, Shell, Sys};
@@ -37,6 +40,20 @@ static ALLOC: LockedHeap = LockedHeap::empty();
 #[unsafe(link_section = ".bss.heap")]
 static mut HEAP: [u8; HEAP_SIZE] = [0; HEAP_SIZE];
 
+/// Handle of the stream the shell prints to in terminal mode (`NO_CAP` on the serial console).
+static TERM_OUT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(NO_CAP);
+
+/// Prints a message where the shell's output goes: the terminal stream, or the serial console.
+fn say(s: &str) {
+    match TERM_OUT.load(core::sync::atomic::Ordering::Relaxed) {
+        NO_CAP => print(s),
+        h => {
+            // the terminal went away: nothing is left to tell
+            let _ = stream_write_all(h, s.as_bytes());
+        }
+    }
+}
+
 struct UserSys<'a> {
     fs: &'a Fs,
     /// Capabilities for the console, handed to the utilities as their standard streams.
@@ -55,9 +72,12 @@ fn status(r: i64) -> Res<u64> {
 }
 
 impl<'a> UserSys<'a> {
-    fn new(fs: &'a Fs) -> UserSys<'a> {
-        // the shell is a system program: it may mint the console capabilities its children get
-        let (i, o) = (console_cap(false), console_cap(true));
+    fn new(fs: &'a Fs, term: Option<(u64, u64)>) -> UserSys<'a> {
+        let (i, o) = match term {
+            Some((i, o)) => (i as i64, o as i64),
+            // the shell is a system program: it may mint the console capabilities its children get
+            None => (console_cap(false), console_cap(true)),
+        };
         if i < 0 || o < 0 {
             print("sh: cannot get the console capabilities\n");
             exit(11)
@@ -79,7 +99,7 @@ impl<'a> UserSys<'a> {
                     "sh: cannot release the session of {pid}: {}\n",
                     ush::errmsg(e.0)
                 );
-                print(&msg);
+                say(&msg);
             }
         }
     }
@@ -147,7 +167,15 @@ impl<'a> Procs for UserSys<'a> {
     type Wr = u64;
     fn console(&mut self, bytes: &[u8]) {
         for c in bytes.chunks(CONSOLE_CHUNK) {
-            write(1, c);
+            match TERM_OUT.load(core::sync::atomic::Ordering::Relaxed) {
+                NO_CAP => {
+                    write(1, c);
+                }
+                h => {
+                    // a closed terminal is not an error of the command that printed
+                    let _ = stream_write_all(h, c);
+                }
+            }
         }
     }
     fn whoami(&mut self) -> Res<(u32, u32)> {
@@ -227,6 +255,7 @@ const MAX_LINE: usize = 200;
 enum Mode {
     Script,
     Interactive { home: String },
+    Terminal { home: String },
 }
 
 fn parse_args(ptr: usize, len: usize) -> Option<Mode> {
@@ -238,6 +267,9 @@ fn parse_args(ptr: usize, len: usize) -> Option<Mode> {
             home: String::from("/"),
         }),
         (Some("-i"), Some(home), None) if home.starts_with('/') => Some(Mode::Interactive {
+            home: String::from(home),
+        }),
+        (Some("-t"), Some(home), None) if home.starts_with('/') => Some(Mode::Terminal {
             home: String::from(home),
         }),
         _ => None,
@@ -261,34 +293,49 @@ impl Completer for FileCompleter<'_, '_> {
     }
 }
 
-fn interactive(fs: &Fs, home: &str) -> ! {
-    let mut sys = UserSys::new(fs);
+/// The interactive loop over any console; `term` is the terminal's stream handles, if any.
+fn interactive(fs: &Fs, home: &str, term: Option<(u64, u64)>) -> ! {
+    if let Some((_, o)) = term {
+        TERM_OUT.store(o, core::sync::atomic::Ordering::Relaxed);
+    }
+    match term {
+        Some((i, o)) => interactive_on(fs, home, term, &mut PipeConsole::new(i, o)),
+        None => interactive_on(fs, home, term, &mut SysConsole),
+    }
+}
+
+fn interactive_on<C: lineedit::Console>(
+    fs: &Fs,
+    home: &str,
+    term: Option<(u64, u64)>,
+    con: &mut C,
+) -> ! {
+    let mut sys = UserSys::new(fs, term);
     let mut shell = Shell::new();
     // start in the home directory; if it cannot be entered say so and stay in /
     let quoted = alloc::format!("cd '{home}'");
     if shell.run_line(&mut sys, &quoted) != 0 {
-        print("sh: cannot enter the home directory; staying in /\n");
+        say("sh: cannot enter the home directory; staying in /\n");
     }
     if let Err(why) = shell.set_var("HOME", home) {
-        print(&alloc::format!("sh: HOME is not set: {why}\n"));
+        say(&alloc::format!("sh: HOME is not set: {why}\n"));
     }
     let prompt = match fs.whoami() {
         Ok((0, _)) => "# ",
         Ok(_) => "$ ",
         Err(_) => {
-            print("sh: cannot ask the file service who this is\n");
+            say("sh: cannot ask the file service who this is\n");
             exit(1)
         }
     };
-    let mut con = SysConsole;
     let mut rd = LineReader::with_history(MAX_LINE);
     loop {
-        print(prompt);
+        say(prompt);
         let mut completer = FileCompleter {
             sys: &mut sys,
             cwd: &shell.cwd,
         };
-        match rd.read_line_with(&mut con, true, FOREVER, prompt.as_bytes(), &mut completer) {
+        match rd.read_line_with(con, true, FOREVER, prompt.as_bytes(), &mut completer) {
             Ok(Done::Line) => {
                 let line = String::from(rd.line());
                 shell.run_line(&mut sys, &line);
@@ -298,18 +345,20 @@ fn interactive(fs: &Fs, home: &str) -> ! {
             }
             Ok(Done::Interrupted) => {}
             Ok(Done::Eof) => {
-                print("exit\n");
+                say("exit\n");
                 exit(shell.status as u64)
             }
-            Ok(Done::Rejected(r)) => print(match r {
+            Ok(Done::Rejected(r)) => say(match r {
                 Reject::TooLong => "sh: line too long (at most 200 characters); not run\n",
                 Reject::NotAscii => "sh: line has a non-ASCII character; not run\n",
                 Reject::Control => "sh: line has a control character; not run\n",
             }),
-            Err(IoError::Lost) => print("\nsh: console input was lost; the line was discarded\n"),
+            Err(IoError::Lost) => say("\nsh: console input was lost; the line was discarded\n"),
+            // the terminal closed its end: the session is over
+            Err(IoError::Other(0)) if term.is_some() => exit(shell.status as u64),
             Err(IoError::Timeout) => {} // cannot happen with FOREVER; the prompt is shown again
             Err(IoError::Other(e)) => {
-                print(&alloc::format!("sh: console read failed ({e})\n"));
+                say(&alloc::format!("sh: console read failed ({e})\n"));
                 exit(1)
             }
         }
@@ -322,20 +371,25 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     // SAFETY: HEAP is a private static handed to the allocator exactly once, before any allocation.
     unsafe { ALLOC.lock().init((&raw mut HEAP).cast::<u8>(), HEAP_SIZE) };
     let Some(mode) = parse_args(ptr, len) else {
-        print("usage: sh [-i [HOME]]\n");
+        print("usage: sh [-i [HOME] | -t HOME]\n");
         exit(2)
     };
     let fs = match Fs::connect(0) {
         Ok(f) => f,
-        Err(_) => {
-            print("sh: cannot connect to the file service\n");
+        Err(e) => {
+            print(&alloc::format!(
+                "sh: cannot connect to the file service: {}\n",
+                ush::errmsg(e.0)
+            ));
             exit(10)
         }
     };
-    if let Mode::Interactive { home } = &mode {
-        interactive(&fs, home);
+    match &mode {
+        Mode::Interactive { home } => interactive(&fs, home, None),
+        Mode::Terminal { home } => interactive(&fs, home, Some((1, 2))),
+        Mode::Script => {}
     }
-    let mut sys = UserSys::new(&fs);
+    let mut sys = UserSys::new(&fs, None);
     let mut shell = Shell::new();
     let line = alloc::format!("sh {SCRIPT}");
     let st = shell.run_line(&mut sys, &line);

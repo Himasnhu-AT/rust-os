@@ -212,6 +212,8 @@ impl Desk {
             Kind::Terminal => TERM_BG,
             Kind::Monitor => BODY,
             Kind::About => BODY,
+            Kind::Files | Kind::Calculator | Kind::Settings => BODY,
+            Kind::Editor => TERM_BG,
         };
         c.rrect_aa(x, y, ww, wh, RADIUS, body, 255, Corners::ALL);
         let tb = if focused { TITLE_ON } else { TITLE_OFF };
@@ -251,6 +253,9 @@ impl Desk {
             Kind::Terminal => self.draw_terminal(c, w, focused),
             Kind::Monitor => self.draw_monitor(c, w),
             Kind::About => self.draw_about(c, w),
+            Kind::Files | Kind::Editor | Kind::Calculator | Kind::Settings => {
+                self.draw_app(c, w, focused)
+            }
         }
         c.restore_clip(old);
         // resize grip
