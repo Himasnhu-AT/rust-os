@@ -6,3 +6,4 @@
 /graft/
 .claude/worktrees/
 userland/target/
+/dist
