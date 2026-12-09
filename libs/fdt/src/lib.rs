@@ -189,6 +189,16 @@ pub struct BootOptions {
     pub login_test: bool,
     /// `ferrite.login=1`: start the interactive login on the console after the self-tests.
     pub login: bool,
+    /// `ferrite.power-test=off` or `=reset`: after the self-tests, ask the firmware to power the
+    /// machine off or restart it, instead of finishing the headless boot (scripts/power-tests.sh).
+    pub power_test: Option<PowerTest>,
+}
+
+/// What `ferrite.power-test` asks the kernel to do at the end of a headless boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerTest {
+    Off,
+    Reset,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,7 +207,8 @@ pub enum OptionError<'a> {
     BadValue(&'a str),
     /// The same option twice.
     Duplicate(&'a str),
-    /// `ferrite.login=1` and `ferrite.login-test=1` together: both would own the console.
+    /// `ferrite.login=1` and `ferrite.login-test=1` together: both would own the console, and
+    /// a power test would end the machine under the interactive login.
     Conflict,
 }
 
@@ -205,11 +216,23 @@ impl BootOptions {
     pub fn parse(bootargs: &str) -> Result<BootOptions, OptionError<'_>> {
         let mut o = BootOptions::default();
         let (mut seen_test, mut seen_login) = (false, false);
+        let mut seen_power = false;
         for word in bootargs.split(' ').filter(|w| !w.is_empty()) {
             let Some(opt) = word.strip_prefix("ferrite.") else {
                 continue;
             };
             let (key, value) = opt.split_once('=').unwrap_or((opt, ""));
+            if key == "power-test" {
+                o.power_test = Some(match value {
+                    "off" => PowerTest::Off,
+                    "reset" => PowerTest::Reset,
+                    _ => return Err(OptionError::BadValue(word)),
+                });
+                if core::mem::replace(&mut seen_power, true) {
+                    return Err(OptionError::Duplicate(word));
+                }
+                continue;
+            }
             let (slot, seen) = match key {
                 "login-test" => (&mut o.login_test, &mut seen_test),
                 "login" => (&mut o.login, &mut seen_login),
@@ -223,7 +246,7 @@ impl BootOptions {
             }
             *slot = true;
         }
-        if o.login && o.login_test {
+        if o.login && (o.login_test || o.power_test.is_some()) {
             return Err(OptionError::Conflict);
         }
         Ok(o)
@@ -364,6 +387,33 @@ mod tests {
         );
         assert_eq!(
             BootOptions::parse("ferrite.login=1 ferrite.login-test=1"),
+            Err(OptionError::Conflict)
+        );
+        assert_eq!(
+            BootOptions::parse("ferrite.power-test=off")
+                .unwrap()
+                .power_test,
+            Some(PowerTest::Off)
+        );
+        assert_eq!(
+            BootOptions::parse("ferrite.power-test=reset")
+                .unwrap()
+                .power_test,
+            Some(PowerTest::Reset)
+        );
+        for bad in [
+            "ferrite.power-test",
+            "ferrite.power-test=1",
+            "ferrite.power-test=Off",
+        ] {
+            assert_eq!(BootOptions::parse(bad), Err(OptionError::BadValue(bad)));
+        }
+        assert_eq!(
+            BootOptions::parse("ferrite.power-test=off ferrite.power-test=off"),
+            Err(OptionError::Duplicate("ferrite.power-test=off"))
+        );
+        assert_eq!(
+            BootOptions::parse("ferrite.login=1 ferrite.power-test=reset"),
             Err(OptionError::Conflict)
         );
         // a similarly named word that is not ours is not ours

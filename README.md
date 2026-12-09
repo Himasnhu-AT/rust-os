@@ -51,7 +51,7 @@ Working and tested:
 - **GUI:** the compositor and widget toolkit exist as host-tested libraries and render a checksummed scene headlessly. The on-screen desktop (`libs/deskui`, host-tested, anti-aliased fonts, native 2x rendering)
   boots to a graphical login (development accounts below, Argon2id, lockout, Shut down / Restart), then shows the session user in the top bar with a clock (RTC), power (QEMU: AC only), network and
   volume (no audio device: shown as such) tray, quick settings, minimise to the dock, Alt-Tab, and lock / log out. The Terminal runs `fsh` as the signed-in user with real permission checks.
-  Limits: that shell is the in-kernel one, not the EL0 `sh`; the compositor and the desktop are not connected; no audio driver, no battery on QEMU, no password change; power buttons use PSCI and are untested.
+  Limits: that shell is the in-kernel one, not the EL0 `sh`; the compositor and the desktop are not connected; no audio driver, no battery on QEMU, no password change; power buttons use PSCI (the call is boot-tested by scripts/power-tests.sh, the click path is not).
 
 Not done (see the roadmap for the plan): persistent root filesystem, TLS, SMP, graphical session on the new compositor and apps, memory
 quotas, KASLR/PAC/BTI, CI matrix with fuzzing and Miri. Known weak spot: the kernel scheduler is a single-CPU round-robin without priorities.

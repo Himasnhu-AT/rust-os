@@ -6,17 +6,17 @@ use alloc::{format, string::String, vec::Vec};
 use fsproto::wire::ENOTDIR;
 
 pub(crate) const BUILTINS: &[&str] = &[
-    "cd", "exit", "wait", "jobs", "help", "id", "sh", "run", "bg",
+    "cd", "exit", "wait", "jobs", "help", "id", "sh", "run", "bg", "set", "unset",
 ];
 
 pub(crate) fn is_builtin(name: &str) -> bool {
     BUILTINS.contains(&name)
 }
 
-const HELP: &str = "built-ins: cd exit wait jobs help id sh run bg\n\
+const HELP: &str = "built-ins: cd exit wait jobs help id sh run bg set unset\n\
     programs: echo cat ls cp mv rm mkdir rmdir touch pwd stat wc head tail grep ps kill sleep uptime true false\n\
-    syntax: ; && || | & < > >> 'quotes' \"quotes\" $? $! and wildcards * ? [a-z] (a pattern that matches nothing is an error)\n\
-    not supported: variables, 2>, command substitution\n";
+    syntax: ; && || | & < > >> 2> 2>> 2>&1 'quotes' \"quotes\" \\x NAME=value $NAME $? $! and wildcards * ? [a-z] (a pattern that matches nothing is an error, so is an unset variable)\n\
+    not supported: exported variables, ${NAME}, command substitution, job suspension\n";
 
 pub(crate) fn run<P: Procs>(sh: &mut Shell, sys: &mut P, name: &str, args: &[String]) -> i32 {
     match name {
@@ -29,11 +29,35 @@ pub(crate) fn run<P: Procs>(sh: &mut Shell, sys: &mut P, name: &str, args: &[Str
         "sh" => script(sh, sys, args),
         "run" => run_program(sh, sys, args),
         "bg" => bg(sh, sys, args),
+        "set" => no_args(sys, "set", args, |sys| {
+            let text: String = sh.vars.iter().map(|(n, v)| format!("{n}={v}\n")).collect();
+            say(sys, &text);
+        }),
+        "unset" => unset(sh, sys, args),
         _ => {
             Shell::err(sys, name, "not a built-in");
             127
         }
     }
+}
+
+fn unset<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
+    if args.is_empty() {
+        Shell::err(sys, "unset", "usage: unset NAME...");
+        return 2;
+    }
+    for a in args {
+        match sh.vars.iter().position(|(n, _)| n == a) {
+            Some(i) => {
+                sh.vars.remove(i);
+            }
+            None => {
+                Shell::err(sys, "unset", &format!("{a}: variable is not set"));
+                return 1;
+            }
+        }
+    }
+    0
 }
 
 fn num(s: &str) -> Option<u64> {

@@ -59,6 +59,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y qemu-system-arm
       - name: Fault tests (W^X, stack overflow, heap exhaustion)
         run: sh scripts/fault-tests.sh
+      - name: Power tests (PSCI shut down and restart reach QEMU)
+        run: sh scripts/power-tests.sh
   # The release image must rebuild bit for bit from a clean export (same stage directory, fresh target directory).
   reproducible:
     runs-on: ubuntu-latest

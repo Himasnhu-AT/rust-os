@@ -31,6 +31,7 @@ extern crate alloc;
 
 mod builtins;
 mod cmds;
+pub mod complete;
 pub use cmds::id_of;
 pub mod glob;
 pub mod path;
@@ -47,7 +48,7 @@ use alloc::{
 use fsh::parse::{self, Conn, Item, Pipeline, Redir, SegKind, SimpleCmd, Word};
 use fsproto::wire::*;
 use psinfo::PsEntry;
-use utilspec::{In, Out, Stage};
+use utilspec::{ErrOut, In, Out, Stage};
 
 /// Negative errno, as in [fsproto::wire].
 pub type E = i32;
@@ -166,6 +167,8 @@ pub struct Shell {
     pub exit: Option<i32>,
     /// Deepest nesting of `sh FILE`.
     pub max_depth: u32,
+    /// Shell variables (`NAME=value`, `$NAME`): never exported to programs, which have no environment.
+    pub(crate) vars: Vec<(String, String)>,
     pub(crate) children: Vec<u64>,
     reaped: Vec<(u64, i64)>,
     /// Background jobs not yet announced as done: (pid of the last stage, command name).
@@ -195,11 +198,42 @@ impl Shell {
             last_bg: None,
             exit: None,
             max_depth: 4,
+            vars: Vec::new(),
             children: Vec::new(),
             reaped: Vec::new(),
             jobs: Vec::new(),
             depth: 0,
         }
+    }
+
+    /// The value of a variable.
+    pub fn var(&self, name: &str) -> Option<&str> {
+        self.vars
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Sets a variable. Names are `[A-Za-z_][A-Za-z0-9_]*` of at most [VAR_NAME_MAX] characters,
+    /// values at most [VAR_VALUE_MAX] bytes, and there are at most [VARS_MAX] variables; anything
+    /// else is an error, never truncated.
+    pub fn set_var(&mut self, name: &str, value: &str) -> Result<(), String> {
+        if !valid_var_name(name) {
+            return Err(format!("'{name}' is not a valid variable name"));
+        }
+        if value.len() > VAR_VALUE_MAX {
+            return Err(format!(
+                "the value of {name} is longer than {VAR_VALUE_MAX} bytes"
+            ));
+        }
+        if let Some(i) = self.vars.iter().position(|(n, _)| n == name) {
+            self.vars[i].1 = String::from(value);
+        } else if self.vars.len() >= VARS_MAX {
+            return Err(format!("too many variables (at most {VARS_MAX})"));
+        } else {
+            self.vars.push((String::from(name), String::from(value)));
+        }
+        Ok(())
     }
 
     /// Children started and not yet waited for.
@@ -279,21 +313,41 @@ impl Shell {
                 continue;
             }
             let plain = seg.kind == SegKind::Plain;
-            let mut it = seg.text.chars();
+            let mut it = seg.text.chars().peekable();
             while let Some(c) = it.next() {
                 match c {
-                    '$' => match it.next() {
+                    '$' => match it.peek().copied() {
                         Some('?') => {
+                            it.next();
                             out.extend(self.status.to_string().chars().map(|c| (c, false)))
                         }
-                        Some('!') => match self.last_bg {
-                            Some(p) => out.extend(p.to_string().chars().map(|c| (c, false))),
-                            None => return Err("$!: no background job has been started".into()),
-                        },
+                        Some('!') => {
+                            it.next();
+                            match self.last_bg {
+                                Some(p) => out.extend(p.to_string().chars().map(|c| (c, false))),
+                                None => {
+                                    return Err("$!: no background job has been started".into());
+                                }
+                            }
+                        }
+                        Some(n) if n.is_ascii_alphabetic() || n == '_' => {
+                            let mut name = String::new();
+                            while let Some(&n) = it.peek() {
+                                if !(n.is_ascii_alphanumeric() || n == '_') {
+                                    break;
+                                }
+                                name.push(n);
+                                it.next();
+                            }
+                            match self.var(&name) {
+                                Some(v) => out.extend(v.chars().map(|c| (c, false))),
+                                None => return Err(format!("${name}: variable is not set")),
+                            }
+                        }
                         other => {
                             let what: String = other.into_iter().collect();
                             return Err(format!(
-                                "unsupported expansion '${what}' (only $? and $! exist; quote a literal $ with single quotes)"
+                                "unsupported expansion '${what}' (only $?, $! and $NAME exist; quote a literal $ with single quotes)"
                             ));
                         }
                     },
@@ -333,14 +387,10 @@ impl Shell {
         }
         let mut redirs = Vec::new();
         for (r, w) in &c.redirs {
-            match r {
-                Redir::In | Redir::Out | Redir::Append => {}
-                _ => {
-                    return Err(
-                        "redirecting standard error is not supported (errors go to the console)"
-                            .into(),
-                    );
-                }
+            if *r == Redir::ErrToOut {
+                // `2>&1` names no file
+                redirs.push((*r, String::new()));
+                continue;
             }
             let e = self.expand(w.as_ref().ok_or("missing redirection target")?)?;
             if glob::has_wildcard(&e) {
@@ -364,7 +414,43 @@ impl Shell {
         Ok(StageCmd { args, redirs })
     }
 
+    /// `NAME=value` as a command of its own: sets a variable. The value is expanded like any word
+    /// but never matched against files (an unquoted `*` stays a `*`).
+    fn assign<P: Procs>(&mut self, sys: &mut P, p: &Pipeline, bg: bool) -> Option<i32> {
+        let mut found = None;
+        for c in &p.cmds {
+            if let Some((name, value)) = c.words.first().and_then(assignment) {
+                found = Some((c, name, value));
+            }
+        }
+        let (c, name, value) = found?;
+        if p.cmds.len() != 1 || c.words.len() != 1 || !c.redirs.is_empty() || bg {
+            Self::err(
+                sys,
+                "sh",
+                &format!(
+                    "{name}=: a variable assignment must be a command of its own (no arguments, redirects, pipes or &)"
+                ),
+            );
+            return Some(2);
+        }
+        let result = self.expand(&value).and_then(|e| {
+            let v: String = e.into_iter().map(|(c, _)| c).collect();
+            self.set_var(name, &v)
+        });
+        match result {
+            Ok(()) => Some(0),
+            Err(why) => {
+                Self::err(sys, "sh", &why);
+                Some(2)
+            }
+        }
+    }
+
     fn run_pipeline<P: Procs>(&mut self, sys: &mut P, p: &Pipeline, bg: bool) -> i32 {
+        if let Some(status) = self.assign(sys, p, bg) {
+            return status;
+        }
         // expand everything first: a bad word stops the whole pipeline before anything runs
         let mut stages = Vec::new();
         for c in &p.cmds {
@@ -430,22 +516,27 @@ impl Shell {
     ) -> Result<Redirects, String> {
         let (mut input, mut output) = (None, None);
         for (r, target) in redirs {
+            if *r == Redir::ErrToOut {
+                continue;
+            }
             let path =
                 path::resolve(&self.cwd, target).map_err(|e| format!("{target}: {}", errmsg(e)))?;
             let flags = match r {
+                Redir::ErrToOut => continue,
                 Redir::In => O_READ,
-                Redir::Append => O_WRITE | O_CREATE | O_APPEND,
-                _ => O_WRITE | O_CREATE | O_TRUNC,
+                Redir::Append | Redir::ErrAppend => O_WRITE | O_CREATE | O_APPEND,
+                Redir::Out | Redir::ErrOut => O_WRITE | O_CREATE | O_TRUNC,
             };
             let f = sys
                 .open(&path, flags)
                 .map_err(|e| format!("{target}: {}", errmsg(e)))?;
             sys.close(f)
                 .map_err(|e| format!("{target}: {}", errmsg(e)))?;
-            if *r == Redir::In {
-                input = Some(path);
-            } else {
-                output = Some((path, *r == Redir::Append));
+            match r {
+                Redir::In => input = Some(path),
+                Redir::Out | Redir::Append => output = Some((path, *r == Redir::Append)),
+                // standard error files are opened here only to create or truncate them
+                Redir::ErrOut | Redir::ErrAppend | Redir::ErrToOut => {}
             }
         }
         Ok((input, output))
@@ -463,6 +554,10 @@ impl Shell {
             let name = st.args[0].as_str();
             let mut paths = Vec::new();
             for (r, t) in &st.redirs {
+                if *r == Redir::ErrToOut {
+                    paths.push((*r, String::new()));
+                    continue;
+                }
                 match path::resolve(&self.cwd, t) {
                     Ok(p) => paths.push((*r, p)),
                     Err(e) => {
@@ -479,10 +574,20 @@ impl Shell {
             let output = paths
                 .iter()
                 .rev()
-                .find(|(r, _)| *r != Redir::In)
+                .find(|(r, _)| matches!(r, Redir::Out | Redir::Append))
                 .map(|(r, p)| (p.clone(), *r == Redir::Append));
+            let stderr = match plan_stderr(&paths, output.as_ref().map(|o| o.0.as_str())) {
+                Ok(e) => e,
+                Err(why) => {
+                    Self::err(sys, "sh", &why);
+                    return 2;
+                }
+            };
             let args = st.args[1..].to_vec();
-            let fs = utilspec::needs_fs(name, &args) || input.is_some() || output.is_some();
+            let fs = utilspec::needs_fs(name, &args)
+                || input.is_some()
+                || output.is_some()
+                || matches!(stderr, ErrOut::File { .. });
             let stage = Stage {
                 cwd: self.cwd.clone(),
                 fs,
@@ -496,6 +601,7 @@ impl Shell {
                     Some((path, append)) => Out::File { path, append },
                     None => Out::Cap,
                 },
+                stderr,
             };
             if let Err(why) = check_args(&stage, &args) {
                 Self::err(sys, name, &why);
@@ -625,6 +731,74 @@ impl Shell {
             self.reaped.push((p, code));
         }
     }
+}
+
+/// Longest variable name, longest value, and most variables.
+pub const VAR_NAME_MAX: usize = 32;
+pub const VAR_VALUE_MAX: usize = 256;
+pub const VARS_MAX: usize = 64;
+
+fn valid_var_name(s: &str) -> bool {
+    let mut it = s.chars();
+    matches!(it.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && it.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && s.len() <= VAR_NAME_MAX
+}
+
+/// `NAME=value` (the name unquoted): the name and the word holding the value.
+fn assignment(w: &Word) -> Option<(&str, Word)> {
+    let first = w.plain_text()?;
+    let (name, rest) = first.split_once('=')?;
+    if !valid_var_name(name) {
+        return None;
+    }
+    let mut value = w.clone();
+    if rest.is_empty() {
+        value.0.remove(0);
+    } else {
+        value.0[0].text = String::from(rest);
+    }
+    Some((name, value))
+}
+
+/// Where standard error goes, from the redirects in the order written (the last one about standard
+/// error wins). Two things that would silently misbehave are errors instead: `2>&1` written before
+/// the `>` it should follow (it would mean "the old standard output", which is not supported), and
+/// standard output and standard error written to the same file by two separate opens (their
+/// offsets would overwrite each other; `>file 2>&1` shares one).
+fn plan_stderr(paths: &[(Redir, String)], output: Option<&str>) -> Result<ErrOut, String> {
+    let mut err = ErrOut::Cap;
+    let mut to_out_at = None;
+    let mut last_out = None;
+    for (i, (r, p)) in paths.iter().enumerate() {
+        match r {
+            Redir::ErrOut | Redir::ErrAppend => {
+                err = ErrOut::File {
+                    path: p.clone(),
+                    append: *r == Redir::ErrAppend,
+                };
+            }
+            Redir::ErrToOut => {
+                err = ErrOut::ToOut;
+                to_out_at = Some(i);
+            }
+            Redir::Out | Redir::Append => last_out = Some(i),
+            Redir::In => {}
+        }
+    }
+    if let (ErrOut::ToOut, Some(at), Some(out)) = (&err, to_out_at, last_out)
+        && at < out
+    {
+        return Err("'2>&1' must come after the '>' redirect it should follow".into());
+    }
+    if let (ErrOut::File { path, .. }, Some(out)) = (&err, output)
+        && path == out
+    {
+        return Err(format!(
+            "standard output and standard error both go to {path} (write '> {path} 2>&1' to share it)"
+        ));
+    }
+    Ok(err)
 }
 
 /// Checks that the header and arguments of a stage fit one spawn call.

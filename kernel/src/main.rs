@@ -104,6 +104,18 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
         println!("fault-test: NOT PROTECTED");
     }
 
+    if let Some(what) = sys::power_test() {
+        // the firmware ends the boot here: QEMU stops (off) or, with -no-reboot, stops on the reset;
+        // scripts/power-tests.sh checks which one it saw. Coming back means PSCI did not work.
+        println!("power-test: asking the firmware to {what:?}");
+        let e = match what {
+            fdt::PowerTest::Off => power::power_off(),
+            fdt::PowerTest::Reset => power::restart(),
+        };
+        println!("power-test: FAILED, the call returned: {e}");
+        semihosting::exit(1)
+    }
+
     if sys::login() {
         // the interactive login owns the serial console until the machine is stopped
         proc::spawn_program_args("login-demo", &["--interactive"])

@@ -14,7 +14,7 @@
 extern crate alloc;
 
 use alloc::{string::String, vec::Vec};
-use lineedit::{Done, IoError, LineReader, Reject};
+use lineedit::{Completer, Done, IoError, LineReader, Matches, Reject};
 use linked_list_allocator::LockedHeap;
 use psinfo::{PsEntry, RECORD_SIZE};
 use userland::console::SysConsole;
@@ -244,6 +244,23 @@ fn parse_args(ptr: usize, len: usize) -> Option<Mode> {
     }
 }
 
+/// Tab completion: file names, relative to the shell's working directory.
+struct FileCompleter<'a, 'b> {
+    sys: &'b mut UserSys<'a>,
+    cwd: &'b str,
+}
+
+impl Completer for FileCompleter<'_, '_> {
+    fn complete(&mut self, word: &str, out: &mut Matches) -> Result<(), ()> {
+        // a directory that cannot be read, more names than fit, or a name too long for the list:
+        // the editor rings the bell and changes nothing
+        for name in ush::complete::candidates(self.sys, self.cwd, word).map_err(|_| ())? {
+            out.push(&name).map_err(|_| ())?;
+        }
+        Ok(())
+    }
+}
+
 fn interactive(fs: &Fs, home: &str) -> ! {
     let mut sys = UserSys::new(fs);
     let mut shell = Shell::new();
@@ -251,6 +268,9 @@ fn interactive(fs: &Fs, home: &str) -> ! {
     let quoted = alloc::format!("cd '{home}'");
     if shell.run_line(&mut sys, &quoted) != 0 {
         print("sh: cannot enter the home directory; staying in /\n");
+    }
+    if let Err(why) = shell.set_var("HOME", home) {
+        print(&alloc::format!("sh: HOME is not set: {why}\n"));
     }
     let prompt = match fs.whoami() {
         Ok((0, _)) => "# ",
@@ -261,10 +281,14 @@ fn interactive(fs: &Fs, home: &str) -> ! {
         }
     };
     let mut con = SysConsole;
-    let mut rd = LineReader::new(MAX_LINE);
+    let mut rd = LineReader::with_history(MAX_LINE);
     loop {
         print(prompt);
-        match rd.read_line(&mut con, true, FOREVER) {
+        let mut completer = FileCompleter {
+            sys: &mut sys,
+            cwd: &shell.cwd,
+        };
+        match rd.read_line_with(&mut con, true, FOREVER, prompt.as_bytes(), &mut completer) {
             Ok(Done::Line) => {
                 let line = String::from(rd.line());
                 shell.run_line(&mut sys, &line);

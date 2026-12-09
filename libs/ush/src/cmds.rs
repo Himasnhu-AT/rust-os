@@ -38,13 +38,17 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// and returns the status the utility exits with.
     pub(crate) fn finish(mut self, name: &str, mut status: i32) -> i32 {
         if let Some(e) = self.out_err {
-            self.io
-                .write_err(&format!("{name}: write error: {}\n", errmsg(e)));
+            self.io.write_err(
+                &mut *self.sys,
+                &format!("{name}: write error: {}\n", errmsg(e)),
+            );
             status = 1;
         }
         if let Err(e) = self.io.close(&mut *self.sys) {
-            self.io
-                .write_err(&format!("{name}: closing a file: {}\n", errmsg(e)));
+            self.io.write_err(
+                &mut *self.sys,
+                &format!("{name}: closing a file: {}\n", errmsg(e)),
+            );
             status = 1;
         }
         status
@@ -81,7 +85,7 @@ impl<'a, S: Sys> Cx<'a, S> {
 
     /// Prints "who: msg" on standard error.
     pub fn err(&mut self, who: &str, msg: &str) {
-        self.io.write_err(&format!("{who}: {msg}\n"));
+        self.io.write_err(self.sys, &format!("{who}: {msg}\n"));
     }
 
     /// Prints "who: path: reason".

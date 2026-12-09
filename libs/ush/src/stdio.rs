@@ -3,7 +3,7 @@ use crate::cmds::{self, Cx};
 use crate::{Res, Sys, errmsg};
 use alloc::{format, string::String};
 use fsproto::wire::{O_APPEND, O_CREATE, O_READ, O_TRUNC, O_WRITE};
-use utilspec::{In, Out, Stage};
+use utilspec::{ErrOut, In, Out, Stage};
 
 /// The streams a process was given as capabilities (or, in tests, as buffers).
 pub trait Streams {
@@ -26,11 +26,23 @@ enum Output<F> {
     File { f: F, off: u64 },
 }
 
-/// Standard input and output of one utility run: the streams, or files the utility opened itself.
+enum Errput<F> {
+    Stream,
+    File {
+        f: F,
+        off: u64,
+    },
+    /// Follows standard output (`2>&1`).
+    ToOut,
+}
+
+/// Standard input, output and error of one utility run: the streams, or files the utility opened
+/// itself.
 pub struct Stdio<'a, S: Sys> {
     streams: &'a mut dyn Streams,
     input: Input<S::File>,
     output: Output<S::File>,
+    errput: Errput<S::File>,
 }
 
 impl<'a, S: Sys> Stdio<'a, S> {
@@ -53,23 +65,37 @@ impl<'a, S: Sys> Stdio<'a, S> {
         };
         let output = match &stage.stdout {
             Out::Cap => Output::Stream,
-            Out::File { path, append } => {
-                let flags = O_WRITE | O_CREATE | if *append { O_APPEND } else { O_TRUNC };
-                match sys.open(path, flags) {
-                    Ok(f) => Output::File { f, off: 0 },
-                    Err(e) => {
-                        if let Input::File { f, .. } = input {
-                            let _ = sys.close(f);
-                        }
-                        return Err(format!("{who}: {path}: {}", errmsg(e)));
+            Out::File { path, append } => match open_out(sys, path, *append) {
+                Ok(f) => Output::File { f, off: 0 },
+                Err(e) => {
+                    if let Input::File { f, .. } = input {
+                        let _ = sys.close(f);
                     }
+                    return Err(format!("{who}: {path}: {}", errmsg(e)));
                 }
-            }
+            },
+        };
+        let errput = match &stage.stderr {
+            ErrOut::Cap => Errput::Stream,
+            ErrOut::ToOut => Errput::ToOut,
+            ErrOut::File { path, append } => match open_out(sys, path, *append) {
+                Ok(f) => Errput::File { f, off: 0 },
+                Err(e) => {
+                    if let Input::File { f, .. } = input {
+                        let _ = sys.close(f);
+                    }
+                    if let Output::File { f, .. } = output {
+                        let _ = sys.close(f);
+                    }
+                    return Err(format!("{who}: {path}: {}", errmsg(e)));
+                }
+            },
         };
         Ok(Stdio {
             streams,
             input,
             output,
+            errput,
         })
     }
 
@@ -99,8 +125,19 @@ impl<'a, S: Sys> Stdio<'a, S> {
         }
     }
 
-    pub(crate) fn write_err(&mut self, text: &str) {
-        self.streams.write_err(text.as_bytes());
+    /// Writes to standard error. A failure cannot be reported anywhere else, so it is dropped.
+    pub(crate) fn write_err(&mut self, sys: &mut S, text: &str) {
+        match &mut self.errput {
+            Errput::Stream => self.streams.write_err(text.as_bytes()),
+            Errput::File { f, off } => {
+                if let Ok(n) = sys.write(f, *off, text.as_bytes()) {
+                    *off += n as u64;
+                }
+            }
+            Errput::ToOut => {
+                let _ = self.write_out(sys, text.as_bytes());
+            }
+        }
     }
 
     /// Closes the files; the first error wins.
@@ -117,8 +154,20 @@ impl<'a, S: Sys> Stdio<'a, S> {
                 res = r;
             }
         }
+        let errput = core::mem::replace(&mut self.errput, Errput::Stream);
+        if let Errput::File { f, .. } = errput {
+            let r = sys.close(f);
+            if res.is_ok() {
+                res = r;
+            }
+        }
         res
     }
+}
+
+fn open_out<S: Sys>(sys: &mut S, path: &str, append: bool) -> Res<S::File> {
+    let flags = O_WRITE | O_CREATE | if append { O_APPEND } else { O_TRUNC };
+    sys.open(path, flags)
 }
 
 /// Runs the utility with id `ID` (see [`cmds::id_of`]) with its standard streams and returns its
