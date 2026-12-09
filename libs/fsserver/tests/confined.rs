@@ -1,0 +1,560 @@
+//! Confined sessions through the wire encoding like the real server: BindConfined, the path rows of
+//! docs/SANDBOXING.md 9.1, owner/mode rules, delegation, rebinding, and the control-channel
+//! policies (S8).
+use fsproto::wire::*;
+use fsserver::*;
+use perm::Cred;
+
+fn via_wire(r: Request) -> Request<'static> {
+    let mut m = [0u8; MAX_MSG];
+    let n = r.encode(&mut m).unwrap();
+    let boxed: &'static [u8] = Box::leak(m[..n].to_vec().into_boxed_slice());
+    Request::decode(boxed).unwrap()
+}
+
+fn ids(groups: &[u32]) -> ([u32; MAX_GROUPS], u8) {
+    let mut g = [0u32; MAX_GROUPS];
+    g[..groups.len()].copy_from_slice(groups);
+    (g, groups.len() as u8)
+}
+
+fn bind(badge: u64, uid: u32, gid: u32) -> Request<'static> {
+    let (groups, ngroups) = ids(&[]);
+    Request::Bind {
+        badge,
+        uid,
+        gid,
+        groups,
+        ngroups,
+    }
+}
+
+fn bind_confined(badge: u64, uid: u32, gid: u32, root: &'static str) -> Request<'static> {
+    let (groups, ngroups) = ids(&[]);
+    Request::BindConfined {
+        badge,
+        uid,
+        gid,
+        groups,
+        ngroups,
+        root,
+    }
+}
+
+const APP: u64 = 100;
+const APP2: u64 = 101;
+const ROOT: u64 = 1;
+const UID: u32 = 10_001;
+
+struct T {
+    s: Server,
+    buf: Vec<u8>,
+}
+
+impl T {
+    fn ctl(&mut self, r: Request) -> i32 {
+        self.s.control(via_wire(r)).status
+    }
+    fn ctl_with(&mut self, p: &BindPolicy, r: Request) -> i32 {
+        self.s.control_with(p, via_wire(r)).status
+    }
+    fn call(&mut self, badge: u64, r: Request) -> Reply {
+        let slot = self.s.session_for(badge).unwrap();
+        self.s.handle(slot, via_wire(r), &mut self.buf)
+    }
+    fn open(&mut self, badge: u64, path: &'static str, flags: u32) -> i32 {
+        self.call(badge, Request::Open { flags, path }).status
+    }
+    fn st(&mut self, badge: u64, path: &'static str) -> i32 {
+        self.call(badge, Request::Stat { path }).status
+    }
+}
+
+/// /etc/shadow (root 0600), /etc/canary, /outside (world-writable), /apps/a1 and /apps/a2 owned
+/// by their app uids; badge ROOT is root, APP is confined to /apps/a1, APP2 to /apps/a2.
+fn world() -> T {
+    let mut t = T {
+        s: Server::new(1 << 20),
+        buf: vec![0; BUF_SIZE],
+    };
+    {
+        let v = t.s.vfs_mut();
+        v.mkdir_p("/", "/etc", 0o755).unwrap();
+        v.write_file("/", "/etc/shadow", b"secret", false).unwrap();
+        v.chmod("/", "/etc/shadow", 0o600).unwrap();
+        v.write_file("/", "/etc/canary", b"canary", false).unwrap();
+        v.mkdir_p("/", "/outside", 0o777).unwrap();
+        v.write_file("/", "/outside/f", b"o", false).unwrap();
+        v.chmod("/", "/outside/f", 0o666).unwrap();
+        for (p, uid) in [("/apps/a1", UID), ("/apps/a2", UID + 1)] {
+            let d = v.mkdir_p("/", p, 0o700).unwrap();
+            v.set_owner(d, uid, uid).unwrap();
+        }
+        for (target, name) in [
+            ("/etc/shadow", "abs_link"),
+            ("../..", "up_link"),
+            ("loop2", "loop1"),
+            ("loop1", "loop2"),
+        ] {
+            v.symlink(target, "/", &format!("/apps/a1/{name}")).unwrap();
+        }
+        v.link("/", "/etc/shadow", "/apps/a1/hl").unwrap();
+        let a = v.mkdir("/", "/apps/a1/a", 0o755).unwrap();
+        v.set_owner(a, UID, UID).unwrap();
+    }
+    assert_eq!(t.ctl(bind(ROOT, 0, 0)), OK);
+    assert_eq!(t.ctl(bind_confined(APP, UID, UID, "/apps/a1")), OK);
+    assert_eq!(t.ctl(bind_confined(APP2, UID + 1, UID + 1, "/apps/a2")), OK);
+    t
+}
+
+#[test]
+fn the_path_rows_of_the_traversal_table() {
+    let mut t = world();
+    let long = "a/".repeat(60); // 120 bytes: the longest the wire carries
+    assert_eq!(long.len(), MAX_PATH);
+    for (path, want) in [
+        ("../../etc/shadow", EACCES),
+        ("../etc/shadow", EACCES),
+        ("/etc/shadow", EINVAL),
+        ("/apps/a1", EINVAL),
+        ("/", EINVAL),
+        ("a/../../x", EACCES),
+        ("..", EACCES),
+        ("../", EACCES),
+        ("abs_link", EACCES),
+        ("up_link", EACCES),
+        ("up_link/etc/shadow", EACCES),
+        ("loop1", ELOOP),
+        ("", ENOENT),
+        ("nothing", ENOENT),
+        (".", OK),
+        ("./.", OK),
+    ] {
+        assert_eq!(t.st(APP, path), want, "stat {path:?}");
+        if want != OK {
+            for flags in [O_READ, O_READ | O_WRITE] {
+                let r = t.open(APP, path, flags);
+                assert!(r != OK, "open {path:?}");
+            }
+            if want != ENOENT {
+                // creating through a refused path is refused too (a missing name is just created)
+                assert!(
+                    t.open(APP, path, O_WRITE | O_CREATE) != OK,
+                    "create {path:?}"
+                );
+            }
+        }
+    }
+    // reading the files that the links point at is refused, not just statting
+    for p in ["abs_link", "../../etc/shadow", "/etc/shadow", "hl"] {
+        let r = t.open(APP, p, O_READ);
+        assert!(r == EACCES || r == EINVAL, "{p}: {r}");
+    }
+    // the 121-byte path and an embedded NUL never reach the server: the codec refuses them
+    let mut m = [0u8; MAX_MSG];
+    let over = format!("{long}x");
+    assert_eq!(
+        Request::Stat { path: &over }.encode(&mut m).err(),
+        Some(WireError::TooLong)
+    );
+    assert_eq!(
+        Request::Stat { path: "a\0b" }.encode(&mut m).err(),
+        Some(WireError::BadString)
+    );
+    // a path of exactly MAX_PATH is just a missing file
+    let longp: &'static str = Box::leak(long.into_boxed_str());
+    assert_eq!(t.st(APP, longp), ENOENT);
+    // the canary is untouched and still unreadable for the app
+    assert_eq!(t.s.vfs().read_file("/", "/etc/canary").unwrap(), b"canary");
+}
+
+#[test]
+fn hard_link_and_chmod_chown_rows() {
+    let mut t = world();
+    // a confined session can create, but a name for /etc/shadow inside the root is not its own
+    assert_eq!(t.open(APP, "mine", O_WRITE | O_CREATE), 0);
+    for mode in [0o4755, 0o2777, 0o1777, 0o7777] {
+        let r = t.call(APP, Request::Chmod { path: "mine", mode }).status;
+        assert!(r == EINVAL || r == EPERM, "{mode:o}: {r}");
+    }
+    assert_eq!(
+        t.call(
+            APP,
+            Request::Chmod {
+                path: "mine",
+                mode: 0o600
+            }
+        )
+        .status,
+        OK
+    );
+    for (uid, gid) in [
+        (0, NO_ID),
+        (10_002, NO_ID),
+        (NO_ID, 0),
+        (0, 0),
+        (UID + 1, UID + 1),
+    ] {
+        assert_eq!(
+            t.call(
+                APP,
+                Request::Chown {
+                    path: "mine",
+                    uid,
+                    gid
+                }
+            )
+            .status,
+            EPERM,
+            "{uid} {gid}"
+        );
+    }
+    assert_eq!(
+        t.call(
+            APP,
+            Request::Chown {
+                path: "mine",
+                uid: UID,
+                gid: UID
+            }
+        )
+        .status,
+        OK
+    );
+    assert_eq!(
+        t.call(
+            APP,
+            Request::Chmod {
+                path: "hl",
+                mode: 0o666
+            }
+        )
+        .status,
+        EPERM
+    );
+    assert_eq!(
+        t.s.vfs().stat("/", "/etc/shadow", true).unwrap().mode,
+        0o600
+    );
+    let o = t.call(APP, Request::Owner { path: "mine" });
+    assert_eq!((o.status, o.a, o.b), (OK, UID as u64, UID as u64));
+    // what the session creates belongs to it, inside its root
+    let st = t.s.vfs().stat("/", "/apps/a1/mine", true).unwrap();
+    assert_eq!((st.uid, st.gid), (UID, UID));
+}
+
+#[test]
+fn a_confined_session_works_normally_inside_and_sees_nothing_else() {
+    let mut t = world();
+    assert_eq!(t.call(APP, Request::Mkdir { path: "d" }).status, OK);
+    let h = t.call(
+        APP,
+        Request::Open {
+            flags: O_WRITE | O_CREATE,
+            path: "d/f",
+        },
+    );
+    assert_eq!(h.status, OK);
+    t.buf[..3].copy_from_slice(b"abc");
+    let w = t.call(
+        APP,
+        Request::Write {
+            handle: h.a as u32,
+            offset: 0,
+            len: 3,
+        },
+    );
+    assert_eq!((w.status, w.a), (OK, 3));
+    assert_eq!(
+        t.call(APP, Request::Close { handle: h.a as u32 }).status,
+        OK
+    );
+    assert_eq!(
+        t.call(
+            APP,
+            Request::Rename {
+                from: "d/f",
+                to: "d/g"
+            }
+        )
+        .status,
+        OK
+    );
+    assert_eq!(
+        t.call(
+            APP,
+            Request::Rename {
+                from: "d/g",
+                to: "../g"
+            }
+        )
+        .status,
+        EACCES
+    );
+    assert_eq!(
+        t.call(
+            APP,
+            Request::Rename {
+                from: "d/g",
+                to: "/outside/g"
+            }
+        )
+        .status,
+        EINVAL
+    );
+    assert_eq!(
+        t.call(
+            APP,
+            Request::Unlink {
+                path: "../../outside/f"
+            }
+        )
+        .status,
+        EACCES
+    );
+    assert_eq!(
+        t.call(APP, Request::Unlink { path: "/outside/f" }).status,
+        EINVAL
+    );
+    assert_eq!(t.call(APP, Request::Mkdir { path: "../x" }).status, EACCES);
+    // a final ".." or "." names no entry that could be removed: EINVAL, nothing happens
+    assert_eq!(t.call(APP, Request::Rmdir { path: ".." }).status, EINVAL);
+    assert_eq!(t.call(APP, Request::Rmdir { path: "../x" }).status, EACCES);
+    assert_eq!(t.call(APP, Request::Rmdir { path: "." }).status, EINVAL);
+    assert_eq!(t.call(APP, Request::Unlink { path: "." }).status, EINVAL);
+    assert_eq!(
+        t.call(
+            APP,
+            Request::ReadDir {
+                path: "../..",
+                index: 0
+            }
+        )
+        .status,
+        EACCES
+    );
+    assert_eq!(
+        t.call(
+            APP,
+            Request::ReadDir {
+                path: "/",
+                index: 0
+            }
+        )
+        .status,
+        EINVAL
+    );
+    let r = t.call(
+        APP,
+        Request::ReadDir {
+            path: "d",
+            index: 0,
+        },
+    );
+    assert_eq!((r.status, r.name()), (OK, "g"));
+    assert_eq!(t.call(APP, Request::Unlink { path: "d/g" }).status, OK);
+    assert_eq!(t.call(APP, Request::Rmdir { path: "d" }).status, OK);
+    // another app's root is as far away as /etc
+    assert_eq!(t.st(APP, "../a2"), EACCES);
+    assert_eq!(t.st(APP2, "../a1/mine"), EACCES);
+    assert_eq!(t.call(APP, Request::Whoami).a, UID as u64);
+    // an ordinary session of root is not confined and still uses absolute paths
+    assert_eq!(t.st(ROOT, "/etc/shadow"), OK);
+    assert_eq!(t.st(ROOT, "etc/shadow"), EINVAL);
+    // nothing outside moved
+    assert_eq!(t.s.vfs().read_file("/", "/outside/f").unwrap(), b"o");
+    assert!(t.s.vfs().resolve("/", "/g", true).is_err());
+    assert!(t.s.vfs().resolve("/", "/apps/g", true).is_err());
+    // and the Vfs is left unconfined after every request
+    assert!(t.s.vfs().confinement_root().is_none());
+    assert!(t.s.vfs().cred.is_none());
+}
+
+#[test]
+fn bind_confined_validates_the_root_and_never_widens() {
+    let mut t = world();
+    let free = 200;
+    assert_eq!(t.ctl(bind_confined(free, UID, UID, "relative")), EINVAL);
+    assert_eq!(t.ctl(bind_confined(free, UID, UID, "")), EINVAL);
+    assert_eq!(t.ctl(bind_confined(free, UID, UID, "/")), EINVAL);
+    assert_eq!(t.ctl(bind_confined(free, UID, UID, "/apps/..")), EINVAL);
+    assert_eq!(t.ctl(bind_confined(free, UID, UID, "/nope")), ENOENT);
+    assert_eq!(t.ctl(bind_confined(free, UID, UID, "/etc/canary")), ENOTDIR);
+    assert_eq!(
+        t.ctl(bind_confined(free, 0, 0, "/apps/a1")),
+        EINVAL,
+        "root is never confined"
+    );
+    assert_eq!(t.ctl(bind_confined(0, UID, UID, "/apps/a1")), EINVAL);
+    assert_eq!(t.ctl(bind_confined(free, NO_ID, UID, "/apps/a1")), EINVAL);
+    assert!(t.s.root_of(free).is_none() && t.s.bound(free).is_none());
+    // the same binding again is a no-op; a different root, or none, or a different user is EEXIST
+    assert_eq!(t.ctl(bind_confined(APP, UID, UID, "/apps/a1")), OK);
+    assert_eq!(t.ctl(bind_confined(APP, UID, UID, "/apps/a2")), EEXIST);
+    assert_eq!(t.ctl(bind(APP, UID, UID)), EEXIST);
+    assert_eq!(t.ctl(bind_confined(ROOT, UID, UID, "/apps/a1")), EEXIST);
+    assert_eq!(t.ctl(bind(APP2, UID + 1, UID + 1)), EEXIST);
+    // a confined badge cannot be given an unconfined session by any route
+    let slot = t.s.session_for(APP).unwrap();
+    assert!(t.s.root_of(APP).is_some());
+    assert_eq!(t.s.open_session(APP, *t.s.cred(slot).unwrap()), Ok(slot));
+    t.s.close_session(APP);
+    let slot =
+        t.s.open_session(APP, Cred::new(UID, UID, &[]).unwrap())
+            .unwrap();
+    assert_eq!(
+        t.s.handle(
+            slot,
+            via_wire(Request::Stat {
+                path: "/etc/shadow"
+            }),
+            &mut t.buf
+        )
+        .status,
+        EINVAL
+    );
+    // session requests cannot bind
+    assert_eq!(
+        t.call(APP, bind_confined(free, UID, UID, "/apps/a1"))
+            .status,
+        EPERM
+    );
+    assert_eq!(t.call(APP, bind(free, UID, UID)).status, EPERM);
+}
+
+#[test]
+fn the_root_is_held_while_bound_and_released_on_unbind() {
+    let mut t = world();
+    let v = t.s.vfs_mut();
+    // the root directory of a bound badge cannot be removed or replaced, even by root and even
+    // emptied: its inode number could otherwise name another directory
+    assert!(v.rmdir("/", "/apps/a2").is_err());
+    assert!(v.rename("/", "/apps/a2", "/apps/z").is_err());
+    v.mkdir("/", "/apps/new", 0o755).unwrap();
+    assert!(v.rename("/", "/apps/new", "/apps/a2").is_err());
+    assert_eq!(t.ctl(Request::Unbind { badge: APP2 }), OK);
+    let v = t.s.vfs_mut();
+    v.rename("/", "/apps/a2", "/apps/z").unwrap();
+    v.rename("/", "/apps/z", "/apps/a2").unwrap();
+    // binding the same root twice holds it twice; both must go
+    assert_eq!(t.ctl(bind_confined(APP2, UID + 1, UID + 1, "/apps/a2")), OK);
+    assert_eq!(t.ctl(bind_confined(300, UID + 1, UID + 1, "/apps/a2")), OK);
+    assert_eq!(t.ctl(Request::Unbind { badge: APP2 }), OK);
+    assert!(t.s.vfs_mut().rename("/", "/apps/a2", "/apps/z").is_err());
+    assert_eq!(t.ctl(Request::Unbind { badge: 300 }), OK);
+    t.s.vfs_mut().rename("/", "/apps/a2", "/apps/z").unwrap();
+    assert_eq!(t.ctl(Request::Unbind { badge: 300 }), ENOENT);
+}
+
+#[test]
+fn a_delegate_of_a_confined_session_is_confined_to_the_same_root() {
+    let mut t = world();
+    let child = t.s.delegate(APP).unwrap();
+    assert_eq!(t.s.root_of(child), t.s.root_of(APP));
+    assert!(t.s.root_of(child).is_some());
+    assert_eq!(t.s.bound(child).copied(), t.s.bound(APP).copied());
+    assert_eq!(t.st(child, "../../etc/shadow"), EACCES);
+    assert_eq!(t.st(child, "/etc/shadow"), EINVAL);
+    assert_eq!(
+        t.call(child, Request::Mkdir { path: "fromchild" }).status,
+        OK
+    );
+    assert_eq!(t.st(APP, "fromchild"), OK);
+    // no chains; and unbinding the parent ends the child and releases both holds
+    assert_eq!(t.s.delegate(child).err(), Some(EPERM));
+    assert_eq!(t.ctl(Request::Unbind { badge: APP }), OK);
+    assert!(t.s.bound(child).is_none());
+    t.s.vfs_mut().rename("/", "/apps/a1", "/apps/z").unwrap();
+}
+
+#[test]
+fn unconfined_delegates_stay_unconfined() {
+    let mut t = world();
+    let child = t.s.delegate(ROOT).unwrap();
+    assert!(t.s.root_of(child).is_none());
+    assert_eq!(t.st(child, "/etc/shadow"), OK);
+}
+
+#[test]
+fn control_policies() {
+    let mut t = world();
+    // appd: only uids >= 10000, only confined
+    let app = BindPolicy::APP;
+    assert_eq!(
+        t.ctl_with(&app, bind_confined(400, 20_000, 20_000, "/apps/a1")),
+        OK
+    );
+    assert_eq!(
+        t.ctl_with(&app, bind(401, 20_000, 20_000)),
+        EPERM,
+        "unconfined"
+    );
+    assert_eq!(
+        t.ctl_with(&app, bind_confined(402, 0, 0, "/apps/a1")),
+        EPERM,
+        "uid 0"
+    );
+    assert_eq!(
+        t.ctl_with(&app, bind_confined(402, 9_999, 20_000, "/apps/a1")),
+        EPERM
+    );
+    assert_eq!(
+        t.ctl_with(&app, bind_confined(402, 20_000, 0, "/apps/a1")),
+        EPERM,
+        "gid 0"
+    );
+    let (groups, ngroups) = ids(&[10_001, 0]);
+    let with_root_group = Request::BindConfined {
+        badge: 402,
+        uid: 20_000,
+        gid: 20_000,
+        groups,
+        ngroups,
+        root: "/apps/a1",
+    };
+    assert_eq!(
+        t.ctl_with(&app, with_root_group),
+        EPERM,
+        "supplementary group 0"
+    );
+    assert!(t.s.bound(401).is_none() && t.s.bound(402).is_none());
+    // an app channel cannot undo system bindings, but its own bindings can go
+    assert_eq!(t.ctl_with(&app, Request::Unbind { badge: ROOT }), EPERM);
+    assert!(t.s.bound(ROOT).is_some());
+    assert_eq!(t.ctl_with(&app, Request::Unbind { badge: 999 }), ENOENT);
+    assert_eq!(t.ctl_with(&app, Request::Unbind { badge: 400 }), OK);
+    // authd: below 10000, confined or not, never an app id
+    let sys = BindPolicy::SYSTEM;
+    assert_eq!(t.ctl_with(&sys, bind(410, 1000, 100)), OK);
+    assert_eq!(t.ctl_with(&sys, bind(411, 0, 0)), OK);
+    assert_eq!(t.ctl_with(&sys, bind(412, 10_000, 10_000)), EPERM);
+    assert_eq!(
+        t.ctl_with(&sys, bind_confined(412, 20_000, 20_000, "/apps/a1")),
+        EPERM
+    );
+    assert_eq!(
+        t.ctl_with(&sys, Request::Unbind { badge: APP }),
+        EPERM,
+        "an app badge"
+    );
+    assert_eq!(t.ctl_with(&sys, Request::Unbind { badge: 410 }), OK);
+    // the unrestricted channel keeps today's behaviour: any uid, confined or not
+    assert_eq!(t.ctl(bind(420, 0, 0)), OK);
+    assert_eq!(t.ctl(bind(421, 10_000, 10_000)), OK);
+    assert_eq!(t.ctl(bind_confined(422, 10_005, 10_005, "/apps/a1")), OK);
+    assert_eq!(
+        t.ctl_with(&BindPolicy::UNRESTRICTED, Request::Unbind { badge: 420 }),
+        OK
+    );
+    // only Bind, BindConfined and Unbind are control requests, whatever the policy
+    for r in [
+        Request::Whoami,
+        Request::Delegate,
+        Request::Stat { path: "/" },
+    ] {
+        assert_eq!(t.ctl_with(&app, r), EPERM);
+    }
+    // a session whose policy refused it has nothing
+    assert_eq!(t.s.session_for(402).err(), Some(EACCES));
+}

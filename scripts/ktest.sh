@@ -338,6 +338,20 @@ echo "$out" | grep -q "may not start sandbox-probe: job process limit"
 echo "$out" | grep -q "may not start sandbox-probe: spawn depth limit"
 echo "$out" | grep -q "sandbox-probe: unprivileged process confined"
 echo "$out" | grep -q "sandbox-probe: spawn policy OK"
+# a uid is set only through the checked kernel path, by a system process; an unprivileged process cannot choose one
+echo "$out" | grep -q "sandbox: pid [0-9]* (class Session, uid 1000, depth 1) may not start sandbox-probe: only a system process may choose the uid of a child"
+echo "$out" | grep -q "sandbox: pid [0-9]* (class System, uid 0, depth 0) may not start sandbox-probe: not a valid uid"
+echo "$out" | grep -q "sandbox: pid [0-9]* started sandbox-probe as pid [0-9]* with uid 1000"
+# the login session's shell is started as the user by the same path
+echo "$out" | grep -q "sandbox: pid [0-9]* started sh as pid [0-9]* with uid 1000"
+echo "$out" | grep -q "login: starting a session for alice (uid 1000)"
+# sandboxed application: confined file session, no system program, no network, nothing outside its root changed
+echo "$out" | grep -q "escape: all [0-9]* attempts to get out were refused as specified"
+echo "$out" | grep -q "login-demo: sandboxed application stayed in its root"
+! echo "$out" | grep -q "escape: FAILED" || { echo "boot test FAILED: the sandboxed application reported a failed check"; exit 1; }
+# per-job memory quota: the user's memory bomb ends at the limit, in an error
+echo "$out" | grep -q "may not create shared memory: job memory quota (JobLimit)"
+echo "$out" | grep -q "sandbox-probe: user process confined (no uid change, memory quota enforced)"
 echo "$out" | grep -q "selftest: sandbox OK"
 if [ "${KTEST_NO_DISK:-0}" = 1 ]; then
   echo "$out" | grep -q "selftest: virtio-blk SKIPPED: no virtio-blk device attached"

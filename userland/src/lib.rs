@@ -38,6 +38,7 @@ pub const SYS_BLK_OPEN: u64 = 60;
 pub const SYS_BLK_READ: u64 = 61;
 pub const SYS_BLK_WRITE: u64 = 62;
 pub const SYS_BLK_FLUSH: u64 = 63;
+pub const SYS_SPAWN_USER: u64 = 28;
 pub const SYS_SOCKET: u64 = 40;
 pub const SYS_CONNECT: u64 = 41;
 pub const SYS_BIND: u64 = 42;
@@ -564,6 +565,56 @@ pub fn spawn_raw(name: &str, cap: u64, mask: u64, ptr: u64, len: u64) -> i64 {
              in("x2") cap, in("x3") mask, in("x4") ptr, in("x5") len, options(nostack));
     }
     r as i64
+}
+
+/// Starts a program as the user `uid` (the kernel allows this only to a system process, and never for
+/// a system program): the child is an unprivileged session process, everything it starts inherits
+/// the uid. Like [spawn_args] otherwise; the rights mask is limited to its low 8 bits.
+pub fn spawn_user(name: &str, args: &[&str], cap: u64, mask: u64, uid: u32) -> i64 {
+    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    let Ok(n) = spawnargs::encode(args, &mut blob) else {
+        return -22; // EINVAL
+    };
+    spawn_user_raw(
+        name,
+        cap,
+        mask | (uid as u64) << 32,
+        blob.as_ptr() as u64,
+        n as u64,
+    )
+}
+
+/// [spawn_user] for a child that must have no network access (a sandboxed application).
+pub fn spawn_user_nonet(name: &str, args: &[&str], cap: u64, mask: u64, uid: u32) -> i64 {
+    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    let Ok(n) = spawnargs::encode(args, &mut blob) else {
+        return -22; // EINVAL
+    };
+    spawn_user_raw(
+        name,
+        cap,
+        mask | 1 << 8 | (uid as u64) << 32,
+        blob.as_ptr() as u64,
+        n as u64,
+    )
+}
+
+/// [spawn_user] with the mask word exactly as given (for tests of hostile values).
+pub fn spawn_user_raw(name: &str, cap: u64, mask_and_uid: u64, ptr: u64, len: u64) -> i64 {
+    let r: u64;
+    // SAFETY: svc into the kernel with six arguments; the kernel validates the name and argument
+    // buffers and never reads them when the length is zero.
+    unsafe {
+        asm!("svc #0", in("x8") SYS_SPAWN_USER, inlateout("x0") name.as_ptr() as u64 => r, in("x1") name.len() as u64,
+             in("x2") cap, in("x3") mask_and_uid, in("x4") ptr, in("x5") len, options(nostack));
+    }
+    r as i64
+}
+
+/// Pages the caller's job holds and the job's limit (SYS_SANDBOX_INFO, selector 1).
+pub fn job_pages() -> (u64, u64) {
+    let (used, limit) = syscall2(SYS_SANDBOX_INFO, 1, 0, 0);
+    (used as u64, limit as u64)
 }
 
 /// The arguments a process was started with: pass the first two arguments of the entry point.

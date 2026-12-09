@@ -22,7 +22,7 @@ extern crate alloc;
 use core::ptr::{read_volatile, write_volatile};
 use ffs::{BLOCK_SIZE, BlockDevice, IoError};
 use fsproto::wire::*;
-use fsserver::{Buf, MAX_SESSIONS, Server};
+use fsserver::{BindPolicy, Buf, MAX_SESSIONS, Server};
 use linked_list_allocator::LockedHeap;
 use persist::{OpenError, Origin, Store};
 use userland::*;
@@ -34,6 +34,12 @@ const FS_CAPACITY: usize = 1024 * 1024;
 const SLOT_STRIDE: u64 = 0x1_0000;
 /// How long to wait for a client to take a reply before treating it as dead.
 const REPLY_TIMEOUT_MS: u64 = 200;
+
+/// What the control channel (badge 0) may bind. Today vfsd has exactly one control channel, held by
+/// whoever created the endpoint and passed on to authd and the installer, so it is unrestricted.
+/// Narrower channels (appd: [BindPolicy::APP]; authd: [BindPolicy::SYSTEM]) need the kernel to hand
+/// out more than one control badge; until then this constant is the single place that decides.
+const CONTROL_POLICY: BindPolicy = BindPolicy::UNRESTRICTED;
 
 #[global_allocator]
 static ALLOC: LockedHeap = LockedHeap::empty();
@@ -440,7 +446,7 @@ fn control(
             ending.extend(server.slot(child));
         }
     }
-    let reply = server.control(req);
+    let reply = server.control_with(&CONTROL_POLICY, req);
     if reply.status == OK {
         for slot in ending {
             release_link(&mut links[slot]);

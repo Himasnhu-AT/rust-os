@@ -91,6 +91,19 @@ fn reply(ep: u64, status: Status, value: u64, home: &str, xfer: u64) -> bool {
     let Ok(r) = Reply::new(status, value, home) else {
         return false;
     };
+    send_reply(ep, &r, xfer)
+}
+
+/// The answer to an accepted login: it names the account's uid, which the login program passes to
+/// the kernel when it starts the shell.
+fn reply_granted(ep: u64, session: u64, uid: u32, home: &str, xfer: u64) -> bool {
+    let Ok(r) = Reply::granted(session, uid, home) else {
+        return false;
+    };
+    send_reply(ep, &r, xfer)
+}
+
+fn send_reply(ep: u64, r: &Reply, xfer: u64) -> bool {
     let mut m = [0u8; MAX_MSG];
     let Ok(n) = r.encode(&mut m) else {
         return false;
@@ -168,7 +181,7 @@ impl Service {
             reply(ep, Status::Failed, 0, "", NO_CAP);
             return;
         }
-        let sent = reply(ep, Status::Ok, badge, &home, cap as u64);
+        let sent = reply_granted(ep, badge, cred.uid(), &home, cap as u64);
         cap_close(cap as u64);
         if sent {
             self.live.push(badge);

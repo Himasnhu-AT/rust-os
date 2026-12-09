@@ -143,6 +143,20 @@ pub enum Request<'a> {
         groups: [u32; MAX_GROUPS],
         ngroups: u8,
     },
+    /// Control channel only: like [Request::Bind], but the session is confined to the directory
+    /// `root` (an absolute path, resolved once by the service when this request arrives). Every
+    /// path the session sends is then relative to that directory: an absolute path is EINVAL, a
+    /// ".." or a symbolic link that would leave it is EACCES, a hard link to a file outside it is
+    /// EPERM. A confined session cannot chmod beyond 0o777 or chown to another id. Delegates of
+    /// the badge are confined to the same root.
+    BindConfined {
+        badge: u64,
+        uid: u32,
+        gid: u32,
+        groups: [u32; MAX_GROUPS],
+        ngroups: u8,
+        root: &'a str,
+    },
     /// Control channel only: forget the binding of a badge and end its session.
     Unbind {
         badge: u64,
@@ -185,6 +199,7 @@ impl Request<'_> {
             | Request::Whoami
             | Request::Owner { .. }
             | Request::Bind { .. }
+            | Request::BindConfined { .. }
             | Request::Unbind { .. }
             | Request::Delegate
             | Request::Revoke { .. } => false,
@@ -214,6 +229,7 @@ const OP_BIND: u8 = 19;
 const OP_UNBIND: u8 = 20;
 const OP_DELEGATE: u8 = 21;
 const OP_REVOKE: u8 = 22;
+const OP_BIND_CONFINED: u8 = 23;
 
 struct Out<'b> {
     buf: &'b mut [u8],
@@ -288,6 +304,43 @@ impl<'a> In<'a> {
             Err(WireError::Trailing)
         }
     }
+}
+
+/// The identity fields shared by Bind and BindConfined.
+fn put_identity(
+    o: &mut Out<'_>,
+    badge: u64,
+    uid: u32,
+    gid: u32,
+    groups: &[u32; MAX_GROUPS],
+    ngroups: u8,
+) -> Result<(), WireError> {
+    if ngroups as usize > MAX_GROUPS {
+        return Err(WireError::TooLong);
+    }
+    o.put(&badge.to_le_bytes())?;
+    o.put(&uid.to_le_bytes())?;
+    o.put(&gid.to_le_bytes())?;
+    o.put(&[ngroups])?;
+    for g in &groups[..ngroups as usize] {
+        o.put(&g.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+type Identity = (u64, u32, u32, [u32; MAX_GROUPS], u8);
+
+fn take_identity(i: &mut In<'_>) -> Result<Identity, WireError> {
+    let (badge, uid, gid) = (i.u64()?, i.u32()?, i.u32()?);
+    let ngroups = i.u8()?;
+    if ngroups as usize > MAX_GROUPS {
+        return Err(WireError::TooLong);
+    }
+    let mut groups = [0u32; MAX_GROUPS];
+    for g in groups.iter_mut().take(ngroups as usize) {
+        *g = i.u32()?;
+    }
+    Ok((badge, uid, gid, groups, ngroups))
 }
 
 impl<'a> Request<'a> {
@@ -390,17 +443,20 @@ impl<'a> Request<'a> {
                 groups,
                 ngroups,
             } => {
-                if ngroups as usize > MAX_GROUPS {
-                    return Err(WireError::TooLong);
-                }
                 o.put(&[OP_BIND])?;
-                o.put(&badge.to_le_bytes())?;
-                o.put(&uid.to_le_bytes())?;
-                o.put(&gid.to_le_bytes())?;
-                o.put(&[ngroups])?;
-                for g in &groups[..ngroups as usize] {
-                    o.put(&g.to_le_bytes())?;
-                }
+                put_identity(&mut o, badge, uid, gid, &groups, ngroups)?;
+            }
+            Request::BindConfined {
+                badge,
+                uid,
+                gid,
+                groups,
+                ngroups,
+                root,
+            } => {
+                o.put(&[OP_BIND_CONFINED])?;
+                put_identity(&mut o, badge, uid, gid, &groups, ngroups)?;
+                o.str(root)?;
             }
             Request::Unbind { badge } => {
                 o.put(&[OP_UNBIND])?;
@@ -479,21 +535,24 @@ impl<'a> Request<'a> {
             OP_WHOAMI => Request::Whoami,
             OP_OWNER => Request::Owner { path: i.str()? },
             OP_BIND => {
-                let (badge, uid, gid) = (i.u64()?, i.u32()?, i.u32()?);
-                let ngroups = i.u8()?;
-                if ngroups as usize > MAX_GROUPS {
-                    return Err(WireError::TooLong);
-                }
-                let mut groups = [0u32; MAX_GROUPS];
-                for g in groups.iter_mut().take(ngroups as usize) {
-                    *g = i.u32()?;
-                }
+                let (badge, uid, gid, groups, ngroups) = take_identity(&mut i)?;
                 Request::Bind {
                     badge,
                     uid,
                     gid,
                     groups,
                     ngroups,
+                }
+            }
+            OP_BIND_CONFINED => {
+                let (badge, uid, gid, groups, ngroups) = take_identity(&mut i)?;
+                Request::BindConfined {
+                    badge,
+                    uid,
+                    gid,
+                    groups,
+                    ngroups,
+                    root: i.str()?,
                 }
             }
             OP_UNBIND => Request::Unbind { badge: i.u64()? },
@@ -624,7 +683,7 @@ mod tests {
     extern crate std;
     use super::*;
 
-    fn all() -> [Request<'static>; 27] {
+    fn all() -> [Request<'static>; 30] {
         [
             Request::AttachReply,
             Request::AttachShm { pages: 4 },
@@ -697,6 +756,30 @@ mod tests {
             Request::Revoke { badge: 1 << 40 },
             Request::Revoke { badge: u64::MAX },
             Request::Chmod { path: "/", mode: 0 },
+            Request::BindConfined {
+                badge: 1 << 50,
+                uid: 10_001,
+                gid: 10_001,
+                groups: [0; MAX_GROUPS],
+                ngroups: 0,
+                root: "/apps/org.example.notes",
+            },
+            Request::BindConfined {
+                badge: 3,
+                uid: 10_002,
+                gid: 10_002,
+                groups: [10_002, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+                ngroups: 16,
+                root: "/apps/x",
+            },
+            Request::BindConfined {
+                badge: u64::MAX,
+                uid: 10_003,
+                gid: 10_003,
+                groups: [0; MAX_GROUPS],
+                ngroups: 0,
+                root: "",
+            },
         ]
     }
 
@@ -818,6 +901,77 @@ mod tests {
             panic!()
         };
         assert_eq!(&groups[..3], &[5, 5, 0]);
+    }
+
+    #[test]
+    fn bind_confined_is_strict() {
+        let mut b = [0u8; MAX_MSG];
+        let req = Request::BindConfined {
+            badge: 5,
+            uid: 10_001,
+            gid: 10_001,
+            groups: [7; MAX_GROUPS],
+            ngroups: 2,
+            root: "/apps/a",
+        };
+        let n = req.encode(&mut b).unwrap();
+        assert_eq!(n, 1 + 8 + 4 + 4 + 1 + 8 + 1 + 7);
+        assert_eq!(Request::decode(&b[..n]).unwrap().clone(), {
+            let mut g = [0; MAX_GROUPS];
+            g[0] = 7;
+            g[1] = 7;
+            Request::BindConfined {
+                badge: 5,
+                uid: 10_001,
+                gid: 10_001,
+                groups: g,
+                ngroups: 2,
+                root: "/apps/a",
+            }
+        });
+        // the root is a string like any path: too long, NUL and non-UTF-8 are errors
+        let long = "r".repeat(MAX_PATH + 1);
+        let too_long = Request::BindConfined {
+            badge: 5,
+            uid: 1,
+            gid: 1,
+            groups: [0; MAX_GROUPS],
+            ngroups: 0,
+            root: &long,
+        };
+        assert_eq!(too_long.encode(&mut b).err(), Some(WireError::TooLong));
+        let nul = Request::BindConfined {
+            badge: 5,
+            uid: 1,
+            gid: 1,
+            groups: [0; MAX_GROUPS],
+            ngroups: 0,
+            root: "/a\0b",
+        };
+        assert_eq!(nul.encode(&mut b).err(), Some(WireError::BadString));
+        // 17 groups declared
+        let mut raw = std::vec![OP_BIND_CONFINED];
+        raw.extend_from_slice(&1u64.to_le_bytes());
+        raw.extend_from_slice(&[0; 8]);
+        raw.push(17);
+        raw.extend_from_slice(&[0; 68]);
+        raw.push(0);
+        assert_eq!(Request::decode(&raw).err(), Some(WireError::TooLong));
+        // the root string is mandatory (a plain Bind is not a confined one)
+        let plain = Request::Bind {
+            badge: 5,
+            uid: 1,
+            gid: 1,
+            groups: [0; MAX_GROUPS],
+            ngroups: 0,
+        };
+        let n = plain.encode(&mut b).unwrap();
+        b[0] = OP_BIND_CONFINED;
+        assert_eq!(Request::decode(&b[..n]).err(), Some(WireError::Truncated));
+        // and a confined bind is not a plain one: the opcode decides, trailing bytes are refused
+        let n = req.encode(&mut b).unwrap();
+        b[0] = OP_BIND;
+        assert_eq!(Request::decode(&b[..n]).err(), Some(WireError::Trailing));
     }
 
     #[test]

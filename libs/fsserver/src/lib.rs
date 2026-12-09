@@ -15,6 +15,9 @@ use fsproto::wire::*;
 use perm::{Access, Cred};
 use vfs::{Errno, Ino, Kind, Vfs};
 
+mod policy;
+pub use policy::{APP_ID_MIN, BindPolicy, Confine};
+
 pub const MAX_SESSIONS: usize = 16;
 pub const MAX_HANDLES: usize = 16;
 /// Badges that can be bound to a user at once.
@@ -53,10 +56,22 @@ struct Handle {
     flags: u32,
 }
 
+/// What a control channel bound a badge to.
+#[derive(Clone, Copy)]
+struct Binding {
+    badge: u64,
+    cred: Cred,
+    /// The directory the badge is confined beneath (held with [Vfs::pin] while bound), if any.
+    root: Option<Ino>,
+}
+
 struct Session {
     badge: u64,
     /// Fixed for the life of the session: requests cannot change who the session acts as.
     cred: Cred,
+    /// Fixed too: a confined session resolves every path beneath this directory (see
+    /// [Vfs::enter_confinement]) and never sees an absolute path.
+    root: Option<Ino>,
     handles: [Option<Handle>; MAX_HANDLES],
 }
 
@@ -66,7 +81,7 @@ pub struct Server {
     /// Slots that can never hold a session again (see [Server::retire_slot]).
     retired: [bool; MAX_SESSIONS],
     /// Who each badge acts as, set over the control channel by the login authority.
-    bindings: [Option<(u64, Cred)>; MAX_BINDINGS],
+    bindings: [Option<Binding>; MAX_BINDINGS],
     /// (delegated badge, the badge that delegated it)
     delegated: alloc::vec::Vec<(u64, u64)>,
     next_delegate: u64,
@@ -139,8 +154,13 @@ impl Server {
         if badge == 0 {
             return Err(EPERM);
         }
+        // a badge bound confined can only ever have a confined session
+        let root = self.binding(badge).and_then(|b| b.root);
         if let Some(i) = self.slot(badge) {
-            return if self.sessions[i].as_ref().is_some_and(|s| s.cred == cred) {
+            return if self.sessions[i]
+                .as_ref()
+                .is_some_and(|s| s.cred == cred && s.root == root)
+            {
                 Ok(i)
             } else {
                 Err(EPERM)
@@ -152,6 +172,7 @@ impl Server {
         self.sessions[i] = Some(Session {
             badge,
             cred,
+            root,
             handles: [None; MAX_HANDLES],
         });
         Ok(i)
@@ -182,19 +203,55 @@ impl Server {
     /// same credentials is a no-op; different credentials are refused (unbind first), so a bound
     /// identity is never changed silently under a running session.
     pub fn bind(&mut self, badge: u64, cred: Cred) -> Result<(), i32> {
+        self.bind_in(badge, cred, None)
+    }
+
+    /// Like [Server::bind], but the badge's session is confined beneath the directory at the
+    /// absolute path `root` (resolved now, following links, with no permission checks: the
+    /// caller is the trusted control channel). EINVAL for a relative path, for "/" (which would
+    /// confine nothing) and for uid 0 (root is not confined by directories); ENOENT / ENOTDIR for
+    /// a root that is missing or not a directory. The directory is held (it cannot be removed or
+    /// replaced) until the badge is unbound. A confined badge is never turned into an unconfined
+    /// one or the other way round: that is EEXIST until it is unbound.
+    pub fn bind_confined(&mut self, badge: u64, cred: Cred, root: &str) -> Result<(), i32> {
+        if !root.starts_with('/') || cred.uid() == 0 {
+            return Err(EINVAL);
+        }
+        let ino = self.vfs.resolve("/", root, true).map_err(status)?;
+        if ino == 0 {
+            return Err(EINVAL);
+        }
+        if !matches!(self.vfs.node(ino).map_err(status)?.kind, Kind::Dir { .. }) {
+            return Err(ENOTDIR);
+        }
+        self.bind_in(badge, cred, Some(ino))
+    }
+
+    fn bind_in(&mut self, badge: u64, cred: Cred, root: Option<Ino>) -> Result<(), i32> {
         if badge == 0 {
             return Err(EINVAL);
         }
-        if let Some((_, c)) = self.bindings.iter().flatten().find(|(b, _)| *b == badge) {
-            return if *c == cred { Ok(()) } else { Err(EEXIST) };
+        if let Some(b) = self.binding(badge) {
+            return if b.cred == cred && b.root == root {
+                Ok(())
+            } else {
+                Err(EEXIST)
+            };
         }
         let free = self
             .bindings
-            .iter_mut()
-            .find(|b| b.is_none())
+            .iter()
+            .position(|b| b.is_none())
             .ok_or(EMFILE)?;
-        *free = Some((badge, cred));
+        if let Some(r) = root {
+            self.vfs.pin(r).map_err(status)?;
+        }
+        self.bindings[free] = Some(Binding { badge, cred, root });
         Ok(())
+    }
+
+    fn binding(&self, badge: u64) -> Option<&Binding> {
+        self.bindings.iter().flatten().find(|b| b.badge == badge)
     }
 
     /// Forgets a binding and ends the badge's session (if it had one). An unbound badge is ENOENT.
@@ -202,10 +259,13 @@ impl Server {
         let b = self
             .bindings
             .iter_mut()
-            .find(|b| b.as_ref().is_some_and(|(x, _)| *x == badge))
+            .find(|b| b.as_ref().is_some_and(|b| b.badge == badge))
             .ok_or(ENOENT)?;
-        *b = None;
+        let old = b.take();
         self.close_session(badge);
+        if let Some(r) = old.and_then(|b| b.root) {
+            self.vfs.unpin(r);
+        }
         // what this badge delegated ends with it; a delegate that is unbound leaves the table
         for child in self.delegates_of(badge) {
             let _ = self.unbind(child);
@@ -231,7 +291,7 @@ impl Server {
         if self.delegated.iter().any(|(c, _)| *c == parent) {
             return Err(EPERM);
         }
-        let cred = *self.bound(parent).ok_or(EACCES)?;
+        let Binding { cred, root, .. } = *self.binding(parent).ok_or(EACCES)?;
         let pending = self
             .delegated
             .iter()
@@ -245,7 +305,8 @@ impl Server {
         while self.bound(badge).is_some() {
             badge = badge.wrapping_add(1).max(DELEGATE_BASE);
         }
-        self.bind(badge, cred)?;
+        // same identity and the same root: a delegate is never wider than its parent
+        self.bind_in(badge, cred, root)?;
         self.next_delegate = badge.wrapping_add(1).max(DELEGATE_BASE);
         self.delegated.push((badge, parent));
         Ok(badge)
@@ -266,11 +327,12 @@ impl Server {
     }
 
     pub fn bound(&self, badge: u64) -> Option<&Cred> {
-        self.bindings
-            .iter()
-            .flatten()
-            .find(|(b, _)| *b == badge)
-            .map(|(_, c)| c)
+        self.binding(badge).map(|b| &b.cred)
+    }
+
+    /// The directory a badge is confined beneath: None when it is unbound or not confined.
+    pub fn root_of(&self, badge: u64) -> Option<Ino> {
+        self.binding(badge).and_then(|b| b.root)
     }
 
     /// The session for a badge that has been bound to a user (EACCES if it has not).
@@ -281,7 +343,19 @@ impl Server {
 
     /// Executes a request that arrived on the control channel. Only Bind and Unbind are control
     /// requests; everything else is refused with EPERM, and Bind/Unbind are refused on a session.
+    ///
+    /// This is [Server::control_with] with [BindPolicy::UNRESTRICTED]: the channel of the login
+    /// authority and the installer, which may bind any identity. Channels held by anything less
+    /// trusted must go through `control_with` with their own policy.
     pub fn control(&mut self, req: Request<'_>) -> Reply {
+        self.control_with(&BindPolicy::UNRESTRICTED, req)
+    }
+
+    /// Executes a control request for a channel whose holder is limited by `policy`: a Bind or
+    /// BindConfined whose identity or confinement the policy does not allow is EPERM (nothing is
+    /// bound), and an Unbind is EPERM for a binding the policy would not have allowed to be
+    /// created (a binding that does not exist is ENOENT, as without a policy).
+    pub fn control_with(&mut self, policy: &BindPolicy, req: Request<'_>) -> Reply {
         let r = match req {
             Request::Bind {
                 badge,
@@ -289,21 +363,51 @@ impl Server {
                 gid,
                 groups,
                 ngroups,
-            } => {
-                // u32::MAX is not an id (it means "unchanged" in Chown)
-                if uid == NO_ID || gid == NO_ID || groups[..ngroups as usize].contains(&NO_ID) {
-                    return Reply::err(EINVAL);
-                }
-                Cred::new(uid, gid, &groups[..ngroups as usize])
-                    .map_err(|_| EINVAL)
-                    .and_then(|c| self.bind(badge, c))
-            }
-            Request::Unbind { badge } => self.unbind(badge),
+            } => self.control_bind(policy, badge, (uid, gid, &groups, ngroups), None),
+            Request::BindConfined {
+                badge,
+                uid,
+                gid,
+                groups,
+                ngroups,
+                root,
+            } => self.control_bind(policy, badge, (uid, gid, &groups, ngroups), Some(root)),
+            Request::Unbind { badge } => match self.binding(badge) {
+                None => Err(ENOENT),
+                Some(b) => policy
+                    .check_unbind(
+                        b.cred.uid(),
+                        b.cred.gid(),
+                        b.cred.supplementary(),
+                        b.root.is_some(),
+                    )
+                    .and_then(|()| self.unbind(badge)),
+            },
             _ => Err(EPERM),
         };
         match r {
             Ok(()) => Reply::new(OK, 0, 0),
             Err(e) => Reply::err(e),
+        }
+    }
+
+    fn control_bind(
+        &mut self,
+        policy: &BindPolicy,
+        badge: u64,
+        (uid, gid, groups, ngroups): (u32, u32, &[u32; MAX_GROUPS], u8),
+        root: Option<&str>,
+    ) -> Result<(), i32> {
+        let groups = groups.get(..ngroups as usize).ok_or(EINVAL)?;
+        // u32::MAX is not an id (it means "unchanged" in Chown)
+        if uid == NO_ID || gid == NO_ID || groups.contains(&NO_ID) {
+            return Err(EINVAL);
+        }
+        policy.check_bind(uid, gid, groups, root.is_some())?;
+        let cred = Cred::new(uid, gid, groups).map_err(|_| EINVAL)?;
+        match root {
+            None => self.bind(badge, cred),
+            Some(root) => self.bind_confined(badge, cred, root),
         }
     }
 
@@ -376,10 +480,42 @@ impl Server {
 
     /// Executes one request for the session at slot. Attach requests are not handled here (they
     /// carry capabilities, which only the server program can accept).
+    ///
+    /// A confined session's request runs with the filesystem confined beneath the session's root
+    /// (see [Vfs::enter_confinement]), whatever the request: there is no code path that resolves a
+    /// session's path without it.
     pub fn handle(&mut self, slot: usize, req: Request<'_>, buf: &mut dyn Buf) -> Reply {
-        match self.exec(slot, req, buf) {
+        let confined = self
+            .sessions
+            .get(slot)
+            .and_then(|s| s.as_ref())
+            .and_then(|s| s.root.map(|r| (r, s.cred)));
+        let saved = match confined {
+            Some((root, cred)) => match self.vfs.enter_confinement(root, cred) {
+                Ok(t) => Some(t),
+                Err(e) => return fail(e), // the root is gone: nothing can be named
+            },
+            None => None,
+        };
+        let out = self.exec(slot, req, buf);
+        if let Some(t) = saved {
+            self.vfs.leave_confinement(t);
+        }
+        match out {
             Ok(r) | Err(r) => r,
         }
+    }
+
+    /// The path of a request as the Vfs is asked for it: absolute for an ordinary session (the
+    /// server has no working directory), as it came for a confined one, where the Vfs itself
+    /// refuses an absolute path (EINVAL) and anything that would leave the root (EACCES).
+    fn path_arg<'p>(&self, slot: usize, path: &'p str) -> Result<&'p str, Reply> {
+        let confined = self
+            .sessions
+            .get(slot)
+            .and_then(|s| s.as_ref())
+            .is_some_and(|s| s.root.is_some());
+        if confined { Ok(path) } else { abs(path) }
     }
 
     fn exec(&mut self, slot: usize, req: Request<'_>, buf: &mut dyn Buf) -> Result<Reply, Reply> {
@@ -388,7 +524,9 @@ impl Server {
         }
         match req {
             Request::AttachReply | Request::AttachShm { .. } => Err(Reply::err(EPROTO)),
-            Request::Bind { .. } | Request::Unbind { .. } => Err(Reply::err(EPERM)),
+            Request::Bind { .. } | Request::BindConfined { .. } | Request::Unbind { .. } => {
+                Err(Reply::err(EPERM))
+            }
             // these carry a capability or end a session's link; only the server program does them
             Request::Delegate | Request::Revoke { .. } => Err(Reply::err(EPROTO)),
             Request::Whoami => {
@@ -399,7 +537,7 @@ impl Server {
                 let cred = self.cred_of(slot)?;
                 let ino = self
                     .vfs
-                    .resolve_as(&cred, "/", abs(path)?, true)
+                    .resolve_as(&cred, "/", self.path_arg(slot, path)?, true)
                     .map_err(fail)?;
                 let st = self.vfs.stat_ino(ino).map_err(fail)?;
                 Ok(Reply::new(OK, st.uid as u64, st.gid as u64))
@@ -408,7 +546,7 @@ impl Server {
                 let cred = self.cred_of(slot)?;
                 let ino = self
                     .vfs
-                    .resolve_as(&cred, "/", abs(path)?, true)
+                    .resolve_as(&cred, "/", self.path_arg(slot, path)?, true)
                     .map_err(fail)?;
                 self.vfs.chmod_as(&cred, ino, mode).map_err(fail)?;
                 Ok(Reply::new(OK, 0, 0))
@@ -417,7 +555,7 @@ impl Server {
                 let cred = self.cred_of(slot)?;
                 let ino = self
                     .vfs
-                    .resolve_as(&cred, "/", abs(path)?, true)
+                    .resolve_as(&cred, "/", self.path_arg(slot, path)?, true)
                     .map_err(fail)?;
                 let keep = |v: u32| (v != NO_ID).then_some(v);
                 self.vfs
@@ -425,7 +563,7 @@ impl Server {
                     .map_err(fail)?;
                 Ok(Reply::new(OK, 0, 0))
             }
-            Request::Open { flags, path } => self.open(slot, flags, abs(path)?),
+            Request::Open { flags, path } => self.open(slot, flags, self.path_arg(slot, path)?),
             Request::Close { handle } => {
                 let h = self.handle_of(slot, handle, 0)?;
                 if let Some(s) = self.sessions[slot].as_mut() {
@@ -484,14 +622,17 @@ impl Server {
                 let cred = self.cred_of(slot)?;
                 let ino = self
                     .vfs
-                    .resolve_as(&cred, "/", abs(path)?, true)
+                    .resolve_as(&cred, "/", self.path_arg(slot, path)?, true)
                     .map_err(fail)?;
                 Ok(self.stat_reply(ino)?)
             }
             Request::Mkdir { path } => {
                 let cred = self.cred_of(slot)?;
-                self.parent_for_change(&cred, abs(path)?)?;
-                let ino = self.vfs.mkdir("/", abs(path)?, 0o755).map_err(fail)?;
+                self.parent_for_change(&cred, self.path_arg(slot, path)?)?;
+                let ino = self
+                    .vfs
+                    .mkdir("/", self.path_arg(slot, path)?, 0o755)
+                    .map_err(fail)?;
                 self.vfs
                     .set_owner(ino, cred.uid(), cred.gid())
                     .map_err(fail)?;
@@ -499,38 +640,45 @@ impl Server {
             }
             Request::Unlink { path } => {
                 let cred = self.cred_of(slot)?;
-                self.parent_for_removal(&cred, abs(path)?)?;
-                self.vfs.unlink("/", abs(path)?).map_err(fail)?;
+                self.parent_for_removal(&cred, self.path_arg(slot, path)?)?;
+                self.vfs
+                    .unlink("/", self.path_arg(slot, path)?)
+                    .map_err(fail)?;
                 Ok(Reply::new(OK, 0, 0))
             }
             Request::Rmdir { path } => {
                 let cred = self.cred_of(slot)?;
-                self.parent_for_removal(&cred, abs(path)?)?;
-                self.vfs.rmdir("/", abs(path)?).map_err(fail)?;
+                self.parent_for_removal(&cred, self.path_arg(slot, path)?)?;
+                self.vfs
+                    .rmdir("/", self.path_arg(slot, path)?)
+                    .map_err(fail)?;
                 Ok(Reply::new(OK, 0, 0))
             }
             Request::Rename { from, to } => {
                 let cred = self.cred_of(slot)?;
-                let (from_parent, _) = self.parent_for_removal(&cred, abs(from)?)?;
-                let (to_parent, _) = self.parent_for_removal(&cred, abs(to)?)?;
+                let (from_parent, _) =
+                    self.parent_for_removal(&cred, self.path_arg(slot, from)?)?;
+                let (to_parent, _) = self.parent_for_removal(&cred, self.path_arg(slot, to)?)?;
                 if from_parent != to_parent {
                     // moving a directory to another parent rewrites its ".." entry: needs write on it
                     let src = self
                         .vfs
-                        .resolve_as(&cred, "/", abs(from)?, false)
+                        .resolve_as(&cred, "/", self.path_arg(slot, from)?, false)
                         .map_err(fail)?;
                     if matches!(self.vfs.node(src).map_err(fail)?.kind, Kind::Dir { .. }) {
                         self.vfs.check_access(&cred, src, Access::W).map_err(fail)?;
                     }
                 }
-                self.vfs.rename("/", abs(from)?, abs(to)?).map_err(fail)?;
+                self.vfs
+                    .rename("/", self.path_arg(slot, from)?, self.path_arg(slot, to)?)
+                    .map_err(fail)?;
                 Ok(Reply::new(OK, 0, 0))
             }
             Request::ReadDir { path, index } => {
                 let cred = self.cred_of(slot)?;
                 let ino = self
                     .vfs
-                    .resolve_as(&cred, "/", abs(path)?, true)
+                    .resolve_as(&cred, "/", self.path_arg(slot, path)?, true)
                     .map_err(fail)?;
                 self.vfs.check_access(&cred, ino, Access::R).map_err(fail)?;
                 let entries = self.vfs.readdir(ino).map_err(fail)?;

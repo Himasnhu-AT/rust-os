@@ -23,6 +23,10 @@ static SERVICES: [AtomicI64; 2] = [AtomicI64::new(-1), AtomicI64::new(-1)];
 
 const INSTALLER_BADGE: u64 = 1;
 const CHECKER_BADGE: u64 = 2;
+/// The badge of the sandboxed application started after the login scenario, and its uid and root.
+const APP_BADGE: u64 = 3;
+const APP_UID: u32 = 10000;
+const APP_ROOT: &str = "/apps/escape";
 
 fn fail(why: &str) -> ! {
     uprintln!("login-demo: FAILED: {why}");
@@ -54,6 +58,72 @@ fn wait_for(pid: i64, what: &str) -> i64 {
         "login-demo: unexpected exit of process {p} (status {code}) while waiting for {what}"
     );
     fail("a service died")
+}
+
+/// Makes the sandboxed application's private directory (uid 10000), a canary that must never be
+/// readable, changed or removed by the app, and the app's confined session; returns the capability.
+fn prepare_app(control: &Control, fs: &Fs, ep: u64) -> u64 {
+    check(
+        fs.mkdir("/apps").is_ok() && fs.mkdir(APP_ROOT).is_ok(),
+        "cannot make the app's directory",
+    );
+    check(
+        fs.chown(APP_ROOT, Some(APP_UID), Some(APP_UID)).is_ok(),
+        "cannot give the app its directory",
+    );
+    let canary = fs
+        .open("/etc/canary", O_WRITE | O_CREATE)
+        .unwrap_or_else(|_| fail("cannot create the canary"));
+    check(
+        canary.write(0, b"CANARY").is_ok(),
+        "cannot write the canary",
+    );
+    drop(canary);
+    check(
+        fs.chmod("/etc/canary", 0o600).is_ok(),
+        "cannot protect the canary",
+    );
+    check(
+        control
+            .bind_confined(APP_BADGE, APP_UID, APP_UID, &[], APP_ROOT)
+            .is_ok(),
+        "cannot bind the app's confined session",
+    );
+    let cap = cap_derive_badged(ep, R_SEND | R_GRANT, APP_BADGE);
+    check(cap >= 0, "cannot derive the app's session capability");
+    cap as u64
+}
+
+/// Starts the sandboxed application (uid 10000, session confined to its private directory, no
+/// network) that tries to get out, and checks from outside that it only touched its own directory.
+fn escape_test(fs: &Fs, cap: u64) {
+    let app = spawn_user_nonet("escape", &[], cap, R_SEND, APP_UID);
+    cap_close(cap);
+    check(app >= 0, "cannot start the sandboxed application");
+    check(
+        wait_for(app, "the sandboxed application") == 0,
+        "the sandboxed application got out or failed (see escape: above)",
+    );
+    check(
+        fs.owner("/apps/escape/note") == Ok((APP_UID, APP_UID)),
+        "the app's file is missing or not owned by the app",
+    );
+    let c = fs
+        .open("/etc/canary", O_READ)
+        .unwrap_or_else(|_| fail("the canary is gone"));
+    let mut b = [0u8; 16];
+    check(
+        c.read(0, &mut b) == Ok(6) && &b[..6] == b"CANARY",
+        "the canary was changed",
+    );
+    drop(c);
+    check(
+        fs.owner("/etc/canary") == Ok((0, 0))
+            && fs.stat("/evil").is_err()
+            && fs.stat("/note2").is_err(),
+        "something outside the app's root changed",
+    );
+    uprintln!("login-demo: sandboxed application stayed in its root");
 }
 
 #[unsafe(no_mangle)]
@@ -107,6 +177,14 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         "cannot retire the installer session",
     );
 
+    // the checker session (root), and the sandboxed application's private root with its confined
+    // binding: both are set up now because authd takes over the control channel when it starts
+    let c = cap_derive_badged(ep, R_SEND | R_GRANT, CHECKER_BADGE);
+    check(c >= 0, "cannot derive the checker capability");
+    let fs = Fs::connect(c as u64).unwrap_or_else(|_| fail("cannot open the checker session"));
+    check(fs.whoami() == Ok((0, 0)), "the checker session is not root");
+    let app_cap = prepare_app(&control, &fs, ep);
+
     // authd: its request endpoint is handle 0; the root capability follows as its first message
     let auth_ep = ep_create();
     check(auth_ep >= 0, "no endpoint for authd");
@@ -137,11 +215,8 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     }
     check(wait_for(login, "login") == 0, "login failed");
 
-    // what the session left behind, seen as root
-    let c = cap_derive_badged(ep, R_SEND | R_GRANT, CHECKER_BADGE);
-    check(c >= 0, "cannot derive the checker capability");
-    let fs = Fs::connect(c as u64).unwrap_or_else(|_| fail("cannot open the checker session"));
-    check(fs.whoami() == Ok((0, 0)), "the checker session is not root");
+    // what the session left behind, seen as root (the checker session was opened before authd
+    // took over the control channel)
     let note = fs
         .open("/home/alice/session-note", O_READ)
         .unwrap_or_else(|_| fail("the user's file is missing"));
@@ -182,6 +257,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         "the closed session's badge was not refused",
     );
     uprintln!("login-demo: the closed session's badge is refused (EACCES)");
+    escape_test(&fs, app_cap);
     check(
         kill(authd) == 0 && kill(vfsd) == 0,
         "cannot stop the services",

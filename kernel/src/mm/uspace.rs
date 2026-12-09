@@ -2,6 +2,7 @@
 //! accessible) in the window starting at USER_BASE. The kernel is in TTBR1 and shared by all.
 use super::{PAGE, frame, mmu, phys_to_virt};
 use alloc::{sync::Arc, vec::Vec};
+use sandbox::quota::{Charge, Meter, Refused};
 
 /// First user virtual address (L1 index 4 = 4 GiB). Everything else in the low half is unmapped.
 pub const USER_BASE: usize = 0x1_0000_0000;
@@ -29,6 +30,15 @@ pub enum MapError {
 /// Physical frames shared between processes; freed when the last capability and mapping is gone.
 pub struct Shm {
     pub frames: Vec<usize>,
+    /// The pages are charged to the creating job until the last user lets go.
+    _charge: Charge<Arc<Meter>>,
+}
+
+/// Why shared memory could not be created.
+#[derive(Debug)]
+pub enum ShmError {
+    Quota(Refused),
+    NoMemory,
 }
 
 static LIVE_SHM: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -38,7 +48,11 @@ pub fn live_shm() -> usize {
 }
 
 impl Shm {
-    pub fn new(pages: usize) -> Option<Shm> {
+    /// Creates `pages` zeroed pages, charged to `meter`. Unprivileged jobs (`reserve`) can never take
+    /// the last frames of the machine.
+    pub fn new(pages: usize, meter: &Arc<Meter>, reserve: bool) -> Result<Shm, ShmError> {
+        let charge = Charge::new(meter.clone(), pages, frame::free_count(), reserve)
+            .map_err(ShmError::Quota)?;
         let mut frames = Vec::new();
         for _ in 0..pages {
             match zero_frame() {
@@ -47,12 +61,15 @@ impl Shm {
                     for f in frames {
                         frame::free(f);
                     }
-                    return None;
+                    return Err(ShmError::NoMemory);
                 }
             }
         }
         LIVE_SHM.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        Some(Shm { frames })
+        Ok(Shm {
+            frames,
+            _charge: charge,
+        })
     }
 }
 
@@ -178,6 +195,11 @@ impl AddrSpace {
             self.map_page(va + lo, f, perm)?;
         }
         Ok(())
+    }
+
+    /// Frames this space owns: image, stack and page tables (what a job is charged for the process).
+    pub fn owned_pages(&self) -> usize {
+        self.owned.len()
     }
 
     /// Maps a shared-memory object at va (inside the SHM window). Fails if any page is already mapped.

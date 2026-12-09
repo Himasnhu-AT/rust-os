@@ -20,10 +20,11 @@
 use crate::cpu::{self, MAX_CPUS};
 use crate::ipc::{Cap, CapTable};
 use crate::mm::{kstack::KStack, mmu, uspace::AddrSpace};
-use alloc::{boxed::Box, string::String, vec::Vec};
+use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use smp::policy::{self, Candidate, Class};
+use sandbox::quota::{Charge, Meter, Refused, page_limit};
 use spin::Mutex;
 
 global_asm!(
@@ -129,6 +130,10 @@ pub struct Thread {
     full_slices: u32,
     /// The CPU this thread is the idle thread of (runs only there, only when nothing else is ready).
     idle_of: Option<usize>,
+    /// The job's page meter: shared by every process of an unprivileged job, one per system process.
+    pub meter: Arc<Meter>,
+    /// This process's image and stack, charged to the meter until the thread is reaped.
+    pub _image: Option<Charge<Arc<Meter>>>,
 }
 
 impl Thread {
@@ -158,6 +163,8 @@ impl Thread {
             ident,
             job,
             net_ok: false,
+            meter: Arc::new(Meter::new(page_limit(sandbox::Class::System))),
+            _image: None,
             on_cpu: AtomicBool::new(false),
             cpu: 0,
             ready_since: 0,
@@ -332,6 +339,9 @@ pub enum Origin {
     Kernel,
     /// The calling process, through SYS_SPAWN: the sandbox policy decides class, uid and limits.
     Process,
+    /// The calling process, through SYS_SPAWN_USER: like [Origin::Process], but the child runs as
+    /// this uid. Only a system process is allowed to ask (the sandbox policy checks).
+    ProcessAs(u32),
 }
 
 /// Why a process could not be created.
@@ -343,6 +353,8 @@ pub enum SpawnFail {
     NoMemory,
     /// The sandbox policy refused the spawn.
     Denied(sandbox::Deny),
+    /// The job's page quota (or the free-frame reserve) refused the process image.
+    Quota(Refused),
 }
 
 /// Creates a kernel thread running entry(arg). Returns its id.
@@ -391,6 +403,8 @@ pub struct UserInit {
     /// May the process use the network (socket syscalls)? A deliberate decision at every spawn site:
     /// the default (false) is no network; see `proc::spawn_elf`.
     pub net_ok: bool,
+    /// Pages of the image and stack, charged to the job's meter; 0 for kernel threads.
+    pub image_pages: usize,
 }
 
 fn spawn_inner(
@@ -408,7 +422,11 @@ fn spawn_inner(
         args: user_args,
         confined,
         net_ok,
+        image_pages,
     } = user;
+    // read before the scheduler lock: a slightly stale count only makes the reserve check conservative
+    // or lets one spawn past it; the job limit is exact
+    let free_frames = crate::mm::frame::free_count();
     // guard-paged slot; released when the thread is reaped
     let Some(stack) = KStack::alloc() else {
         drop(caps);
@@ -433,9 +451,14 @@ fn spawn_inner(
             return Err((SpawnFail::Full, caps));
         }
         let id = s.next_id;
-        let (ident, job, parent) = match origin {
-            Origin::Kernel => (sandbox::Identity::KERNEL, id, None),
-            Origin::Process => {
+        let (ident, job, parent, meter) = match origin {
+            Origin::Kernel => (
+                sandbox::Identity::KERNEL,
+                id,
+                None,
+                Arc::new(Meter::new(page_limit(sandbox::Class::System))),
+            ),
+            Origin::Process | Origin::ProcessAs(_) => {
                 let p = &s.threads[s.current()];
                 let load = sandbox::Load {
                     total: s.threads.len(),
@@ -446,9 +469,22 @@ fn spawn_inner(
                         .filter(|t| t.job == p.job && t.state != State::Dead)
                         .count(),
                 };
-                let ident = match sandbox::spawn_check(&p.ident, name, &load) {
+                let checked = match origin {
+                    Origin::ProcessAs(uid) => sandbox::spawn_check_as(&p.ident, name, &load, uid),
+                    _ => sandbox::spawn_check(&p.ident, name, &load),
+                };
+                let ident = match checked {
                     Ok(i) => i,
                     Err(d) => return Err((SpawnFail::Denied(d), caps)),
+                };
+                // a system program has a meter of its own; a system process starts a fresh unprivileged
+                // job (a new meter) for each unprivileged child; the rest of the job shares one meter
+                let meter = if ident.class == sandbox::Class::System
+                    || p.ident.class == sandbox::Class::System
+                {
+                    Arc::new(Meter::new(page_limit(ident.class)))
+                } else {
+                    p.meter.clone()
                 };
                 // a system process starts a fresh job for each unprivileged child; an unprivileged
                 // process's children stay in its job
@@ -457,7 +493,20 @@ fn spawn_inner(
                 } else {
                     p.job
                 };
-                (ident, job, Some(p.id))
+                (ident, job, Some(p.id), meter)
+            }
+        };
+        let image = if image_pages == 0 {
+            None
+        } else {
+            match Charge::new(
+                meter.clone(),
+                image_pages,
+                free_frames,
+                ident.class != sandbox::Class::System,
+            ) {
+                Ok(c) => Some(c),
+                Err(r) => return Err((SpawnFail::Quota(r), caps)),
             }
         };
         s.next_id += 1;
@@ -485,6 +534,8 @@ fn spawn_inner(
         t.confined = confined;
         t.parent = parent;
         t.net_ok = net_ok;
+        t.meter = meter;
+        t._image = image;
         s.threads.push(Box::new(t));
         Ok(id)
     })

@@ -39,6 +39,12 @@ pub const SYS_BLK_OPEN: u64 = 60;
 pub const SYS_BLK_READ: u64 = 61;
 pub const SYS_BLK_WRITE: u64 = 62;
 pub const SYS_BLK_FLUSH: u64 = 63;
+/// Like SYS_SPAWN, but the child runs as a given uid. a3 = rights mask in its low 8 bits, option
+/// bits in bits 8..32 (only [SPAWN_USER_NO_NET] is defined, any other bit is EINVAL) and the uid in
+/// bits 32..64. Only a system process may use it (EPERM otherwise).
+pub const SYS_SPAWN_USER: u64 = 28;
+/// SYS_SPAWN_USER option: the child (and everything it starts) has no network access.
+pub const SPAWN_USER_NO_NET: u64 = 1 << 8;
 pub const SYS_SOCKET: u64 = 40;
 pub const SYS_CONNECT: u64 = 41;
 pub const SYS_BIND: u64 = 42;
@@ -67,7 +73,9 @@ pub const EINVAL: u64 = (-22i64) as u64;
 pub static EXITS_OK: AtomicU32 = AtomicU32::new(0);
 pub static USER_FAULTS: AtomicU32 = AtomicU32::new(0);
 /// Spawns the sandbox policy refused, by reason (system program, depth, job size, reserve).
-pub static SPAWN_DENIALS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+pub static SPAWN_DENIALS: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
+/// Process images and shared-memory objects the job quota refused.
+pub static QUOTA_DENIALS: AtomicU32 = AtomicU32::new(0);
 
 #[repr(C)]
 pub struct Frame {
@@ -131,9 +139,18 @@ fn start_program(
     caps: alloc::vec::Vec<Cap>,
     args: &[u8],
     net_ok: bool,
+    origin: sched::Origin,
 ) -> u64 {
-    match crate::proc::spawn_elf(name, image, caps, args, sched::Origin::Process, net_ok) {
-        Ok(id) => 500 + id as u64,
+    match crate::proc::spawn_elf(name, image, caps, args, origin, net_ok) {
+        Ok(id) => {
+            if let sched::Origin::ProcessAs(uid) = origin {
+                crate::println!(
+                    "sandbox: pid {} started {name} as pid {id} with uid {uid}",
+                    current_id()
+                );
+            }
+            500 + id as u64
+        }
         Err(crate::proc::SpawnError::Denied(d)) => {
             let n = sched::with_current(|t| (t.id, t.ident));
             SPAWN_DENIALS[d as usize].fetch_add(1, Ordering::Relaxed);
@@ -145,9 +162,16 @@ fn start_program(
                 n.1.depth
             );
             match d {
-                sandbox::Deny::SystemProgram => EPERM,
+                sandbox::Deny::SystemProgram | sandbox::Deny::SetUid => EPERM,
+                sandbox::Deny::BadUid => EINVAL,
                 _ => EAGAIN,
             }
+        }
+        Err(crate::proc::SpawnError::Quota(r)) => {
+            QUOTA_DENIALS.fetch_add(1, Ordering::Relaxed);
+            let id = current_id();
+            crate::println!("sandbox: pid {id} may not start {name}: job memory quota ({r:?})");
+            ENOMEM
         }
         Err(crate::proc::SpawnError::NoMemory | crate::proc::SpawnError::Map(_)) => ENOMEM,
         Err(crate::proc::SpawnError::TooManyProcesses) => EAGAIN,
@@ -428,13 +452,23 @@ fn dispatch(f: &mut Frame) {
             if a0 == 0 || a0 > 16 {
                 return f.x[0] = EINVAL;
             }
-            match Shm::new(a0 as usize) {
-                Some(s) => add_cap(Cap {
+            let (meter, reserve) =
+                sched::with_current(|t| (t.meter.clone(), t.ident.class != sandbox::Class::System));
+            match Shm::new(a0 as usize, &meter, reserve) {
+                Ok(s) => add_cap(Cap {
                     obj: Obj::Shm(Arc::new(s)),
                     rights: ipc::R_MAP | ipc::R_WRITE | ipc::R_GRANT,
                     badge: 0,
                 }),
-                None => ENOMEM,
+                Err(crate::mm::uspace::ShmError::Quota(r)) => {
+                    QUOTA_DENIALS.fetch_add(1, Ordering::Relaxed);
+                    crate::println!(
+                        "sandbox: pid {} may not create shared memory: job memory quota ({r:?})",
+                        current_id()
+                    );
+                    ENOMEM
+                }
+                Err(crate::mm::uspace::ShmError::NoMemory) => ENOMEM,
             }
         }
         SYS_SHM_MAP => {
@@ -507,9 +541,18 @@ fn dispatch(f: &mut Frame) {
             }
             n as u64
         }
-        SYS_SPAWN => {
+        SYS_SPAWN | SYS_SPAWN_USER => {
             // a0/a1 = program name, a2 = capability to give the child as handle 0 (or -1), a3 = rights
-            // mask, a4/a5 = arguments (spawnargs blob; length 0 = none, the pointer is then ignored)
+            // mask, a4/a5 = arguments (spawnargs blob; length 0 = none, the pointer is then ignored).
+            // SYS_SPAWN_USER: a3 also carries the child's uid in bits 32..64 (see the constant).
+            let origin = if f.x[8] == SYS_SPAWN_USER {
+                if a3 & 0x0000_0000_ffff_fe00 != 0 {
+                    return f.x[0] = EINVAL;
+                }
+                sched::Origin::ProcessAs((a3 >> 32) as u32)
+            } else {
+                sched::Origin::Process
+            };
             if a1 > 64 {
                 return f.x[0] = EINVAL;
             }
@@ -550,8 +593,12 @@ fn dispatch(f: &mut Frame) {
             };
             // the child inherits network access unless the spawner withholds it (SPAWN_NO_NET); a
             // confined utility never passes it on, and a utility program never gets it
-            let child_net = child_net_ok(name, a3 & SPAWN_NO_NET != 0);
-            start_program(name, image, boot, &args, child_net)
+            let withheld = match f.x[8] {
+                SYS_SPAWN => a3 & SPAWN_NO_NET != 0,
+                _ => a3 & SPAWN_USER_NO_NET != 0,
+            };
+            let child_net = child_net_ok(name, withheld);
+            start_program(name, image, boot, &args, child_net, origin)
         }
         SYS_SPAWN_CAPS => {
             // a0/a1 = program name, a2/a3 = arguments (spawnargs blob), a4 = pointer to a5 pairs of
@@ -610,7 +657,14 @@ fn dispatch(f: &mut Frame) {
             }
             // no argument is left for SPAWN_NO_NET: the child has network access only when the
             // spawner has it, is not confined, and the program is not a utility (see child_net_ok)
-            start_program(name, image, caps, &args, child_net_ok(name, false))
+            start_program(
+                name,
+                image,
+                caps,
+                &args,
+                child_net_ok(name, false),
+                sched::Origin::Process,
+            )
         }
         SYS_PIPE => {
             // returns the read end in x0 and the write end in x1; both need a free slot
@@ -828,11 +882,20 @@ fn dispatch(f: &mut Frame) {
                 _ => EINVAL,
             }
         }
-        SYS_SANDBOX_INFO => {
-            let id = sched::with_current(|t| t.ident);
-            f.x[1] = id.uid as u64 | (id.depth as u64) << 32;
-            id.class.as_u64()
-        }
+        SYS_SANDBOX_INFO => match a0 {
+            0 => {
+                let id = sched::with_current(|t| t.ident);
+                f.x[1] = id.uid as u64 | (id.depth as u64) << 32;
+                id.class.as_u64()
+            }
+            // pages the caller's job holds, and the job's limit
+            1 => {
+                let (used, limit) = sched::with_current(|t| (t.meter.used(), t.meter.limit()));
+                f.x[1] = limit as u64;
+                used as u64
+            }
+            _ => EINVAL,
+        },
         SYS_BLK_OPEN => blk_open(),
         SYS_BLK_READ | SYS_BLK_WRITE | SYS_BLK_FLUSH => {
             // a0 = block number, a1 = user buffer of 4096 bytes (not used by flush)
